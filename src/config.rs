@@ -1,0 +1,844 @@
+//! Typed `MEGAREST_*` configuration, size/duration parsers, CIDR matcher, and redacted summary.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::time::Duration;
+
+use serde::Serialize;
+
+pub const MIN_PACK_TARGET_SIZE: u64 = 1024 * 1024; // 1 MiB
+pub const MAX_PACK_TARGET_SIZE: u64 = 1024 * 1024 * 1024 * 1024; // 1 TiB
+pub const DEFAULT_PACK_TARGET_SIZE: u64 = 1024 * 1024 * 1024; // 1 GiB
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurabilityMode {
+    GroupCommit,
+    Relaxed,
+}
+
+impl DurabilityMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GroupCommit => "group_commit",
+            Self::Relaxed => "relaxed",
+        }
+    }
+}
+
+/// Zero-dependency CIDR / single-IP network matcher with IPv4-mapped IPv6 canonicalization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpNet {
+    V4 { addr: u32, mask: u32 },
+    V6 { addr: u128, mask: u128 },
+}
+
+impl IpNet {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let t = s.trim();
+        if t.is_empty() {
+            return Err("empty IP/CIDR entry".to_string());
+        }
+        if let Some((ip_part, prefix_part)) = t.split_once('/') {
+            let ip: IpAddr = ip_part
+                .trim()
+                .parse()
+                .map_err(|e| format!("invalid IP in CIDR {t:?}: {e}"))?;
+            let prefix_len: u8 = prefix_part
+                .trim()
+                .parse()
+                .map_err(|e| format!("invalid prefix length in CIDR {t:?}: {e}"))?;
+            match ip {
+                IpAddr::V4(v4) => {
+                    if prefix_len > 32 {
+                        return Err(format!("IPv4 prefix length {prefix_len} > 32 in {t:?}"));
+                    }
+                    let mask = if prefix_len == 0 {
+                        0
+                    } else {
+                        u32::MAX << (32 - prefix_len)
+                    };
+                    Ok(Self::V4 {
+                        addr: u32::from(v4) & mask,
+                        mask,
+                    })
+                }
+                IpAddr::V6(v6) => {
+                    if prefix_len > 128 {
+                        return Err(format!("IPv6 prefix length {prefix_len} > 128 in {t:?}"));
+                    }
+                    if prefix_len >= 96
+                        && let Some(v4) = v6.to_ipv4_mapped()
+                    {
+                        let v4_prefix = prefix_len - 96;
+                        let mask = if v4_prefix == 0 {
+                            0
+                        } else {
+                            u32::MAX << (32 - v4_prefix)
+                        };
+                        return Ok(Self::V4 {
+                            addr: u32::from(v4) & mask,
+                            mask,
+                        });
+                    }
+                    let mask = if prefix_len == 0 {
+                        0
+                    } else {
+                        u128::MAX << (128 - prefix_len)
+                    };
+                    Ok(Self::V6 {
+                        addr: u128::from(v6) & mask,
+                        mask,
+                    })
+                }
+            }
+        } else {
+            let ip: IpAddr = t
+                .parse()
+                .map_err(|e| format!("invalid IP address {t:?}: {e}"))?;
+            match ip.to_canonical() {
+                IpAddr::V4(v4) => Ok(Self::V4 {
+                    addr: u32::from(v4),
+                    mask: u32::MAX,
+                }),
+                IpAddr::V6(v6) => Ok(Self::V6 {
+                    addr: u128::from(v6),
+                    mask: u128::MAX,
+                }),
+            }
+        }
+    }
+
+    #[inline]
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self, ip.to_canonical()) {
+            (Self::V4 { addr, mask }, IpAddr::V4(v4)) => (u32::from(v4) & *mask) == *addr,
+            (Self::V6 { addr, mask }, IpAddr::V6(v6)) => (u128::from(v6) & *mask) == *addr,
+            _ => false,
+        }
+    }
+}
+
+impl FromStr for IpNet {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl fmt::Display for IpNet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::V4 { addr, mask } => {
+                write!(f, "{}/{}", Ipv4Addr::from(addr), mask.leading_ones())
+            }
+            Self::V6 { addr, mask } => {
+                write!(f, "{}/{}", Ipv6Addr::from(addr), mask.leading_ones())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StorageConfig {
+    pub base_path: PathBuf,
+    pub pack_target_size: u64,
+    pub durability: DurabilityMode,
+    pub group_commit_window: Duration,
+    pub stage_mem_limit: u64,
+    pub max_upload_size: u64,
+    pub punch_hole: bool,
+    pub punch_hole_min_bytes: u64,
+    pub bg_compact_enabled: bool,
+    pub bg_compact_dead_ratio: f64,
+    pub bg_compact_min_reclaimable: u64,
+    pub bg_compact_concurrency: usize,
+    pub cache_bytes: u64,
+    pub localfs_fd_cache_size: usize,
+    pub repo_idle_timeout: Duration,
+    pub max_open_repos: usize,
+    pub trash_retention: Duration,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            base_path: PathBuf::from("/var/lib/megarest"),
+            pack_target_size: DEFAULT_PACK_TARGET_SIZE,
+            durability: DurabilityMode::GroupCommit,
+            group_commit_window: Duration::from_millis(5),
+            stage_mem_limit: 4 * 1024 * 1024,
+            max_upload_size: 16 * 1024 * 1024 * 1024,
+            punch_hole: false,
+            punch_hole_min_bytes: 1024 * 1024,
+            bg_compact_enabled: false,
+            bg_compact_dead_ratio: 0.50,
+            bg_compact_min_reclaimable: 64 * 1024 * 1024,
+            bg_compact_concurrency: 1,
+            cache_bytes: 256 * 1024 * 1024,
+            localfs_fd_cache_size: 512,
+            repo_idle_timeout: Duration::from_secs(60),
+            max_open_repos: 256,
+            trash_retention: Duration::from_secs(720 * 3600),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct UiConfig {
+    pub enabled: bool,
+    pub enabled_explicit_false: bool,
+    pub on_main: bool,
+    pub listen_http: Vec<String>,
+    pub listen_unix: Vec<PathBuf>,
+    pub users_file: PathBuf,
+    pub session_secret: Option<Vec<u8>>,
+    pub session_ttl: Duration,
+    pub trusted_proxies: Vec<IpNet>,
+    pub slow_request_threshold: Duration,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            enabled_explicit_false: false,
+            on_main: false,
+            listen_http: Vec::new(),
+            listen_unix: Vec::new(),
+            users_file: PathBuf::from("/etc/megarest/ui-users.toml"),
+            session_secret: None,
+            session_ttl: Duration::from_secs(24 * 3600),
+            trusted_proxies: vec![
+                IpNet::parse("127.0.0.0/8").expect("valid loopback CIDR"),
+                IpNet::parse("::1/128").expect("valid IPv6 loopback CIDR"),
+            ],
+            slow_request_threshold: Duration::from_millis(500),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub storage: StorageConfig,
+    pub auth_config_file: PathBuf,
+    pub auth_cache_ttl: Duration,
+    pub listen_http: Vec<String>,
+    pub listen_https: Vec<String>,
+    pub listen_unix: Vec<PathBuf>,
+    pub systemd_tls: bool,
+    pub tls_cert_file: Option<PathBuf>,
+    pub tls_key_file: Option<PathBuf>,
+    pub ui: UiConfig,
+    pub log_level: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            storage: StorageConfig::default(),
+            auth_config_file: PathBuf::from("/etc/megarest/config.toml"),
+            auth_cache_ttl: Duration::from_secs(60),
+            listen_http: Vec::new(),
+            listen_https: Vec::new(),
+            listen_unix: Vec::new(),
+            systemd_tls: false,
+            tls_cert_file: None,
+            tls_key_file: None,
+            ui: UiConfig::default(),
+            log_level: "info".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RedactedStorageConfig {
+    pub base_path: String,
+    pub pack_target_size: u64,
+    pub durability: &'static str,
+    pub group_commit_window_ms: u64,
+    pub stage_mem_limit: u64,
+    pub max_upload_size: u64,
+    pub punch_hole: bool,
+    pub punch_hole_min_bytes: u64,
+    pub bg_compact_enabled: bool,
+    pub bg_compact_dead_ratio: f64,
+    pub bg_compact_min_reclaimable: u64,
+    pub bg_compact_concurrency: usize,
+    pub cache_bytes: u64,
+    pub localfs_fd_cache_size: usize,
+    pub repo_idle_timeout_secs: u64,
+    pub max_open_repos: usize,
+    pub trash_retention_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RedactedUiConfig {
+    pub enabled: bool,
+    pub enabled_explicit_false: bool,
+    pub on_main: bool,
+    pub listen_http: Vec<String>,
+    pub listen_unix: Vec<String>,
+    pub users_file: String,
+    pub has_session_secret: bool,
+    pub session_ttl_secs: u64,
+    pub trusted_proxies: Vec<String>,
+    pub slow_request_threshold_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RedactedConfigSummary {
+    pub storage: RedactedStorageConfig,
+    pub auth_config_file: String,
+    pub auth_cache_ttl_secs: u64,
+    pub listen_http: Vec<String>,
+    pub listen_https: Vec<String>,
+    pub listen_unix: Vec<String>,
+    pub systemd_tls: bool,
+    pub tls_cert_file: Option<String>,
+    pub tls_key_file: Option<String>,
+    pub ui: RedactedUiConfig,
+    pub log_level: String,
+}
+
+impl Config {
+    pub fn from_env() -> Result<Self, String> {
+        let vars: HashMap<String, String> = std::env::vars().collect();
+        Self::from_map(&vars)
+    }
+
+    pub fn from_env_file_and_env(env_file: Option<&Path>) -> Result<Self, String> {
+        let mut vars = HashMap::new();
+        if let Some(p) = env_file {
+            let content = std::fs::read_to_string(p)
+                .map_err(|e| format!("read env file {}: {e}", p.display()))?;
+            for (idx, line) in content.lines().enumerate() {
+                let t = line.trim();
+                if t.is_empty() || t.starts_with('#') {
+                    continue;
+                }
+                let Some((k, v)) = t.split_once('=') else {
+                    return Err(format!("{}:{}: expected KEY=VALUE", p.display(), idx + 1));
+                };
+                let key = k.trim();
+                let mut val = v.trim();
+                if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+                    || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+                {
+                    val = &val[1..val.len() - 1];
+                }
+                vars.insert(key.to_string(), val.to_string());
+            }
+        }
+        for (k, v) in std::env::vars() {
+            vars.insert(k, v);
+        }
+        Self::from_map(&vars)
+    }
+
+    pub fn from_map(vars: &HashMap<String, String>) -> Result<Self, String> {
+        let mut cfg = Config::default();
+
+        let get = |k: &str| -> Option<&str> {
+            vars.get(k).map(|s| s.trim()).filter(|s| !s.is_empty())
+        };
+
+        if let Some(v) = get("MEGAREST_BASE_PATH") {
+            cfg.storage.base_path = PathBuf::from(v);
+        }
+
+        if let Some(v) = get("MEGAREST_AUTH_CONFIG_FILE") {
+            cfg.auth_config_file = PathBuf::from(v);
+        } else if let Some(conf_dir) = get("CONFIGURATION_DIRECTORY") {
+            cfg.auth_config_file = PathBuf::from(conf_dir).join("config.toml");
+        }
+
+        if let Some(v) = get("MEGAREST_AUTH_CACHE_TTL") {
+            cfg.auth_cache_ttl = parse_duration(v)?;
+        }
+
+        if let Some(v) = get("MEGAREST_PACK_TARGET_SIZE") {
+            let size = parse_bytes(v)?;
+            validate_pack_target_size(size)?;
+            cfg.storage.pack_target_size = size;
+        }
+
+        if let Some(v) = get("MEGAREST_DURABILITY") {
+            cfg.storage.durability = match v.to_ascii_lowercase().as_str() {
+                "group_commit" | "group-commit" => DurabilityMode::GroupCommit,
+                "relaxed" => DurabilityMode::Relaxed,
+                other => return Err(format!("invalid MEGAREST_DURABILITY {other:?}")),
+            };
+        }
+
+        if let Some(v) = get("MEGAREST_GROUP_COMMIT_WINDOW") {
+            cfg.storage.group_commit_window = parse_duration(v)?;
+        }
+
+        if let Some(v) = get("MEGAREST_STAGE_MEM_LIMIT") {
+            let size = parse_bytes(v)?;
+            if size == 0 {
+                return Err("MEGAREST_STAGE_MEM_LIMIT must be > 0".to_string());
+            }
+            cfg.storage.stage_mem_limit = size;
+        }
+
+        if let Some(v) = get("MEGAREST_MAX_UPLOAD_SIZE") {
+            let size = parse_bytes(v)?;
+            if size == 0 {
+                return Err("MEGAREST_MAX_UPLOAD_SIZE must be > 0".to_string());
+            }
+            cfg.storage.max_upload_size = size;
+        }
+
+        cfg.storage.punch_hole = parse_bool_opt(get("MEGAREST_PUNCH_HOLE"), false)?;
+
+        if let Some(v) = get("MEGAREST_PUNCH_HOLE_MIN_BYTES") {
+            let size = parse_bytes(v)?;
+            if size == 0 {
+                return Err("MEGAREST_PUNCH_HOLE_MIN_BYTES must be > 0".to_string());
+            }
+            cfg.storage.punch_hole_min_bytes = size;
+        }
+
+        cfg.storage.bg_compact_enabled =
+            parse_bool_opt(get("MEGAREST_BG_COMPACT_ENABLED"), false)?;
+
+        if let Some(v) = get("MEGAREST_BG_COMPACT_DEAD_RATIO") {
+            let ratio: f64 = v
+                .parse()
+                .map_err(|e| format!("invalid MEGAREST_BG_COMPACT_DEAD_RATIO {v:?}: {e}"))?;
+            if !ratio.is_finite() || ratio <= 0.0 || ratio > 1.0 {
+                return Err(format!(
+                    "MEGAREST_BG_COMPACT_DEAD_RATIO must be in (0.0, 1.0], got {v:?}"
+                ));
+            }
+            cfg.storage.bg_compact_dead_ratio = ratio;
+        }
+
+        if let Some(v) = get("MEGAREST_BG_COMPACT_MIN_RECLAIMABLE") {
+            cfg.storage.bg_compact_min_reclaimable = parse_bytes(v)?;
+        }
+
+        if let Some(v) = get("MEGAREST_BG_COMPACT_CONCURRENCY") {
+            let conc: usize = v
+                .parse()
+                .map_err(|e| format!("invalid MEGAREST_BG_COMPACT_CONCURRENCY {v:?}: {e}"))?;
+            if conc == 0 {
+                return Err("MEGAREST_BG_COMPACT_CONCURRENCY must be >= 1".to_string());
+            }
+            cfg.storage.bg_compact_concurrency = conc;
+        }
+
+        if let Some(v) = get("MEGAREST_CACHE_BYTES") {
+            cfg.storage.cache_bytes = parse_bytes(v)?;
+        }
+
+        if let Some(v) = get("MEGAREST_LOCALFS_FD_CACHE_SIZE") {
+            cfg.storage.localfs_fd_cache_size = v
+                .parse::<usize>()
+                .map_err(|e| format!("invalid MEGAREST_LOCALFS_FD_CACHE_SIZE: {e}"))?;
+        }
+
+        if let Some(v) = get("MEGAREST_REPO_IDLE_TIMEOUT") {
+            cfg.storage.repo_idle_timeout = parse_duration(v)?;
+        }
+
+        if let Some(v) = get("MEGAREST_MAX_OPEN_REPOS") {
+            let max_open: usize = v
+                .parse()
+                .map_err(|e| format!("invalid MEGAREST_MAX_OPEN_REPOS {v:?}: {e}"))?;
+            if max_open == 0 {
+                return Err("MEGAREST_MAX_OPEN_REPOS must be >= 1".to_string());
+            }
+            cfg.storage.max_open_repos = max_open;
+        }
+
+        if let Some(v) = get("MEGAREST_TRASH_RETENTION") {
+            cfg.storage.trash_retention = parse_duration(v)?;
+        }
+
+        if let Some(v) = get("MEGAREST_LISTEN_HTTP") {
+            cfg.listen_http = split_csv(v);
+        }
+        if let Some(v) = get("MEGAREST_LISTEN_HTTPS") {
+            cfg.listen_https = split_csv(v);
+        }
+        if let Some(v) = get("MEGAREST_LISTEN_UNIX") {
+            cfg.listen_unix = split_csv(v).into_iter().map(PathBuf::from).collect();
+        }
+        cfg.systemd_tls = parse_bool_opt(get("MEGAREST_SYSTEMD_TLS"), false)?;
+        cfg.tls_cert_file = get("MEGAREST_TLS_CERT_FILE").map(PathBuf::from);
+        cfg.tls_key_file = get("MEGAREST_TLS_KEY_FILE").map(PathBuf::from);
+
+        if let Some(raw_ui_enabled) = get("MEGAREST_UI_ENABLED") {
+            let val = parse_bool_opt(Some(raw_ui_enabled), false)?;
+            cfg.ui.enabled = val;
+            cfg.ui.enabled_explicit_false = !val;
+        }
+        cfg.ui.on_main = parse_bool_opt(get("MEGAREST_UI_ON_MAIN"), false)?;
+        if let Some(v) = get("MEGAREST_LISTEN_UI_HTTP") {
+            cfg.ui.listen_http = split_csv(v);
+        }
+        if let Some(v) = get("MEGAREST_LISTEN_UI_UNIX") {
+            cfg.ui.listen_unix = split_csv(v).into_iter().map(PathBuf::from).collect();
+        }
+        if let Some(v) = get("MEGAREST_UI_USERS_FILE") {
+            cfg.ui.users_file = PathBuf::from(v);
+        }
+        if let Some(s) = get("MEGAREST_UI_SESSION_SECRET") {
+            cfg.ui.session_secret = Some(s.as_bytes().to_vec());
+        } else if let Some(p) = get("MEGAREST_UI_SESSION_SECRET_FILE") {
+            let s = read_secret_file(p)?;
+            if s.is_empty() {
+                return Err(format!("MEGAREST_UI_SESSION_SECRET_FILE {p} is empty"));
+            }
+            cfg.ui.session_secret = Some(s.into_bytes());
+        }
+        if let Some(v) = get("MEGAREST_UI_SESSION_TTL") {
+            let ttl = parse_duration(v)?;
+            if ttl.is_zero() {
+                return Err("MEGAREST_UI_SESSION_TTL must be greater than zero".to_string());
+            }
+            cfg.ui.session_ttl = ttl;
+        }
+        if let Some(v) = get("MEGAREST_UI_TRUSTED_PROXIES") {
+            let mut proxies = Vec::new();
+            for entry in split_csv(v) {
+                proxies.push(IpNet::parse(&entry)?);
+            }
+            cfg.ui.trusted_proxies = proxies;
+        }
+        if let Some(v) = get("MEGAREST_UI_SLOW_REQUEST_MS") {
+            cfg.ui.slow_request_threshold = parse_millis_or_duration(v)?;
+        }
+
+        if cfg.ui.enabled_explicit_false
+            && (!cfg.ui.listen_http.is_empty() || !cfg.ui.listen_unix.is_empty())
+        {
+            return Err(
+                "MEGAREST_UI_ENABLED=false cannot be combined with dedicated UI listeners (MEGAREST_LISTEN_UI_HTTP / MEGAREST_LISTEN_UI_UNIX)"
+                    .to_string(),
+            );
+        }
+
+        if let Some(v) = get("MEGAREST_LOG_LEVEL") {
+            cfg.log_level = v.to_string();
+        }
+
+        Ok(cfg)
+    }
+
+    /// Returns a non-secret configuration summary safe to render in the Admin UI / JSON tools.
+    pub fn redacted_summary(&self) -> RedactedConfigSummary {
+        RedactedConfigSummary {
+            storage: RedactedStorageConfig {
+                base_path: self.storage.base_path.display().to_string(),
+                pack_target_size: self.storage.pack_target_size,
+                durability: self.storage.durability.as_str(),
+                group_commit_window_ms: self.storage.group_commit_window.as_millis() as u64,
+                stage_mem_limit: self.storage.stage_mem_limit,
+                max_upload_size: self.storage.max_upload_size,
+                punch_hole: self.storage.punch_hole,
+                punch_hole_min_bytes: self.storage.punch_hole_min_bytes,
+                bg_compact_enabled: self.storage.bg_compact_enabled,
+                bg_compact_dead_ratio: self.storage.bg_compact_dead_ratio,
+                bg_compact_min_reclaimable: self.storage.bg_compact_min_reclaimable,
+                bg_compact_concurrency: self.storage.bg_compact_concurrency,
+                cache_bytes: self.storage.cache_bytes,
+                localfs_fd_cache_size: self.storage.localfs_fd_cache_size,
+                repo_idle_timeout_secs: self.storage.repo_idle_timeout.as_secs(),
+                max_open_repos: self.storage.max_open_repos,
+                trash_retention_secs: self.storage.trash_retention.as_secs(),
+            },
+            auth_config_file: self.auth_config_file.display().to_string(),
+            auth_cache_ttl_secs: self.auth_cache_ttl.as_secs(),
+            listen_http: self.listen_http.clone(),
+            listen_https: self.listen_https.clone(),
+            listen_unix: self
+                .listen_unix
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect(),
+            systemd_tls: self.systemd_tls,
+            tls_cert_file: self
+                .tls_cert_file
+                .as_ref()
+                .map(|p| p.display().to_string()),
+            tls_key_file: self.tls_key_file.as_ref().map(|p| p.display().to_string()),
+            ui: RedactedUiConfig {
+                enabled: self.ui.enabled,
+                enabled_explicit_false: self.ui.enabled_explicit_false,
+                on_main: self.ui.on_main,
+                listen_http: self.ui.listen_http.clone(),
+                listen_unix: self
+                    .ui
+                    .listen_unix
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect(),
+                users_file: self.ui.users_file.display().to_string(),
+                has_session_secret: self.ui.session_secret.is_some(),
+                session_ttl_secs: self.ui.session_ttl.as_secs(),
+                trusted_proxies: self
+                    .ui
+                    .trusted_proxies
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+                slow_request_threshold_ms: self.ui.slow_request_threshold.as_millis() as u64,
+            },
+            log_level: self.log_level.clone(),
+        }
+    }
+}
+
+pub fn validate_pack_target_size(bytes: u64) -> Result<(), String> {
+    if !(MIN_PACK_TARGET_SIZE..=MAX_PACK_TARGET_SIZE).contains(&bytes) {
+        return Err(format!(
+            "pack_target_size {bytes} out of valid range [{MIN_PACK_TARGET_SIZE}..={MAX_PACK_TARGET_SIZE}] (1MiB..=1TiB)"
+        ));
+    }
+    Ok(())
+}
+
+pub fn read_secret_file(p: &str) -> Result<String, String> {
+    let raw = std::fs::read_to_string(p).map_err(|e| format!("read secret file {p}: {e}"))?;
+    Ok(raw.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn split_csv(s: &str) -> Vec<String> {
+    s.split(',')
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn parse_bool_opt(v: Option<&str>, default: bool) -> Result<bool, String> {
+    let Some(s) = v else {
+        return Ok(default);
+    };
+    match s.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(format!("invalid boolean value {s:?}")),
+    }
+}
+
+pub fn parse_bytes(s: &str) -> Result<u64, String> {
+    let t = s.trim();
+    if t.is_empty() {
+        return Err("empty byte size".to_string());
+    }
+    let split_idx = t
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(t.len());
+    if split_idx == 0 {
+        return Err(format!("invalid byte size {s:?}"));
+    }
+    let num: u64 = t[..split_idx]
+        .parse()
+        .map_err(|_| format!("invalid byte size {s:?}"))?;
+    let unit = t[split_idx..].trim().to_ascii_lowercase();
+    let mult = match unit.as_str() {
+        "" | "b" => 1u64,
+        "k" | "kb" => 1_000,
+        "ki" | "kib" => 1024,
+        "m" | "mb" => 1_000_000,
+        "mi" | "mib" => 1024 * 1024,
+        "g" | "gb" => 1_000_000_000,
+        "gi" | "gib" => 1024 * 1024 * 1024,
+        "t" | "tb" => 1_000_000_000_000,
+        "ti" | "tib" => 1024 * 1024 * 1024 * 1024,
+        _ => return Err(format!("unknown byte size unit {unit:?} in {s:?}")),
+    };
+    num.checked_mul(mult)
+        .ok_or_else(|| format!("byte size overflow in {s:?}"))
+}
+
+pub fn parse_duration(s: &str) -> Result<Duration, String> {
+    let t = s.trim();
+    if t.is_empty() {
+        return Err("empty duration".to_string());
+    }
+    let split_idx = t
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(t.len());
+    if split_idx == 0 {
+        return Err(format!("invalid duration {s:?}"));
+    }
+    let num: u64 = t[..split_idx]
+        .parse()
+        .map_err(|_| format!("invalid duration {s:?}"))?;
+    let unit = t[split_idx..].trim().to_ascii_lowercase();
+    match unit.as_str() {
+        "ms" => Ok(Duration::from_millis(num)),
+        "us" | "µs" => Ok(Duration::from_micros(num)),
+        "" | "s" | "sec" => Ok(Duration::from_secs(num)),
+        "m" | "min" => num
+            .checked_mul(60)
+            .map(Duration::from_secs)
+            .ok_or_else(|| format!("duration overflow in {s:?}")),
+        "h" | "hr" => num
+            .checked_mul(3600)
+            .map(Duration::from_secs)
+            .ok_or_else(|| format!("duration overflow in {s:?}")),
+        "d" | "day" | "days" => num
+            .checked_mul(86_400)
+            .map(Duration::from_secs)
+            .ok_or_else(|| format!("duration overflow in {s:?}")),
+        _ => Err(format!("unknown duration unit {unit:?} in {s:?}")),
+    }
+}
+
+fn parse_millis_or_duration(s: &str) -> Result<Duration, String> {
+    let t = s.trim();
+    if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) {
+        let ms: u64 = t
+            .parse()
+            .map_err(|_| format!("invalid millisecond value {s:?}"))?;
+        return Ok(Duration::from_millis(ms));
+    }
+    parse_duration(t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_human_bytes_up_to_tib_and_durations() {
+        assert_eq!(parse_bytes("16384").unwrap(), 16384);
+        assert_eq!(parse_bytes("64MiB").unwrap(), 64 * 1024 * 1024);
+        assert_eq!(parse_bytes("16GiB").unwrap(), 16 * 1024 * 1024 * 1024);
+        assert_eq!(parse_bytes("16G").unwrap(), 16_000_000_000);
+        assert_eq!(parse_bytes("1TiB").unwrap(), 1024 * 1024 * 1024 * 1024);
+        assert_eq!(parse_bytes("2tb").unwrap(), 2_000_000_000_000);
+        assert!(parse_bytes("MiB").is_err());
+        assert!(parse_bytes("18446744073709551615GiB").is_err());
+
+        assert_eq!(parse_duration("500us").unwrap(), Duration::from_micros(500));
+        assert_eq!(parse_duration("10ms").unwrap(), Duration::from_millis(10));
+        assert_eq!(parse_duration("1s").unwrap(), Duration::from_secs(1));
+        assert_eq!(parse_duration("2m").unwrap(), Duration::from_secs(120));
+        assert_eq!(parse_duration("720h").unwrap(), Duration::from_secs(720 * 3600));
+        assert_eq!(parse_duration("7d").unwrap(), Duration::from_secs(7 * 86_400));
+        assert_eq!(parse_duration("3days").unwrap(), Duration::from_secs(3 * 86_400));
+        assert!(parse_duration("h").is_err());
+    }
+
+    #[test]
+    fn ipnet_parses_and_canonicalizes_v4_and_v6() {
+        let loop4 = IpNet::parse("127.0.0.0/8").unwrap();
+        assert!(loop4.contains("127.0.0.1".parse().unwrap()));
+        assert!(loop4.contains("::ffff:127.0.0.42".parse().unwrap()));
+        assert!(!loop4.contains("10.0.0.1".parse().unwrap()));
+
+        let bare_mapped = IpNet::parse("::ffff:192.168.1.10").unwrap();
+        assert!(bare_mapped.contains("192.168.1.10".parse().unwrap()));
+        assert!(bare_mapped.contains("::ffff:192.168.1.10".parse().unwrap()));
+        assert!(!bare_mapped.contains("192.168.1.11".parse().unwrap()));
+
+        let mapped_cidr = IpNet::parse("::ffff:10.20.0.0/112").unwrap();
+        assert!(mapped_cidr.contains("10.20.5.6".parse().unwrap()));
+        assert!(!mapped_cidr.contains("10.21.0.1".parse().unwrap()));
+
+        let v6_loop = IpNet::parse("::1/128").unwrap();
+        assert!(v6_loop.contains("::1".parse().unwrap()));
+        assert!(!v6_loop.contains("::2".parse().unwrap()));
+
+        assert!(IpNet::parse("127.0.0.1/33").is_err());
+        assert!(IpNet::parse("::1/129").is_err());
+        assert!(IpNet::parse("garbage").is_err());
+    }
+
+    #[test]
+    fn config_from_map_parses_all_knobs_and_redacts_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let sess_file = dir.path().join("sess.key");
+        std::fs::write(&sess_file, "super-secret-session-key\n").unwrap();
+
+        let mut m = HashMap::new();
+        m.insert("MEGAREST_BASE_PATH".into(), "/data/backups".into());
+        m.insert("MEGAREST_PACK_TARGET_SIZE".into(), "16GiB".into());
+        m.insert("MEGAREST_DURABILITY".into(), "relaxed".into());
+        m.insert("MEGAREST_GROUP_COMMIT_WINDOW".into(), "12ms".into());
+        m.insert("MEGAREST_STAGE_MEM_LIMIT".into(), "8MiB".into());
+        m.insert("MEGAREST_MAX_UPLOAD_SIZE".into(), "32GiB".into());
+        m.insert("MEGAREST_PUNCH_HOLE".into(), "true".into());
+        m.insert("MEGAREST_PUNCH_HOLE_MIN_BYTES".into(), "2MiB".into());
+        m.insert("MEGAREST_BG_COMPACT_ENABLED".into(), "true".into());
+        m.insert("MEGAREST_BG_COMPACT_DEAD_RATIO".into(), "0.35".into());
+        m.insert("MEGAREST_BG_COMPACT_MIN_RECLAIMABLE".into(), "128MiB".into());
+        m.insert("MEGAREST_BG_COMPACT_CONCURRENCY".into(), "2".into());
+        m.insert("MEGAREST_CACHE_BYTES".into(), "512MiB".into());
+        m.insert("MEGAREST_LOCALFS_FD_CACHE_SIZE".into(), "1024".into());
+        m.insert("MEGAREST_REPO_IDLE_TIMEOUT".into(), "90s".into());
+        m.insert("MEGAREST_MAX_OPEN_REPOS".into(), "512".into());
+        m.insert("MEGAREST_TRASH_RETENTION".into(), "14d".into());
+        m.insert("MEGAREST_AUTH_CACHE_TTL".into(), "30s".into());
+        m.insert("MEGAREST_UI_ENABLED".into(), "true".into());
+        m.insert("MEGAREST_UI_ON_MAIN".into(), "false".into());
+        m.insert("MEGAREST_LISTEN_UI_HTTP".into(), "127.0.0.1:18184".into());
+        m.insert("MEGAREST_UI_SESSION_SECRET_FILE".into(), sess_file.display().to_string());
+        m.insert("MEGAREST_UI_SLOW_REQUEST_MS".into(), "250".into());
+
+        let cfg = Config::from_map(&m).unwrap();
+        assert_eq!(cfg.storage.base_path, PathBuf::from("/data/backups"));
+        assert_eq!(cfg.storage.pack_target_size, 16 * 1024 * 1024 * 1024);
+        assert_eq!(cfg.storage.durability, DurabilityMode::Relaxed);
+        assert_eq!(cfg.storage.group_commit_window, Duration::from_millis(12));
+        assert_eq!(cfg.storage.stage_mem_limit, 8 * 1024 * 1024);
+        assert_eq!(cfg.storage.max_upload_size, 32 * 1024 * 1024 * 1024);
+        assert!(cfg.storage.punch_hole);
+        assert_eq!(cfg.storage.punch_hole_min_bytes, 2 * 1024 * 1024);
+        assert!(cfg.storage.bg_compact_enabled);
+        assert!((cfg.storage.bg_compact_dead_ratio - 0.35).abs() < f64::EPSILON);
+        assert_eq!(cfg.storage.bg_compact_min_reclaimable, 128 * 1024 * 1024);
+        assert_eq!(cfg.storage.bg_compact_concurrency, 2);
+        assert_eq!(cfg.storage.cache_bytes, 512 * 1024 * 1024);
+        assert_eq!(cfg.storage.localfs_fd_cache_size, 1024);
+        assert_eq!(cfg.storage.repo_idle_timeout, Duration::from_secs(90));
+        assert_eq!(cfg.storage.max_open_repos, 512);
+        assert_eq!(cfg.storage.trash_retention, Duration::from_secs(14 * 86_400));
+        assert_eq!(cfg.auth_cache_ttl, Duration::from_secs(30));
+
+        let summary = cfg.redacted_summary();
+        assert!(summary.ui.has_session_secret);
+        let json = serde_json::to_string(&summary).unwrap();
+        assert!(!json.contains("super-secret-session-key"));
+    }
+
+    #[test]
+    fn validates_pack_target_bounds_and_ui_constraints() {
+        let mut small = HashMap::new();
+        small.insert("MEGAREST_PACK_TARGET_SIZE".into(), "512KiB".into());
+        assert!(Config::from_map(&small).is_err());
+
+        let mut huge = HashMap::new();
+        huge.insert("MEGAREST_PACK_TARGET_SIZE".into(), "2TiB".into());
+        assert!(Config::from_map(&huge).is_err());
+
+        let mut bad_ui = HashMap::new();
+        bad_ui.insert("MEGAREST_UI_ENABLED".into(), "false".into());
+        bad_ui.insert("MEGAREST_LISTEN_UI_HTTP".into(), "127.0.0.1:9000".into());
+        assert!(Config::from_map(&bad_ui).is_err());
+
+        let mut conf_dir = HashMap::new();
+        conf_dir.insert("CONFIGURATION_DIRECTORY".into(), "/run/conf/megarest".into());
+        assert_eq!(
+            Config::from_map(&conf_dir).unwrap().auth_config_file,
+            PathBuf::from("/run/conf/megarest/config.toml")
+        );
+
+        conf_dir.insert("MEGAREST_AUTH_CONFIG_FILE".into(), "/custom/auth.toml".into());
+        assert_eq!(
+            Config::from_map(&conf_dir).unwrap().auth_config_file,
+            PathBuf::from("/custom/auth.toml")
+        );
+    }
+}

@@ -2,20 +2,36 @@
 name = "megarest"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+description = "Multi-group restic/rustic REST backend with disposable redb index and S3 support"
+
+[lib]
+name = "megarest"
+path = "src/lib.rs"
+
+[[bin]]
+name = "megarest"
+path = "src/main.rs"
 
 [dependencies]
-efstore = { path = "../efstore-rs" }
-axum = { version = "0.8", features = ["macros"] }
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "sync", "time", "signal"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 toml = "0.8"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-sha1 = "0.10"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 sha2 = "0.10"
+hmac = "0.12"
+crc32fast = "1"
+bcrypt = "0.17"
+base64 = "0.22"
 hex = "0.4"
-redb = "2"
+rand = "0.9"
+arc-swap = "1"
+parking_lot = "0.12"
 thiserror = "2"
-tower-http = { version = "0.6", features = ["trace"] }
-http = "1"
+anyhow = "1"
+
+[dev-dependencies]
+serde_json = "1"
+proptest = "1"
+tempfile = "3"
