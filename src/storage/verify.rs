@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sha2::{Digest, Sha256};
 
@@ -20,12 +21,41 @@ use super::{ObjectKind, StorageError, VerifyReport};
 
 const VERIFY_BUF_BYTES: usize = 256 * 1024;
 
+/// Probes an exclusive non-blocking `flock` on `<repo_dir>/index.redb` (when it exists)
+/// to fail fast before offline reindex if an active daemon holds the repository open.
+pub fn check_offline_index_flock(repo_dir: &Path) -> Result<(), StorageError> {
+    let db_path = repo_dir.join("index.redb");
+    if !db_path.is_file() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let f = File::open(&db_path)?;
+        let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            let raw = err.raw_os_error();
+            if raw == Some(libc::EWOULDBLOCK) || raw == Some(libc::EAGAIN) {
+                return Err(StorageError::RepoBusy(
+                    "index.redb is locked by an active megarest process".to_string(),
+                ));
+            }
+            return Err(StorageError::Io(err));
+        }
+        // Release the probe lock immediately before RedbIndex::full_rebuild_new snapshots locks.
+        let _ = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
+    }
+    Ok(())
+}
+
 /// Rebuilds `<repo_dir>/index.redb` offline from `packs/*.mrpk` + `deletes.log`
 /// (preserving readable `locks`), optionally running full SHA-256 verification afterwards.
 pub fn reindex_repo_dir(
     repo_dir: &Path,
     verify_checksums: bool,
 ) -> Result<(OpenIndexResult, Option<VerifyReport>), StorageError> {
+    check_offline_index_flock(repo_dir)?;
     let open_res = RedbIndex::full_rebuild_new(repo_dir, true)?;
     let report = if verify_checksums {
         open_res.index.close();
@@ -40,6 +70,93 @@ pub fn reindex_repo_dir(
 /// Verifies all live pack objects (read-only directly against `packs/*.mrpk` and `deletes.log`,
 /// plus any readable `locks` in `index.redb`) without modifying on-disk state.
 pub fn verify_repo_dir(repo_dir: &Path) -> Result<VerifyReport, StorageError> {
+    verify_repo_dir_with_concurrency(repo_dir, 1)
+}
+
+#[derive(Clone)]
+struct LiveVerifyLoc {
+    vol_id: u64,
+    offset: u64,
+    payload_len: u64,
+    seq: u64,
+    kind: ObjectKind,
+    sha256: [u8; 32],
+}
+
+fn verify_one_live_item(
+    packs_dir: &Path,
+    open_files: &mut HashMap<u64, File>,
+    buf: &mut [u8],
+    item: &LiveVerifyLoc,
+    report: &mut VerifyReport,
+) -> Result<(), StorageError> {
+    let file = match open_files.entry(item.vol_id) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            e.insert(File::open(packs_dir.join(pack_filename(item.vol_id)))?)
+        }
+    };
+
+    let label = if item.kind == ObjectKind::Config {
+        "config".to_string()
+    } else {
+        format!("{}/{}", item.kind, hex::encode(item.sha256))
+    };
+
+    let mut hbuf = [0u8; NEEDLE_HEADER_LEN];
+    if let Err(e) = pread_exact_into(file, item.offset, &mut hbuf) {
+        report.corrupt_items.push(format!("{label}: {e}"));
+        return Ok(());
+    }
+    let Ok(nh) = NeedleHeader::decode(&hbuf) else {
+        report
+            .corrupt_items
+            .push(format!("{label}: corrupt needle header"));
+        return Ok(());
+    };
+    if nh.kind != item.kind || nh.payload_len != item.payload_len || nh.sha256 != item.sha256 {
+        report
+            .corrupt_items
+            .push(format!("{label}: needle header/TOC mismatch"));
+        return Ok(());
+    }
+
+    let mut hasher = Sha256::new();
+    let mut cur = item.offset + NEEDLE_HEADER_LEN as u64;
+    let mut rem = item.payload_len;
+    let mut io_err = None;
+    while rem > 0 {
+        let chunk = rem.min(buf.len() as u64) as usize;
+        if let Err(e) = pread_exact_into(file, cur, &mut buf[..chunk]) {
+            io_err = Some(e);
+            break;
+        }
+        hasher.update(&buf[..chunk]);
+        cur += chunk as u64;
+        rem -= chunk as u64;
+    }
+    if let Some(e) = io_err {
+        report.corrupt_items.push(format!("{label}: {e}"));
+        return Ok(());
+    }
+
+    let actual: [u8; 32] = hasher.finalize().into();
+    if actual != item.sha256 {
+        report
+            .corrupt_items
+            .push(format!("{label}: SHA-256 mismatch"));
+    } else {
+        report.blobs_verified += 1;
+        report.bytes_verified += item.payload_len;
+    }
+    Ok(())
+}
+
+/// Parallel variant of `verify_repo_dir` verifying packs across up to `concurrency` worker threads.
+pub fn verify_repo_dir_with_concurrency(
+    repo_dir: &Path,
+    concurrency: usize,
+) -> Result<VerifyReport, StorageError> {
     let packs_dir = repo_dir.join("packs");
     if !packs_dir.is_dir() {
         return Err(StorageError::NotFound(format!(
@@ -67,17 +184,7 @@ pub fn verify_repo_dir(repo_dir: &Path) -> Result<VerifyReport, StorageError> {
     }
 
     let disk_packs = list_disk_packs(&packs_dir)?;
-    #[derive(Clone)]
-    struct LiveLoc {
-        vol_id: u64,
-        offset: u64,
-        payload_len: u64,
-        seq: u64,
-        kind: ObjectKind,
-        sha256: [u8; 32],
-    }
-
-    let mut winners: HashMap<Vec<u8>, LiveLoc> = HashMap::new();
+    let mut winners: HashMap<Vec<u8>, LiveVerifyLoc> = HashMap::new();
     for (&vid, &file_len) in &disk_packs {
         let ppath = packs_dir.join(pack_filename(vid));
         let mut pf = File::open(&ppath)?;
@@ -122,7 +229,7 @@ pub fn verify_repo_dir(repo_dir: &Path) -> Result<VerifyReport, StorageError> {
                 continue;
             }
             let key = make_blob_key(e.kind, e.id_len, &e.sha256);
-            let cand = LiveLoc {
+            let cand = LiveVerifyLoc {
                 vol_id: vid,
                 offset: e.needle_offset,
                 payload_len: e.payload_len,
@@ -144,72 +251,60 @@ pub fn verify_repo_dir(repo_dir: &Path) -> Result<VerifyReport, StorageError> {
     }
 
     let mut report = VerifyReport::default();
-    let mut open_files: HashMap<u64, File> = HashMap::new();
-    let mut buf = vec![0u8; VERIFY_BUF_BYTES];
-
-    let mut items: Vec<LiveLoc> = winners.into_values().collect();
+    let mut items: Vec<LiveVerifyLoc> = winners.into_values().collect();
     items.sort_by_key(|x| (x.vol_id, x.offset));
 
-    for item in items {
-        let file = match open_files.entry(item.vol_id) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert(File::open(packs_dir.join(pack_filename(item.vol_id)))?)
+    let workers = concurrency.max(1).min(items.len().max(1));
+    if workers <= 1 {
+        let mut open_files: HashMap<u64, File> = HashMap::new();
+        let mut buf = vec![0u8; VERIFY_BUF_BYTES];
+        for item in &items {
+            verify_one_live_item(&packs_dir, &mut open_files, &mut buf, item, &mut report)?;
+        }
+    } else {
+        let next_idx = AtomicUsize::new(0);
+        let worker_results: Vec<Result<VerifyReport, StorageError>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let items_ref = &items;
+                let packs_ref = &packs_dir;
+                let idx_ref = &next_idx;
+                handles.push(s.spawn(move || {
+                    let mut local = VerifyReport::default();
+                    let mut open_files: HashMap<u64, File> = HashMap::new();
+                    let mut buf = vec![0u8; VERIFY_BUF_BYTES];
+                    loop {
+                        let i = idx_ref.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items_ref.get(i) else {
+                            break;
+                        };
+                        verify_one_live_item(
+                            packs_ref,
+                            &mut open_files,
+                            &mut buf,
+                            item,
+                            &mut local,
+                        )?;
+                    }
+                    Ok(local)
+                }));
             }
-        };
-
-        let label = if item.kind == ObjectKind::Config {
-            "config".to_string()
-        } else {
-            format!("{}/{}", item.kind, hex::encode(item.sha256))
-        };
-
-        let mut hbuf = [0u8; NEEDLE_HEADER_LEN];
-        if let Err(e) = pread_exact_into(file, item.offset, &mut hbuf) {
-            report.corrupt_items.push(format!("{label}: {e}"));
-            continue;
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err(StorageError::Other("verify worker thread panicked".to_string()))
+                    })
+                })
+                .collect()
+        });
+        for res in worker_results {
+            let part = res?;
+            report.blobs_verified += part.blobs_verified;
+            report.bytes_verified += part.bytes_verified;
+            report.corrupt_items.extend(part.corrupt_items);
         }
-        let Ok(nh) = NeedleHeader::decode(&hbuf) else {
-            report
-                .corrupt_items
-                .push(format!("{label}: corrupt needle header"));
-            continue;
-        };
-        if nh.kind != item.kind || nh.payload_len != item.payload_len || nh.sha256 != item.sha256 {
-            report
-                .corrupt_items
-                .push(format!("{label}: needle header/TOC mismatch"));
-            continue;
-        }
-
-        let mut hasher = Sha256::new();
-        let mut cur = item.offset + NEEDLE_HEADER_LEN as u64;
-        let mut rem = item.payload_len;
-        let mut io_err = None;
-        while rem > 0 {
-            let chunk = rem.min(buf.len() as u64) as usize;
-            if let Err(e) = pread_exact_into(file, cur, &mut buf[..chunk]) {
-                io_err = Some(e);
-                break;
-            }
-            hasher.update(&buf[..chunk]);
-            cur += chunk as u64;
-            rem -= chunk as u64;
-        }
-        if let Some(e) = io_err {
-            report.corrupt_items.push(format!("{label}: {e}"));
-            continue;
-        }
-
-        let actual: [u8; 32] = hasher.finalize().into();
-        if actual != item.sha256 {
-            report
-                .corrupt_items
-                .push(format!("{label}: SHA-256 mismatch"));
-        } else {
-            report.blobs_verified += 1;
-            report.bytes_verified += item.payload_len;
-        }
+        report.corrupt_items.sort();
     }
 
     // Verify locks if index.redb exists and is readable (purely read-only, zero mutation).

@@ -203,6 +203,8 @@ pub enum StorageError {
     RepoAlreadyExists(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("repository busy: {0}")]
+    RepoBusy(String),
     #[error("checksum mismatch")]
     ChecksumMismatch,
     #[error("invalid input: {0}")]

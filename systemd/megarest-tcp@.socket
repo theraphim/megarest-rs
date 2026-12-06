@@ -1,0 +1,14 @@
+# Instantiate per-address or per-port, e.g.:
+#   systemctl enable --now megarest-tcp@18183.socket
+#   systemctl enable --now megarest-tcp@127.0.0.1:18183.socket
+[Unit]
+Description=MegaRest Backup Storage TCP Socket (%I)
+
+[Socket]
+ListenStream=%I
+Service=megarest.service
+FileDescriptorName=http
+Accept=no
+
+[Install]
+WantedBy=sockets.target

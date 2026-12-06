@@ -1,0 +1,7 @@
+# MegaRest Admin UI operator credentials (bcrypt only; empty fails closed until populated).
+# Reloaded live on SIGHUP (`systemctl reload megarest`) or POST /tools/reload.
+# Generate a bcrypt password hash with: megarest hash
+
+# [[users]]
+# username = "admin"
+# password_hash = "$2b$12$..."

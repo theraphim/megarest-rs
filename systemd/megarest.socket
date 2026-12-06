@@ -1,0 +1,15 @@
+[Unit]
+Description=MegaRest Backup Storage Unix Socket (/run/megarest/server.sock)
+
+[Socket]
+ListenStream=/run/megarest/server.sock
+RuntimeDirectory=megarest
+RuntimeDirectoryPreserve=yes
+SocketUser=megarest
+SocketGroup=megarest
+SocketMode=0660
+FileDescriptorName=http
+Accept=no
+
+[Install]
+WantedBy=sockets.target

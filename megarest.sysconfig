@@ -1,0 +1,52 @@
+# Paths & auth config
+MEGAREST_BASE_PATH="/var/lib/megarest"
+MEGAREST_AUTH_CONFIG_FILE="/etc/megarest/config.toml"
+
+# Listeners (beyond systemd socket activation; if none, binds 127.0.0.1:18183)
+#MEGAREST_LISTEN_HTTP="127.0.0.1:18183"
+#MEGAREST_LISTEN_HTTPS=""
+#MEGAREST_LISTEN_UNIX=""
+#MEGAREST_SYSTEMD_TLS="false"
+#MEGAREST_TLS_CERT_FILE="/etc/megarest/tls.crt"
+#MEGAREST_TLS_KEY_FILE="/etc/megarest/tls.key"
+
+# Pack sizing & local durability tuning
+MEGAREST_PACK_TARGET_SIZE="1GiB"
+MEGAREST_DURABILITY="group_commit"
+#MEGAREST_GROUP_COMMIT_WINDOW="5ms"
+#MEGAREST_STAGE_MEM_LIMIT="4MiB"
+#MEGAREST_MAX_UPLOAD_SIZE="16GiB"
+
+# Sparse hole punching & background pack compaction
+#MEGAREST_PUNCH_HOLE="false"
+#MEGAREST_PUNCH_HOLE_MIN_BYTES="1MiB"
+#MEGAREST_BG_COMPACT_ENABLED="false"
+#MEGAREST_BG_COMPACT_DEAD_RATIO="0.50"
+#MEGAREST_BG_COMPACT_MIN_RECLAIMABLE="64MiB"
+#MEGAREST_BG_COMPACT_CONCURRENCY="1"
+
+# Caching, open repo handles & auth cache
+#MEGAREST_CACHE_BYTES="256MiB"
+#MEGAREST_LOCALFS_FD_CACHE_SIZE="512"
+#MEGAREST_REPO_IDLE_TIMEOUT="60s"
+#MEGAREST_MAX_OPEN_REPOS="256"
+#MEGAREST_AUTH_CACHE_TTL="60s"
+#MEGAREST_TRASH_RETENTION="720h"
+
+# Logging
+#MEGAREST_LOG_LEVEL="info"
+
+# Embedded Admin Web UI
+# Dedicated UI listeners (megarest-ui.socket, MEGAREST_LISTEN_UI_*) are active
+# whenever configured unless MEGAREST_UI_ENABLED="false".
+# Expose UI on main storage listeners with MEGAREST_UI_ENABLED="true" and MEGAREST_UI_ON_MAIN="true".
+#MEGAREST_UI_ENABLED="false"
+#MEGAREST_UI_ON_MAIN="false"
+#MEGAREST_LISTEN_UI_HTTP=""
+#MEGAREST_LISTEN_UI_UNIX=""
+#MEGAREST_UI_USERS_FILE="/etc/megarest/ui-users.toml"
+#MEGAREST_UI_SESSION_SECRET=""
+#MEGAREST_UI_SESSION_SECRET_FILE=""
+#MEGAREST_UI_SESSION_TTL="24h"
+#MEGAREST_UI_TRUSTED_PROXIES="127.0.0.0/8,::1/128"
+#MEGAREST_UI_SLOW_REQUEST_MS="500ms"

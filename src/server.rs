@@ -193,11 +193,11 @@ fn collect_listeners(cfg: &Config) -> Result<CollectedListeners, String> {
     }
 
     if out.plain_tcp.is_empty() && out.tls_tcp.is_empty() && out.unix.is_empty() {
-        let std_tl = std::net::TcpListener::bind("127.0.0.1:8000")
-            .map_err(|e| format!("bind default 127.0.0.1:8000: {e}"))?;
+        let std_tl = std::net::TcpListener::bind("127.0.0.1:18183")
+            .map_err(|e| format!("bind default 127.0.0.1:18183: {e}"))?;
         std_tl
             .set_nonblocking(true)
-            .map_err(|e| format!("nonblocking default 127.0.0.1:8000: {e}"))?;
+            .map_err(|e| format!("nonblocking default 127.0.0.1:18183: {e}"))?;
         out.plain_tcp.push(
             TcpListener::from_std(std_tl)
                 .map_err(|e| format!("tokio default TcpListener: {e}"))?,

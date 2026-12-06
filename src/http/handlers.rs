@@ -1272,9 +1272,9 @@ fn map_storage_error(
     let (status, msg) = match err {
         StorageError::NotFound(_) => (StatusCode::NOT_FOUND, err.to_string()),
         StorageError::AlreadyExists(_) => (StatusCode::FORBIDDEN, err.to_string()),
-        StorageError::RepoAlreadyExists(_) | StorageError::Conflict(_) => {
-            (StatusCode::CONFLICT, err.to_string())
-        }
+        StorageError::RepoAlreadyExists(_)
+        | StorageError::Conflict(_)
+        | StorageError::RepoBusy(_) => (StatusCode::CONFLICT, err.to_string()),
         StorageError::ChecksumMismatch | StorageError::InvalidInput(_) => {
             (StatusCode::BAD_REQUEST, err.to_string())
         }

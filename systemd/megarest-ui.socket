@@ -1,0 +1,16 @@
+[Unit]
+Description=MegaRest Troubleshooting Web UI Unix Socket (/run/megarest/ui.sock)
+
+[Socket]
+ListenStream=/run/megarest/ui.sock
+Service=megarest.service
+RuntimeDirectory=megarest
+RuntimeDirectoryPreserve=yes
+SocketUser=megarest
+SocketGroup=megarest
+SocketMode=0666
+FileDescriptorName=ui
+Accept=no
+
+[Install]
+WantedBy=sockets.target

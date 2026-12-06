@@ -1,0 +1,28 @@
+# MegaRest authentication and per-group storage configuration.
+# Reloaded live on SIGHUP (`systemctl reload megarest`) or via the Admin UI Tools tab.
+# Add users/groups safely with: `megarest config user add ...` or `megarest hash`.
+
+[default]
+backend = "local"
+pack_target_size = "1GiB"
+
+# Global backup user example (can access all groups):
+# [[users]]
+# name = "backup"
+# password_hash = "$2b$12$..." # generate with: megarest hash
+# can_delete = false
+# can_delete_repo = false
+
+[groups.default]
+backend = "local"
+
+# Example S3 group:
+# [groups.offsite]
+# backend = "s3"
+# s3_endpoint = "https://s3.example.internal"
+# s3_bucket = "restic-backups"
+# s3_prefix = "offsite"
+# s3_region = "us-east-1"
+# s3_access_key = "ACCESS_KEY"
+# s3_secret_key_file = "/etc/megarest/offsite-s3.secret"
+# s3_path_style = true
