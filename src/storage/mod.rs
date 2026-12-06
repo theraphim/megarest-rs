@@ -5,6 +5,7 @@ pub mod local_repo;
 pub mod multi_repo;
 pub mod pack_format;
 pub mod redb_index;
+pub mod s3_repo;
 pub mod verify;
 
 use std::fmt;
@@ -297,6 +298,13 @@ pub struct VerifyReport {
     pub locks_verified: u64,
     pub bytes_verified: u64,
     pub corrupt_items: Vec<String>,
+}
+
+impl VerifyReport {
+    #[inline]
+    pub fn corrupt_count(&self) -> usize {
+        self.corrupt_items.len()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

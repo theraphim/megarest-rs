@@ -9,17 +9,21 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use parking_lot::RwLock;
 use tokio::sync::{Mutex, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::auth::{CompiledAuth, EffectiveBackend};
+use crate::cache::S3FifoCache;
 use crate::config::StorageConfig;
 
 use super::fd_cache::{rename_noreplace, sync_dir, FdCache};
 use super::local_repo::{LocalRepo, LocalRepoConfig};
 use super::redb_index::RedbIndex;
+use super::s3_repo::{S3GroupClient, S3LocksStore};
 use super::{
     unix_now_nanos, unix_now_secs, validate_repo_or_group_name, CompactOptions, ObjectRepo,
     RepoStats, StorageError, TrashEntry,
@@ -98,6 +102,7 @@ pub struct MultiRepo {
     base_path: PathBuf,
     cfg: StorageConfig,
     fd_cache: Arc<FdCache>,
+    cache: Arc<S3FifoCache>,
     cancel: CancellationToken,
     compact_sem: Arc<Semaphore>,
     stats: Arc<RwLock<BTreeMap<ObjectRepo, RepoStats>>>,
@@ -108,11 +113,15 @@ pub struct MultiRepo {
 impl MultiRepo {
     pub fn new(base_path: impl Into<PathBuf>, cfg: StorageConfig, cancel: CancellationToken) -> Self {
         let fd_cache = Arc::new(FdCache::new(cfg.localfs_fd_cache_size));
+        let cache = Arc::new(S3FifoCache::new(
+            usize::try_from(cfg.cache_bytes).unwrap_or(usize::MAX),
+        ));
         let compact_sem = Arc::new(Semaphore::new(cfg.bg_compact_concurrency.max(1)));
         Self {
             base_path: base_path.into(),
             cfg,
             fd_cache,
+            cache,
             cancel,
             compact_sem,
             stats: Arc::new(RwLock::new(BTreeMap::new())),
@@ -127,6 +136,17 @@ impl MultiRepo {
 
     pub fn fd_cache(&self) -> &Arc<FdCache> {
         &self.fd_cache
+    }
+
+    pub fn cache(&self) -> &Arc<S3FifoCache> {
+        &self.cache
+    }
+
+    pub fn open_count_sync(&self) -> usize {
+        self.inner
+            .try_lock()
+            .map(|st| st.repos.len())
+            .unwrap_or(0)
     }
 
     pub fn list_repos_with_stats(&self) -> Vec<(ObjectRepo, RepoStats)> {
@@ -277,9 +297,11 @@ impl MultiRepo {
             let repo_dir = self.base_path.join(&key.group).join(&key.repo);
             let local_cfg = LocalRepoConfig::from_storage(&self.cfg, pack_target_size);
             let fd_cache = Arc::clone(&self.fd_cache);
+            let cache = Some(Arc::clone(&self.cache));
+            let rk = Some(key.clone());
 
             let opened_res = tokio::task::spawn_blocking(move || {
-                LocalRepo::open(repo_dir, local_cfg, fd_cache)
+                LocalRepo::open_with_cache(repo_dir, local_cfg, fd_cache, cache, rk)
             })
             .await
             .map_err(|e| StorageError::Other(format!("open_repo panicked: {e}")))?;
@@ -376,6 +398,7 @@ impl MultiRepo {
         let group_dir = self.base_path.join(&key.group);
         let repo_dir = group_dir.join(&key.repo);
         self.fd_cache.invalidate_prefix(&repo_dir);
+        self.cache.invalidate_repo(key);
 
         let key_clone = key.clone();
         let entry = tokio::task::spawn_blocking(move || -> Result<TrashEntry, StorageError> {
@@ -500,6 +523,7 @@ impl MultiRepo {
             let snap = entry.repo.stats_snapshot();
             self.stats.write().insert(k.clone(), snap);
             let _ = entry.repo.close().await;
+            self.cache.invalidate_repo(&k);
             self.inner.lock().await.closing.remove(&k);
             notify.notify_waiters();
         }
@@ -754,6 +778,234 @@ impl MultiRepo {
             self.stats.write().insert(k, snap);
             let _ = entry.repo.close().await;
         }
+    }
+}
+
+/// Top-level unified storage manager routing local groups via [`MultiRepo`] and S3 groups
+/// via [`S3GroupClient`], sharing [`FdCache`], [`S3FifoCache`], and `.s3-locks.redb`.
+pub struct StorageManager {
+    local: Arc<MultiRepo>,
+    s3_locks: Arc<S3LocksStore>,
+    s3_groups: ArcSwap<HashMap<String, Arc<S3GroupClient>>>,
+    storage_cfg: StorageConfig,
+    cancel: CancellationToken,
+    warm_cancel: Mutex<Option<CancellationToken>>,
+    warm_handles: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl StorageManager {
+    pub fn open(
+        storage_cfg: StorageConfig,
+        cancel: CancellationToken,
+    ) -> Result<Self, StorageError> {
+        fs::create_dir_all(&storage_cfg.base_path)?;
+        let s3_locks = Arc::new(S3LocksStore::open(
+            storage_cfg.base_path.join(".s3-locks.redb"),
+        )?);
+        let local = Arc::new(MultiRepo::new(
+            storage_cfg.base_path.clone(),
+            storage_cfg.clone(),
+            cancel.child_token(),
+        ));
+        Ok(Self {
+            local,
+            s3_locks,
+            s3_groups: ArcSwap::from_pointee(HashMap::new()),
+            storage_cfg,
+            cancel,
+            warm_cancel: Mutex::new(None),
+            warm_handles: Mutex::new(Vec::new()),
+        })
+    }
+
+    #[inline]
+    pub fn local(&self) -> &Arc<MultiRepo> {
+        &self.local
+    }
+
+    #[inline]
+    pub fn cache(&self) -> &Arc<S3FifoCache> {
+        self.local.cache()
+    }
+
+    #[inline]
+    pub fn fd_cache(&self) -> &Arc<FdCache> {
+        self.local.fd_cache()
+    }
+
+    #[inline]
+    pub fn s3_locks(&self) -> &Arc<S3LocksStore> {
+        &self.s3_locks
+    }
+
+    #[inline]
+    pub fn storage_cfg(&self) -> &StorageConfig {
+        &self.storage_cfg
+    }
+
+    pub fn s3_group(&self, group: &str) -> Option<Arc<S3GroupClient>> {
+        self.s3_groups.load().get(group).cloned()
+    }
+
+    pub fn s3_groups_snapshot(&self) -> Arc<HashMap<String, Arc<S3GroupClient>>> {
+        self.s3_groups.load_full()
+    }
+
+    pub fn insert_s3_group(&self, client: Arc<S3GroupClient>) {
+        let mut next = (*self.s3_groups.load_full()).clone();
+        next.insert(client.group().to_string(), client);
+        self.s3_groups.store(Arc::new(next));
+    }
+
+    /// Rebuilds the S3 group client map from `auth` and atomically swaps it in.
+    ///
+    /// When `bg_warm` is true, cancels any in-flight warmers and launches bounded-concurrency
+    /// local & S3 stats warming tasks under `self.cancel`.
+    pub async fn sync_groups(&self, auth: &CompiledAuth, bg_warm: bool) -> Result<(), StorageError> {
+        let mut new_s3 = HashMap::new();
+        let mut local_groups = Vec::new();
+        let old_s3 = self.s3_groups.load_full();
+
+        for (group_name, group_cfg) in &auth.groups {
+            match &group_cfg.backend {
+                EffectiveBackend::Local { .. } => {
+                    local_groups.push(group_name.clone());
+                }
+                EffectiveBackend::S3(s3_cfg) => {
+                    let client = Arc::new(S3GroupClient::from_config(
+                        group_name.clone(),
+                        s3_cfg,
+                        Arc::clone(&self.s3_locks),
+                        Arc::clone(self.cache()),
+                        &self.storage_cfg,
+                    )?);
+                    // Preserve any already-warmed repo stats across reloads when endpoint didn't wipe.
+                    if let Some(prev) = old_s3.get(group_name) {
+                        for (rk, _) in prev.list_repos_with_stats() {
+                            if prev.get_cached_stats(&rk.repo).is_some() {
+                                let _ = client.create_repo(&rk.repo);
+                            }
+                        }
+                    }
+                    new_s3.insert(group_name.clone(), client);
+                }
+            }
+        }
+
+        let s3_clients: Vec<Arc<S3GroupClient>> = new_s3.values().cloned().collect();
+        self.s3_groups.store(Arc::new(new_s3));
+
+        if bg_warm {
+            self.spawn_warm_tasks(local_groups, s3_clients).await;
+        }
+        Ok(())
+    }
+
+    async fn spawn_warm_tasks(
+        &self,
+        local_groups: Vec<String>,
+        s3_clients: Vec<Arc<S3GroupClient>>,
+    ) {
+        if let Some(prev) = self.warm_cancel.lock().await.take() {
+            prev.cancel();
+        }
+        let old_handles = {
+            let mut g = self.warm_handles.lock().await;
+            std::mem::take(&mut *g)
+        };
+        for h in old_handles {
+            let _ = h.await;
+        }
+
+        let child = self.cancel.child_token();
+        *self.warm_cancel.lock().await = Some(child.clone());
+        let mut handles = Vec::new();
+
+        if !local_groups.is_empty() {
+            let local = Arc::clone(&self.local);
+            let lc = child.clone();
+            handles.push(tokio::spawn(async move {
+                if !lc.is_cancelled() {
+                    local.warm_local_stats(&local_groups).await;
+                }
+            }));
+        }
+
+        if !s3_clients.is_empty() {
+            let sem = Arc::new(Semaphore::new(4));
+            for client in s3_clients {
+                let c = child.clone();
+                let s = Arc::clone(&sem);
+                handles.push(tokio::spawn(async move {
+                    let Ok(_permit) = s.acquire_owned().await else {
+                        return;
+                    };
+                    if !c.is_cancelled() {
+                        let _ = client.warm_group_stats(c).await;
+                    }
+                }));
+            }
+        }
+
+        *self.warm_handles.lock().await = handles;
+    }
+
+    pub async fn spawn_background_tasks(&self) {
+        self.local.spawn_background_tasks().await;
+    }
+
+    /// Triggers bounded-concurrency rescan across all active S3 groups.
+    pub async fn rescan_all_s3(&self) {
+        let clients: Vec<Arc<S3GroupClient>> = self.s3_groups.load().values().cloned().collect();
+        let sem = Arc::new(Semaphore::new(4));
+        let mut handles = Vec::with_capacity(clients.len());
+        for c in clients {
+            let s = Arc::clone(&sem);
+            let cancel = self.cancel.clone();
+            handles.push(tokio::spawn(async move {
+                let Ok(_permit) = s.acquire_owned().await else {
+                    return;
+                };
+                if !cancel.is_cancelled() {
+                    let _ = c.warm_group_stats(cancel).await;
+                }
+            }));
+        }
+        for h in handles {
+            let _ = h.await;
+        }
+    }
+
+    /// Returns merged point-in-time repo stats for all known local and S3 repositories `(key, stats, is_s3)`.
+    pub fn all_repo_stats(&self) -> Vec<(ObjectRepo, RepoStats, bool)> {
+        let mut merged: BTreeMap<ObjectRepo, (RepoStats, bool)> = BTreeMap::new();
+        for (rk, st) in self.local.list_repos_with_stats() {
+            merged.insert(rk, (st, false));
+        }
+        for client in self.s3_groups.load().values() {
+            for (rk, st) in client.list_repos_with_stats() {
+                merged.insert(rk, (st, true));
+            }
+        }
+        merged
+            .into_iter()
+            .map(|(rk, (st, is_s3))| (rk, st, is_s3))
+            .collect()
+    }
+
+    pub async fn shutdown(&self) {
+        self.cancel.cancel();
+        if let Some(wc) = self.warm_cancel.lock().await.take() {
+            wc.cancel();
+        }
+        let handles = {
+            let mut g = self.warm_handles.lock().await;
+            std::mem::take(&mut *g)
+        };
+        for h in handles {
+            let _ = h.await;
+        }
+        self.local.shutdown().await;
     }
 }
 
@@ -1065,5 +1317,49 @@ mod tests {
         mr2.warm_local_stats(&["g".to_string()]).await;
         assert_eq!(mr2.list_repos_with_stats().len(), 4);
         mr2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn storage_manager_routes_local_and_s3_and_merges_stats() {
+        use object_store::memory::InMemory;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open(test_storage_cfg(dir.path()), CancellationToken::new()).unwrap();
+
+        let local_key = ObjectRepo {
+            group: "localgrp".to_string(),
+            repo: "r1".to_string(),
+        };
+        mgr.local().create_repo(&local_key, 1024 * 1024).await.unwrap();
+        {
+            let g = mgr.local().open_repo(&local_key, 1024 * 1024).await.unwrap();
+            g.put_blob_bytes(ObjectId::config(), b"cfg").await.unwrap();
+        }
+
+        let mem: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let s3_client = Arc::new(S3GroupClient::from_store(
+            "s3grp".to_string(),
+            "pfx".to_string(),
+            mem,
+            Arc::clone(mgr.s3_locks()),
+            Arc::clone(mgr.cache()),
+            1024 * 1024,
+            10 * 1024 * 1024,
+        ));
+        mgr.insert_s3_group(Arc::clone(&s3_client));
+        s3_client.create_repo("r2").unwrap();
+        s3_client
+            .put_blob_bytes("r2", ObjectId::config(), b"s3cfg")
+            .await
+            .unwrap();
+
+        let all = mgr.all_repo_stats();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().any(|(k, _, is_s3)| k == &local_key && !*is_s3));
+        assert!(all
+            .iter()
+            .any(|(k, st, is_s3)| k.group == "s3grp" && k.repo == "r2" && *is_s3 && st.initialized));
+
+        mgr.shutdown().await;
     }
 }

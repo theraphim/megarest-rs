@@ -18,6 +18,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::cache::{CACHE_MAX_RANGE_BYTES, CacheKey, S3FifoCache};
 use crate::config::{DurabilityMode, StorageConfig};
 
 use super::fd_cache::{
@@ -34,7 +35,7 @@ use super::redb_index::{
 };
 use super::{
     unix_now_secs, BlobEntry, CompactOptions, CompactProgress, CompactReport, ObjectId,
-    ObjectKind, PackSummary, RepoStats, StorageError, VerifyProgress, VerifyReport,
+    ObjectKind, ObjectRepo, PackSummary, RepoStats, StorageError, VerifyProgress, VerifyReport,
 };
 
 const IO_BUF_BYTES: usize = 256 * 1024;
@@ -190,6 +191,8 @@ pub struct LocalRepo {
     cfg: LocalRepoConfig,
     index: Arc<RedbIndex>,
     fd_cache: Arc<FdCache>,
+    cache: Option<Arc<S3FifoCache>>,
+    repo_key: Option<Arc<ObjectRepo>>,
     io_lock: Arc<RwLock<()>>,
     compact_lock: tokio::sync::Mutex<()>,
     stats: Arc<parking_lot::RwLock<RepoStats>>,
@@ -204,7 +207,18 @@ impl LocalRepo {
         cfg: LocalRepoConfig,
         fd_cache: Arc<FdCache>,
     ) -> Result<Self, StorageError> {
+        Self::open_with_cache(repo_dir, cfg, fd_cache, None, None)
+    }
+
+    pub fn open_with_cache(
+        repo_dir: impl Into<PathBuf>,
+        cfg: LocalRepoConfig,
+        fd_cache: Arc<FdCache>,
+        cache: Option<Arc<S3FifoCache>>,
+        repo_key: Option<ObjectRepo>,
+    ) -> Result<Self, StorageError> {
         let repo_dir = repo_dir.into();
+        let repo_key = repo_key.map(Arc::new);
         let open_res = RedbIndex::open_or_rebuild(&repo_dir)?;
         let index = Arc::new(open_res.index);
         let stats = Arc::new(parking_lot::RwLock::new(open_res.stats));
@@ -215,6 +229,8 @@ impl LocalRepo {
             cfg.clone(),
             Arc::clone(&index),
             Arc::clone(&fd_cache),
+            cache.clone(),
+            repo_key.clone(),
             Arc::clone(&io_lock),
             Arc::clone(&stats),
             open_res.watermark,
@@ -231,6 +247,8 @@ impl LocalRepo {
             cfg,
             index,
             fd_cache,
+            cache,
+            repo_key,
             io_lock,
             compact_lock: tokio::sync::Mutex::new(()),
             stats,
@@ -471,18 +489,39 @@ impl LocalRepo {
             .checked_add(NEEDLE_HEADER_LEN as u64)
             .and_then(|x| x.checked_add(start))
             .ok_or_else(|| StorageError::InvalidInput("offset overflow".to_string()))?;
+        let cache_key = if len <= CACHE_MAX_RANGE_BYTES {
+            self.cache.as_ref().zip(self.repo_key.as_ref()).map(|(c, rk)| {
+                (
+                    Arc::clone(c),
+                    CacheKey::local_slice(Arc::clone(rk), loc.vol_id, abs_offset, target as u32),
+                )
+            })
+        } else {
+            None
+        };
+        if let Some((cache, key)) = &cache_key
+            && let Some((cached, _)) = cache.get(key)
+        {
+            return Ok(cached);
+        }
+
         let pack_path = self.repo_dir.join("packs").join(pack_filename(loc.vol_id));
 
         let io_guard = Arc::clone(&self.io_lock).read_owned().await;
         let fd_cache = Arc::clone(&self.fd_cache);
-        tokio::task::spawn_blocking(move || {
+        let bytes = tokio::task::spawn_blocking(move || {
             let _guard = io_guard;
             let file = fd_cache.open_or_get(&pack_path)?;
             let bytes = pread_exact(&file, abs_offset, target)?;
-            Ok(bytes)
+            Ok::<Bytes, StorageError>(bytes)
         })
         .await
-        .map_err(|e| StorageError::Other(format!("pread task panicked: {e}")))?
+        .map_err(|e| StorageError::Other(format!("pread task panicked: {e}")))??;
+
+        if let Some((cache, key)) = cache_key {
+            cache.insert(key, bytes.clone());
+        }
+        Ok(bytes)
     }
 
     pub async fn stream_blob_range(
@@ -491,10 +530,12 @@ impl LocalRepo {
         start: u64,
         len: u64,
     ) -> Result<mpsc::Receiver<Result<Bytes, StorageError>>, StorageError> {
-        if id.kind == ObjectKind::Locks {
+        if id.kind == ObjectKind::Locks || len <= CACHE_MAX_RANGE_BYTES {
             let data = self.read_blob_range(id, start, len).await?;
             let (tx, rx) = mpsc::channel(2);
-            let _ = tx.send(Ok(data)).await;
+            if !data.is_empty() {
+                let _ = tx.send(Ok(data)).await;
+            }
             return Ok(rx);
         }
 
@@ -510,9 +551,6 @@ impl LocalRepo {
         }
 
         let (tx, rx) = mpsc::channel(8);
-        if len == 0 {
-            return Ok(rx);
-        }
 
         let abs_start = loc
             .needle_offset
@@ -958,6 +996,9 @@ impl LocalRepo {
         mut progress: Option<Box<dyn FnMut(VerifyProgress) + Send>>,
     ) -> Result<VerifyReport, StorageError> {
         self.fd_cache.invalidate_prefix(&self.repo_dir);
+        if let (Some(cache), Some(rk)) = (&self.cache, &self.repo_key) {
+            cache.invalidate_repo(rk);
+        }
 
         let blobs = self.index.list_all_blobs()?;
         let locks = self.index.list_all_locks()?;
@@ -1082,6 +1123,9 @@ impl LocalRepo {
             let _ = handle.await;
         }
         self.fd_cache.invalidate_prefix(&self.repo_dir);
+        if let (Some(cache), Some(rk)) = (&self.cache, &self.repo_key) {
+            cache.invalidate_repo(rk);
+        }
         self.index.close();
         Ok(())
     }
@@ -1102,6 +1146,8 @@ struct WriterActorState {
     cfg: LocalRepoConfig,
     index: Arc<RedbIndex>,
     fd_cache: Arc<FdCache>,
+    cache: Option<Arc<S3FifoCache>>,
+    repo_key: Option<Arc<ObjectRepo>>,
     io_lock: Arc<RwLock<()>>,
     stats: Arc<parking_lot::RwLock<RepoStats>>,
     watermark: Watermark,
@@ -1119,6 +1165,8 @@ impl WriterActorState {
         cfg: LocalRepoConfig,
         index: Arc<RedbIndex>,
         fd_cache: Arc<FdCache>,
+        cache: Option<Arc<S3FifoCache>>,
+        repo_key: Option<Arc<ObjectRepo>>,
         io_lock: Arc<RwLock<()>>,
         stats: Arc<parking_lot::RwLock<RepoStats>>,
         watermark: Watermark,
@@ -1144,6 +1192,8 @@ impl WriterActorState {
             cfg,
             index,
             fd_cache,
+            cache,
+            repo_key,
             io_lock,
             stats,
             watermark,
@@ -1975,6 +2025,9 @@ impl WriterActorState {
             for &vid in &to_remove {
                 let p = packs_dir.join(pack_filename(vid));
                 self.fd_cache.invalidate(&p);
+                if let (Some(cache), Some(rk)) = (&self.cache, &self.repo_key) {
+                    cache.invalidate_vol(rk, vid);
+                }
                 let _ = fs::remove_file(&p);
             }
             let _ = sync_dir(&packs_dir);
@@ -2109,6 +2162,9 @@ impl WriterActorState {
             for &old_vid in old_vol_ids {
                 let p = packs_dir.join(pack_filename(old_vid));
                 self.fd_cache.invalidate(&p);
+                if let (Some(cache), Some(rk)) = (&self.cache, &self.repo_key) {
+                    cache.invalidate_vol(rk, old_vid);
+                }
                 let _ = fs::remove_file(&p);
             }
             if new_is_empty {
@@ -2208,6 +2264,9 @@ impl WriterActorState {
 
         let _wg = self.io_lock.blocking_write();
         self.fd_cache.invalidate_prefix(&self.repo_dir);
+        if let (Some(cache), Some(rk)) = (&self.cache, &self.repo_key) {
+            cache.invalidate_repo(rk);
+        }
 
         let outcome = self.index.rebuild_exclusive(preserve_locks)?;
         self.watermark = outcome.watermark;
@@ -2700,6 +2759,80 @@ mod tests {
         repo.reindex().await.unwrap();
         assert!(matches!(repo.head_blob(&ids[0].0), Err(StorageError::NotFound(_))));
         assert_eq!(repo.list_blobs(ObjectKind::Data).unwrap().len(), 15);
+
+        repo.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn s3fifo_cache_caches_small_ranges_bypasses_large_and_verify() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("cache-repo");
+        make_empty_repo(&repo_dir);
+        let fd_cache = Arc::new(FdCache::new(32));
+        let s3fifo = Arc::new(S3FifoCache::new(4 * 1024 * 1024));
+        let rk = ObjectRepo {
+            group: "grp".to_string(),
+            repo: "repo".to_string(),
+        };
+        let repo = LocalRepo::open_with_cache(
+            &repo_dir,
+            test_cfg(64 * 1024 * 1024),
+            fd_cache,
+            Some(Arc::clone(&s3fifo)),
+            Some(rk.clone()),
+        )
+        .unwrap();
+
+        let small_data = vec![0x42u8; 4096];
+        let small_sha: [u8; 32] = Sha256::digest(&small_data).into();
+        let small_id = ObjectId::with_digest(ObjectKind::Index, small_sha).unwrap();
+        repo.put_blob_bytes(small_id, &small_data).await.unwrap();
+
+        let large_data = vec![0x99u8; 300 * 1024];
+        let large_sha: [u8; 32] = Sha256::digest(&large_data).into();
+        let large_id = ObjectId::with_digest(ObjectKind::Data, large_sha).unwrap();
+        repo.put_blob_bytes(large_id, &large_data).await.unwrap();
+
+        // First read misses and inserts <= 256KiB slice.
+        assert_eq!(
+            repo.read_blob_range(&small_id, 0, small_data.len() as u64)
+                .await
+                .unwrap()
+                .as_ref(),
+            &small_data[..]
+        );
+        let st1 = s3fifo.detailed_stats();
+        assert_eq!(st1.misses, 1);
+        assert_eq!(st1.entries, 1);
+
+        // Second read (via stream_blob_range too) hits Small queue!
+        let mut rx = repo
+            .stream_blob_range(&small_id, 0, small_data.len() as u64)
+            .await
+            .unwrap();
+        let streamed = rx.recv().await.unwrap().unwrap();
+        assert_eq!(streamed.as_ref(), &small_data[..]);
+        let st2 = s3fifo.detailed_stats();
+        assert_eq!(st2.hits_small, 1);
+
+        // Reading > 256KiB bypasses S3FifoCache completely.
+        let mut lrx = repo
+            .stream_blob_range(&large_id, 0, large_data.len() as u64)
+            .await
+            .unwrap();
+        let mut got_large = Vec::new();
+        while let Some(chunk) = lrx.recv().await {
+            got_large.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(got_large, large_data);
+        let st3 = s3fifo.detailed_stats();
+        assert_eq!(st3.entries, 1);
+        assert_eq!(st3.misses, 1);
+
+        // Verify bypasses cache and invalidates cached repo entries.
+        let report = repo.verify(CancellationToken::new(), None).await.unwrap();
+        assert_eq!(report.corrupt_count(), 0);
+        assert_eq!(s3fifo.detailed_stats().entries, 0);
 
         repo.close().await.unwrap();
     }
