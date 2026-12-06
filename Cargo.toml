@@ -27,7 +27,12 @@ base64 = "0.22"
 hex = "0.4"
 rand = "0.9"
 arc-swap = "1"
+bytes = "1"
+libc = "0.2"
 parking_lot = "0.12"
+redb = "2"
+tokio-util = "0.7"
+uuid = { version = "1", features = ["v4"] }
 thiserror = "2"
 anyhow = "1"
 

@@ -1,0 +1,1069 @@
+//! Coalesced multi-repository manager, RAII `RepoGuard`, idle/LRU eviction,
+//! soft-delete trash lifecycle, auto-purge, and bounded background compaction.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::RwLock;
+use tokio::sync::{Mutex, Notify, Semaphore};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::config::StorageConfig;
+
+use super::fd_cache::{rename_noreplace, sync_dir, FdCache};
+use super::local_repo::{LocalRepo, LocalRepoConfig};
+use super::redb_index::RedbIndex;
+use super::{
+    unix_now_nanos, unix_now_secs, validate_repo_or_group_name, CompactOptions, ObjectRepo,
+    RepoStats, StorageError, TrashEntry,
+};
+
+const OPEN_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct RepoEntry {
+    repo: Arc<LocalRepo>,
+    active_refs: AtomicUsize,
+    last_used_unix: AtomicU64,
+}
+
+#[derive(Default)]
+struct MultiRepoState {
+    repos: HashMap<ObjectRepo, Arc<RepoEntry>>,
+    pending_open: HashMap<ObjectRepo, Arc<Notify>>,
+    closing: HashMap<ObjectRepo, Arc<Notify>>,
+    closed: bool,
+}
+
+struct OpenSlotGuard {
+    key: ObjectRepo,
+    inner: Arc<Mutex<MultiRepoState>>,
+    notify: Arc<Notify>,
+    armed: bool,
+}
+
+impl OpenSlotGuard {
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for OpenSlotGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Ok(mut st) = self.inner.try_lock() {
+                st.pending_open.remove(&self.key);
+            }
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+/// RAII handle holding an active reference on an open `LocalRepo`.
+///
+/// Decrements `active_refs` and updates `last_used_unix` + cached `RepoStats` on drop so
+/// `ref_count` leaks on `?` early returns are structurally impossible.
+pub struct RepoGuard {
+    key: ObjectRepo,
+    entry: Arc<RepoEntry>,
+    stats_map: Arc<RwLock<BTreeMap<ObjectRepo, RepoStats>>>,
+}
+
+impl Deref for RepoGuard {
+    type Target = LocalRepo;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entry.repo
+    }
+}
+
+impl Drop for RepoGuard {
+    fn drop(&mut self) {
+        self.entry
+            .last_used_unix
+            .store(unix_now_secs(), Ordering::Release);
+        let snap = self.entry.repo.stats_snapshot();
+        self.stats_map.write().insert(self.key.clone(), snap);
+        self.entry.active_refs.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub struct MultiRepo {
+    base_path: PathBuf,
+    cfg: StorageConfig,
+    fd_cache: Arc<FdCache>,
+    cancel: CancellationToken,
+    compact_sem: Arc<Semaphore>,
+    stats: Arc<RwLock<BTreeMap<ObjectRepo, RepoStats>>>,
+    inner: Arc<Mutex<MultiRepoState>>,
+    bg_handles: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl MultiRepo {
+    pub fn new(base_path: impl Into<PathBuf>, cfg: StorageConfig, cancel: CancellationToken) -> Self {
+        let fd_cache = Arc::new(FdCache::new(cfg.localfs_fd_cache_size));
+        let compact_sem = Arc::new(Semaphore::new(cfg.bg_compact_concurrency.max(1)));
+        Self {
+            base_path: base_path.into(),
+            cfg,
+            fd_cache,
+            cancel,
+            compact_sem,
+            stats: Arc::new(RwLock::new(BTreeMap::new())),
+            inner: Arc::new(Mutex::new(MultiRepoState::default())),
+            bg_handles: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn base_path(&self) -> &Path {
+        &self.base_path
+    }
+
+    pub fn fd_cache(&self) -> &Arc<FdCache> {
+        &self.fd_cache
+    }
+
+    pub fn list_repos_with_stats(&self) -> Vec<(ObjectRepo, RepoStats)> {
+        self.stats
+            .read()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    pub fn get_cached_stats(&self, key: &ObjectRepo) -> Option<RepoStats> {
+        if let Ok(st) = self.inner.try_lock()
+            && let Some(entry) = st.repos.get(key)
+        {
+            return Some(entry.repo.stats_snapshot());
+        }
+        self.stats.read().get(key).cloned()
+    }
+
+    pub fn update_stats(&self, key: ObjectRepo, stats: RepoStats) {
+        self.stats.write().insert(key, stats);
+    }
+
+    pub fn remove_stats(&self, key: &ObjectRepo) {
+        self.stats.write().remove(key);
+    }
+
+    /// Creates a new local repository directory `{group}/{repo}/{packs,tmp}` atomically.
+    pub async fn create_repo(
+        &self,
+        key: &ObjectRepo,
+        pack_target_size: u64,
+    ) -> Result<(), StorageError> {
+        validate_repo_or_group_name(&key.group).map_err(StorageError::InvalidInput)?;
+        validate_repo_or_group_name(&key.repo).map_err(StorageError::InvalidInput)?;
+
+        {
+            let st = self.inner.lock().await;
+            if st.closed {
+                return Err(StorageError::Cancelled);
+            }
+            if st.repos.contains_key(key)
+                || st.pending_open.contains_key(key)
+                || st.closing.contains_key(key)
+            {
+                return Err(StorageError::RepoAlreadyExists(key.to_string()));
+            }
+        }
+
+        let group_dir = self.base_path.join(&key.group);
+        let repo_dir = group_dir.join(&key.repo);
+        let key_clone = key.clone();
+        let base_path = self.base_path.clone();
+
+        tokio::task::spawn_blocking(move || -> Result<(), StorageError> {
+            fs::create_dir_all(&group_dir)?;
+            if repo_dir.exists() {
+                return Err(StorageError::RepoAlreadyExists(key_clone.to_string()));
+            }
+
+            let stage_dir = group_dir.join(format!(".creating-{}-{}", key_clone.repo, Uuid::new_v4()));
+            fs::create_dir_all(stage_dir.join("packs"))?;
+            fs::create_dir_all(stage_dir.join("tmp"))?;
+
+            if let Err(e) = rename_noreplace(&stage_dir, &repo_dir) {
+                let _ = fs::remove_dir_all(&stage_dir);
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    return Err(StorageError::RepoAlreadyExists(key_clone.to_string()));
+                }
+                return Err(StorageError::Io(e));
+            }
+            sync_dir(&group_dir)?;
+            let _ = sync_dir(&base_path);
+            Ok(())
+        })
+        .await
+        .map_err(|e| StorageError::Other(format!("create_repo panicked: {e}")))??;
+
+        let _ = pack_target_size;
+        self.stats.write().insert(
+            key.clone(),
+            RepoStats {
+                initialized: true,
+                ..Default::default()
+            },
+        );
+        Ok(())
+    }
+
+    /// Opens (or acquires a cached reference to) a local repository, coalescing concurrent opens.
+    pub async fn open_repo(
+        &self,
+        key: &ObjectRepo,
+        pack_target_size: u64,
+    ) -> Result<RepoGuard, StorageError> {
+        validate_repo_or_group_name(&key.group).map_err(StorageError::InvalidInput)?;
+        validate_repo_or_group_name(&key.repo).map_err(StorageError::InvalidInput)?;
+
+        let deadline = tokio::time::Instant::now() + OPEN_WAIT_TIMEOUT;
+        loop {
+            let open_notify = {
+                let mut st = self.inner.lock().await;
+                if st.closed {
+                    return Err(StorageError::Cancelled);
+                }
+                if let Some(entry) = st.repos.get(key) {
+                    entry.active_refs.fetch_add(1, Ordering::AcqRel);
+                    entry
+                        .last_used_unix
+                        .store(unix_now_secs(), Ordering::Release);
+                    let snap = entry.repo.stats_snapshot();
+                    self.stats.write().insert(key.clone(), snap);
+                    return Ok(RepoGuard {
+                        key: key.clone(),
+                        entry: Arc::clone(entry),
+                        stats_map: Arc::clone(&self.stats),
+                    });
+                }
+                if let Some(n) = st.closing.get(key) {
+                    let wait = Arc::clone(n);
+                    drop(st);
+                    tokio::time::timeout_at(deadline, wait.notified())
+                        .await
+                        .map_err(|_| StorageError::Other("timed out waiting for repo close".to_string()))?;
+                    continue;
+                }
+                if let Some(n) = st.pending_open.get(key) {
+                    let wait = Arc::clone(n);
+                    drop(st);
+                    tokio::time::timeout_at(deadline, wait.notified())
+                        .await
+                        .map_err(|_| StorageError::Other("timed out waiting for repo open".to_string()))?;
+                    continue;
+                }
+
+                let notify = Arc::new(Notify::new());
+                st.pending_open.insert(key.clone(), Arc::clone(&notify));
+                notify
+            };
+
+            let slot_guard = OpenSlotGuard {
+                key: key.clone(),
+                inner: Arc::clone(&self.inner),
+                notify: Arc::clone(&open_notify),
+                armed: true,
+            };
+
+            let repo_dir = self.base_path.join(&key.group).join(&key.repo);
+            let local_cfg = LocalRepoConfig::from_storage(&self.cfg, pack_target_size);
+            let fd_cache = Arc::clone(&self.fd_cache);
+
+            let opened_res = tokio::task::spawn_blocking(move || {
+                LocalRepo::open(repo_dir, local_cfg, fd_cache)
+            })
+            .await
+            .map_err(|e| StorageError::Other(format!("open_repo panicked: {e}")))?;
+
+            let mut st = self.inner.lock().await;
+            st.pending_open.remove(key);
+            slot_guard.disarm();
+
+            match opened_res {
+                Ok(repo) => {
+                    if st.closed {
+                        drop(st);
+                        open_notify.notify_waiters();
+                        let _ = repo.close().await;
+                        return Err(StorageError::Cancelled);
+                    }
+                    let repo = Arc::new(repo);
+                    let snap = repo.stats_snapshot();
+                    let entry = Arc::new(RepoEntry {
+                        repo,
+                        active_refs: AtomicUsize::new(1),
+                        last_used_unix: AtomicU64::new(unix_now_secs()),
+                    });
+                    st.repos.insert(key.clone(), Arc::clone(&entry));
+                    self.stats.write().insert(key.clone(), snap);
+                    drop(st);
+                    open_notify.notify_waiters();
+                    return Ok(RepoGuard {
+                        key: key.clone(),
+                        entry,
+                        stats_map: Arc::clone(&self.stats),
+                    });
+                }
+                Err(e) => {
+                    drop(st);
+                    open_notify.notify_waiters();
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// Soft-deletes `{group}/{repo}` to `{group}/.trash-{repo}-{unixnano}` if idle.
+    pub async fn delete_repo(&self, key: &ObjectRepo) -> Result<TrashEntry, StorageError> {
+        validate_repo_or_group_name(&key.group).map_err(StorageError::InvalidInput)?;
+        validate_repo_or_group_name(&key.repo).map_err(StorageError::InvalidInput)?;
+
+        let (entry_opt, close_notify) = {
+            let mut st = self.inner.lock().await;
+            if st.closed {
+                return Err(StorageError::Cancelled);
+            }
+            if st.pending_open.contains_key(key) || st.closing.contains_key(key) {
+                return Err(StorageError::Conflict(format!(
+                    "repository {key} has pending open/close operation"
+                )));
+            }
+            let entry_opt = if let Some(entry) = st.repos.get(key) {
+                if entry.active_refs.load(Ordering::Acquire) > 0
+                    || entry.repo.stats_snapshot().compaction_in_progress
+                {
+                    return Err(StorageError::Conflict(format!(
+                        "repository {key} is currently in use"
+                    )));
+                }
+                st.repos.remove(key)
+            } else {
+                None
+            };
+            let notify = Arc::new(Notify::new());
+            st.closing.insert(key.clone(), Arc::clone(&notify));
+            (entry_opt, notify)
+        };
+
+        let res = self.perform_soft_delete(key, entry_opt).await;
+
+        {
+            let mut st = self.inner.lock().await;
+            st.closing.remove(key);
+        }
+        close_notify.notify_waiters();
+        res
+    }
+
+    async fn perform_soft_delete(
+        &self,
+        key: &ObjectRepo,
+        entry_opt: Option<Arc<RepoEntry>>,
+    ) -> Result<TrashEntry, StorageError> {
+        if let Some(entry) = entry_opt {
+            let _ = entry.repo.close().await;
+        }
+
+        let group_dir = self.base_path.join(&key.group);
+        let repo_dir = group_dir.join(&key.repo);
+        self.fd_cache.invalidate_prefix(&repo_dir);
+
+        let key_clone = key.clone();
+        let entry = tokio::task::spawn_blocking(move || -> Result<TrashEntry, StorageError> {
+            if !repo_dir.join("packs").is_dir() {
+                return Err(StorageError::NotFound(format!(
+                    "repository {key_clone} does not exist"
+                )));
+            }
+            let now_ns = unix_now_nanos();
+            let trash_name = format!(".trash-{}-{now_ns}", key_clone.repo);
+            let trash_path = group_dir.join(&trash_name);
+            rename_noreplace(&repo_dir, &trash_path)?;
+            sync_dir(&group_dir)?;
+            let disk_bytes = dir_disk_bytes(&trash_path);
+            Ok(TrashEntry {
+                group: key_clone.group,
+                repo: key_clone.repo,
+                trash_name,
+                deleted_at_unix_ns: now_ns,
+                disk_bytes,
+            })
+        })
+        .await
+        .map_err(|e| StorageError::Other(format!("delete_repo panicked: {e}")))??;
+
+        self.stats.write().remove(key);
+        Ok(entry)
+    }
+
+    /// Scans local groups on disk and warms cached `RepoStats` for repositories not yet loaded.
+    pub async fn warm_local_stats(&self, local_groups: &[String]) {
+        for group in local_groups {
+            if self.cancel.is_cancelled() {
+                return;
+            }
+            let group_dir = self.base_path.join(group);
+            let Ok(entries) = fs::read_dir(&group_dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if self.cancel.is_cancelled() {
+                    return;
+                }
+                let name = entry.file_name();
+                let Some(repo_name) = name.to_str() else {
+                    continue;
+                };
+                if repo_name.starts_with('.') || validate_repo_or_group_name(repo_name).is_err() {
+                    continue;
+                }
+                let repo_dir = entry.path();
+                if !repo_dir.join("packs").is_dir() {
+                    continue;
+                }
+                let key = ObjectRepo {
+                    group: group.clone(),
+                    repo: repo_name.to_string(),
+                };
+                if self.stats.read().contains_key(&key) {
+                    continue;
+                }
+                if let Ok(open_res) =
+                    tokio::task::spawn_blocking(move || RedbIndex::open_or_rebuild(&repo_dir)).await
+                    && let Ok(res) = open_res
+                {
+                    let stats = res.stats;
+                    res.index.close();
+                    self.stats.write().insert(key, stats);
+                }
+            }
+        }
+    }
+
+    /// Evicts idle repos (`active_refs == 0 && !compaction_in_progress`) past `repo_idle_timeout`
+    /// or excess oldest idle repos past `max_open_repos`.
+    pub async fn evict_idle_repos(&self) -> usize {
+        let now = unix_now_secs();
+        let idle_secs = self.cfg.repo_idle_timeout.as_secs();
+
+        let to_evict: Vec<(ObjectRepo, Arc<RepoEntry>, Arc<Notify>)> = {
+            let mut st = self.inner.lock().await;
+            let mut candidates: Vec<(ObjectRepo, u64)> = Vec::new();
+            let mut expired = Vec::new();
+
+            for (k, e) in &st.repos {
+                if e.active_refs.load(Ordering::Acquire) > 0
+                    || e.repo.stats_snapshot().compaction_in_progress
+                    || st.closing.contains_key(k)
+                {
+                    continue;
+                }
+                let last = e.last_used_unix.load(Ordering::Acquire);
+                if idle_secs == 0 || now.saturating_sub(last) >= idle_secs {
+                    expired.push(k.clone());
+                } else {
+                    candidates.push((k.clone(), last));
+                }
+            }
+
+            let remaining = st.repos.len().saturating_sub(expired.len());
+            if remaining > self.cfg.max_open_repos {
+                candidates.sort_by_key(|(_, ts)| *ts);
+                let excess = remaining - self.cfg.max_open_repos;
+                for (k, _) in candidates.into_iter().take(excess) {
+                    expired.push(k);
+                }
+            }
+
+            let mut list = Vec::with_capacity(expired.len());
+            for k in expired {
+                if let Some(entry) = st.repos.remove(&k) {
+                    let notify = Arc::new(Notify::new());
+                    st.closing.insert(k.clone(), Arc::clone(&notify));
+                    list.push((k, entry, notify));
+                }
+            }
+            list
+        };
+
+        let count = to_evict.len();
+        for (k, entry, notify) in to_evict {
+            let snap = entry.repo.stats_snapshot();
+            self.stats.write().insert(k.clone(), snap);
+            let _ = entry.repo.close().await;
+            self.inner.lock().await.closing.remove(&k);
+            notify.notify_waiters();
+        }
+        count
+    }
+
+    pub async fn list_trash(&self, group: Option<&str>) -> Result<Vec<TrashEntry>, StorageError> {
+        let base_path = self.base_path.clone();
+        let group = group.map(ToOwned::to_owned);
+        tokio::task::spawn_blocking(move || list_trash_sync(&base_path, group.as_deref()))
+            .await
+            .map_err(|e| StorageError::Other(format!("list_trash panicked: {e}")))?
+    }
+
+    pub async fn restore_trash(
+        &self,
+        group: &str,
+        trash_name: &str,
+        target_name: Option<&str>,
+    ) -> Result<ObjectRepo, StorageError> {
+        validate_repo_or_group_name(group).map_err(StorageError::InvalidInput)?;
+        if trash_name.contains('/') || trash_name.contains("..") {
+            return Err(StorageError::InvalidInput("invalid trash name".to_string()));
+        }
+        let (orig_repo, _) = parse_trash_name(trash_name)?;
+        let final_name = target_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&orig_repo)
+            .to_string();
+        validate_repo_or_group_name(&final_name).map_err(StorageError::InvalidInput)?;
+
+        let group_dir = self.base_path.join(group);
+        let trash_path = group_dir.join(trash_name);
+        let target_path = group_dir.join(&final_name);
+        let group_owned = group.to_string();
+        let trash_owned = trash_name.to_string();
+        let final_clone = final_name.clone();
+
+        let restored_stats = tokio::task::spawn_blocking(move || -> Result<RepoStats, StorageError> {
+            if !trash_path.is_dir() {
+                return Err(StorageError::NotFound(format!(
+                    "trash entry {trash_owned} not found"
+                )));
+            }
+            if let Err(e) = rename_noreplace(&trash_path, &target_path) {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    return Err(StorageError::RepoAlreadyExists(format!(
+                        "{group_owned}/{final_clone}"
+                    )));
+                }
+                return Err(StorageError::Io(e));
+            }
+            sync_dir(&group_dir)?;
+            let idx = RedbIndex::open_or_rebuild(&target_path)?;
+            let stats = idx.stats;
+            idx.index.close();
+            Ok(stats)
+        })
+        .await
+        .map_err(|e| StorageError::Other(format!("restore_trash panicked: {e}")))??;
+
+        let key = ObjectRepo {
+            group: group.to_string(),
+            repo: final_name,
+        };
+        self.stats.write().insert(key.clone(), restored_stats);
+        Ok(key)
+    }
+
+    pub async fn purge_trash_entry(
+        &self,
+        group: &str,
+        trash_name: &str,
+    ) -> Result<u64, StorageError> {
+        validate_repo_or_group_name(group).map_err(StorageError::InvalidInput)?;
+        if trash_name.contains('/') || trash_name.contains("..") {
+            return Err(StorageError::InvalidInput("invalid trash name".to_string()));
+        }
+        let _ = parse_trash_name(trash_name)?;
+
+        let group_dir = self.base_path.join(group);
+        let trash_path = group_dir.join(trash_name);
+        let purging_name = trash_name.replacen(".trash-", ".purging-", 1);
+        let purging_path = group_dir.join(purging_name);
+
+        let trash_owned = trash_name.to_string();
+        tokio::task::spawn_blocking(move || -> Result<u64, StorageError> {
+            if !trash_path.is_dir() {
+                return Err(StorageError::NotFound(format!(
+                    "trash entry {trash_owned} not found"
+                )));
+            }
+            let freed = dir_disk_bytes(&trash_path);
+            if let Err(e) = fs::rename(&trash_path, &purging_path) {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    return Err(StorageError::NotFound(format!(
+                        "trash entry {trash_owned} already moved"
+                    )));
+                }
+                return Err(StorageError::Io(e));
+            }
+            fs::remove_dir_all(&purging_path)?;
+            let _ = sync_dir(&group_dir);
+            Ok(freed)
+        })
+        .await
+        .map_err(|e| StorageError::Other(format!("purge_trash_entry panicked: {e}")))?
+    }
+
+    pub async fn sweep_orphaned_purging(&self) -> Result<u64, StorageError> {
+        let base = self.base_path.clone();
+        tokio::task::spawn_blocking(move || sweep_orphaned_purging_sync(&base))
+            .await
+            .map_err(|e| StorageError::Other(format!("sweep_orphaned_purging panicked: {e}")))?
+    }
+
+    pub async fn purge_expired_trash(&self) -> Result<u64, StorageError> {
+        let retention = self.cfg.trash_retention;
+        if retention.is_zero() {
+            return Ok(0);
+        }
+        let base = self.base_path.clone();
+        tokio::task::spawn_blocking(move || purge_expired_trash_sync(&base, retention))
+            .await
+            .map_err(|e| StorageError::Other(format!("purge_expired_trash panicked: {e}")))?
+    }
+
+    pub async fn spawn_background_tasks(self: &Arc<Self>) {
+        let mut handles = self.bg_handles.lock().await;
+
+        // 1. Idle / LRU repo evictor
+        let mr_idle = Arc::clone(self);
+        let tick_dur = (self.cfg.repo_idle_timeout / 2)
+            .clamp(Duration::from_secs(1), Duration::from_secs(15));
+        handles.push(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(tick_dur);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = mr_idle.cancel.cancelled() => break,
+                    _ = interval.tick() => {
+                        let _ = mr_idle.evict_idle_repos().await;
+                    }
+                }
+            }
+        }));
+
+        // 2. Startup orphan .purging-* sweep & hourly trash retention purge
+        if !self.cfg.trash_retention.is_zero() {
+            let mr_trash = Arc::clone(self);
+            handles.push(tokio::spawn(async move {
+                let _ = mr_trash.sweep_orphaned_purging().await;
+                tokio::select! {
+                    _ = mr_trash.cancel.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                }
+                let _ = mr_trash.purge_expired_trash().await;
+                let mut interval = tokio::time::interval(Duration::from_secs(3600));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = mr_trash.cancel.cancelled() => break,
+                        _ = interval.tick() => {
+                            let _ = mr_trash.purge_expired_trash().await;
+                        }
+                    }
+                }
+            }));
+        }
+
+        // 3. Optional bounded background compactor
+        if self.cfg.bg_compact_enabled {
+            let mr_cmp = Arc::clone(self);
+            handles.push(tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(60));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = mr_cmp.cancel.cancelled() => break,
+                        _ = interval.tick() => {
+                            mr_cmp.run_background_compaction_pass().await;
+                        }
+                    }
+                }
+            }));
+        }
+    }
+
+    async fn run_background_compaction_pass(&self) {
+        let candidates: Vec<ObjectRepo> = {
+            let st = self.inner.lock().await;
+            st.repos
+                .iter()
+                .filter_map(|(k, e)| {
+                    let s = e.repo.stats_snapshot();
+                    if !s.compaction_in_progress
+                        && s.reclaimable_bytes() >= self.cfg.bg_compact_min_reclaimable
+                    {
+                        Some(k.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+
+        for key in candidates {
+            if self.cancel.is_cancelled() {
+                break;
+            }
+            let Ok(_permit) = self.compact_sem.clone().acquire_owned().await else {
+                break;
+            };
+            let target_size = self.cfg.pack_target_size;
+            if let Ok(guard) = self.open_repo(&key, target_size).await {
+                let _ = guard
+                    .compact(
+                        CompactOptions {
+                            target_vol_id: None,
+                            dead_ratio_threshold: self.cfg.bg_compact_dead_ratio,
+                            min_reclaimable_bytes: self.cfg.bg_compact_min_reclaimable,
+                            seal_active_if_dirty: false,
+                        },
+                        self.cancel.clone(),
+                        None,
+                    )
+                    .await;
+            }
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        self.cancel.cancel();
+
+        let handles: Vec<JoinHandle<()>> = {
+            let mut g = self.bg_handles.lock().await;
+            std::mem::take(&mut *g)
+        };
+        for h in handles {
+            let _ = h.await;
+        }
+
+        let open_repos: Vec<(ObjectRepo, Arc<RepoEntry>)> = {
+            let mut st = self.inner.lock().await;
+            st.closed = true;
+            st.repos.drain().collect()
+        };
+
+        for (k, entry) in open_repos {
+            let snap = entry.repo.stats_snapshot();
+            self.stats.write().insert(k, snap);
+            let _ = entry.repo.close().await;
+        }
+    }
+}
+
+pub fn parse_trash_name(name: &str) -> Result<(String, i64), StorageError> {
+    let rest = name
+        .strip_prefix(".trash-")
+        .ok_or_else(|| StorageError::InvalidInput(format!("not a trash entry: {name}")))?;
+    let (repo, ts_str) = rest.rsplit_once('-').ok_or_else(|| {
+        StorageError::InvalidInput(format!("invalid trash name (missing timestamp): {name}"))
+    })?;
+    if repo.is_empty() || validate_repo_or_group_name(repo).is_err() {
+        return Err(StorageError::InvalidInput(format!(
+            "invalid repo name in trash entry: {name}"
+        )));
+    }
+    let nanos: i64 = ts_str.parse().map_err(|e| {
+        StorageError::InvalidInput(format!("invalid timestamp in trash entry {name}: {e}"))
+    })?;
+    Ok((repo.to_string(), nanos))
+}
+
+fn dir_disk_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            total = total.saturating_add(dir_disk_bytes(&p));
+        } else if let Ok(meta) = entry.metadata() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+fn list_trash_sync(base_path: &Path, group_filter: Option<&str>) -> Result<Vec<TrashEntry>, StorageError> {
+    let groups: Vec<String> = if let Some(g) = group_filter {
+        validate_repo_or_group_name(g).map_err(StorageError::InvalidInput)?;
+        vec![g.to_string()]
+    } else {
+        let Ok(entries) = fs::read_dir(base_path) else {
+            return Ok(Vec::new());
+        };
+        entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if !p.is_dir() {
+                    return None;
+                }
+                let s = e.file_name().to_str()?.to_string();
+                if s.starts_with('.') {
+                    None
+                } else {
+                    Some(s)
+                }
+            })
+            .collect()
+    };
+
+    let mut out = Vec::new();
+    for g in groups {
+        let gdir = base_path.join(&g);
+        let Ok(entries) = fs::read_dir(&gdir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let Some(name) = e.file_name().to_str().map(ToOwned::to_owned) else {
+                continue;
+            };
+            if !name.starts_with(".trash-") {
+                continue;
+            }
+            let Ok((repo, nanos)) = parse_trash_name(&name) else {
+                continue;
+            };
+            out.push(TrashEntry {
+                group: g.clone(),
+                repo,
+                trash_name: name,
+                deleted_at_unix_ns: nanos,
+                disk_bytes: dir_disk_bytes(&p),
+            });
+        }
+    }
+    out.sort_by(|a, b| a.group.cmp(&b.group).then_with(|| a.trash_name.cmp(&b.trash_name)));
+    Ok(out)
+}
+
+fn sweep_orphaned_purging_sync(base_path: &Path) -> Result<u64, StorageError> {
+    let Ok(groups) = fs::read_dir(base_path) else {
+        return Ok(0);
+    };
+    let mut swept = 0u64;
+    for g in groups.flatten() {
+        let gdir = g.path();
+        if !gdir.is_dir() {
+            continue;
+        }
+        let Some(gname) = g.file_name().to_str().map(ToOwned::to_owned) else {
+            continue;
+        };
+        if gname.starts_with('.') {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&gdir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if !p.is_dir() {
+                continue;
+            }
+            if e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(".purging-"))
+            {
+                fs::remove_dir_all(&p)?;
+                swept += 1;
+            }
+        }
+    }
+    Ok(swept)
+}
+
+fn purge_expired_trash_sync(base_path: &Path, retention: Duration) -> Result<u64, StorageError> {
+    let entries = list_trash_sync(base_path, None)?;
+    let now_ns = unix_now_nanos();
+    let ret_ns = i64::try_from(retention.as_nanos()).unwrap_or(i64::MAX);
+    let mut purged = 0u64;
+
+    for e in entries {
+        if now_ns.saturating_sub(e.deleted_at_unix_ns) < ret_ns {
+            continue;
+        }
+        let gdir = base_path.join(&e.group);
+        let trash_path = gdir.join(&e.trash_name);
+        let purging_name = e.trash_name.replacen(".trash-", ".purging-", 1);
+        let purging_path = gdir.join(purging_name);
+        if fs::rename(&trash_path, &purging_path).is_err() {
+            continue;
+        }
+        if fs::remove_dir_all(&purging_path).is_ok() {
+            let _ = sync_dir(&gdir);
+            purged += 1;
+        }
+    }
+    Ok(purged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{ObjectId, ObjectKind};
+    use sha2::{Digest, Sha256};
+
+    fn test_storage_cfg(base: &Path) -> StorageConfig {
+        StorageConfig {
+            base_path: base.to_path_buf(),
+            pack_target_size: 1024 * 1024,
+            group_commit_window: Duration::ZERO,
+            repo_idle_timeout: Duration::from_secs(60),
+            max_open_repos: 2,
+            trash_retention: Duration::from_secs(3600),
+            ..StorageConfig::default()
+        }
+    }
+
+    #[test]
+    fn parse_trash_name_rejects_empty_repo_and_accepts_hyphens() {
+        let (r, ts) = parse_trash_name(".trash-my-host-01-1700000000000000000").unwrap();
+        assert_eq!(r, "my-host-01");
+        assert_eq!(ts, 1_700_000_000_000_000_000);
+
+        assert!(parse_trash_name(".trash--12345").is_err());
+        assert!(parse_trash_name(".trash-repo-notanumber").is_err());
+        assert!(parse_trash_name("not-trash-1").is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn coalesced_open_refcount_conflict_trash_restore_and_purge() {
+        let dir = tempfile::tempdir().unwrap();
+        let mr = Arc::new(MultiRepo::new(
+            dir.path(),
+            test_storage_cfg(dir.path()),
+            CancellationToken::new(),
+        ));
+
+        let key = ObjectRepo {
+            group: "hosts".to_string(),
+            repo: "web-01".to_string(),
+        };
+        mr.create_repo(&key, 1024 * 1024).await.unwrap();
+        assert!(matches!(
+            mr.create_repo(&key, 1024 * 1024).await,
+            Err(StorageError::RepoAlreadyExists(_))
+        ));
+
+        // Coalesced concurrent open + write
+        let mut joins = Vec::new();
+        for _ in 0..8 {
+            let m = Arc::clone(&mr);
+            let k = key.clone();
+            joins.push(tokio::spawn(async move {
+                m.open_repo(&k, 1024 * 1024).await.unwrap()
+            }));
+        }
+        let mut guards = Vec::new();
+        for j in joins {
+            guards.push(j.await.unwrap());
+        }
+        let payload = b"hello restic world";
+        let d: [u8; 32] = Sha256::digest(payload).into();
+        let id = ObjectId::with_digest(ObjectKind::Data, d).unwrap();
+        guards[0].put_blob_bytes(id, payload).await.unwrap();
+
+        // While RepoGuard is held -> delete_repo MUST return Conflict (409)!
+        assert!(matches!(mr.delete_repo(&key).await, Err(StorageError::Conflict(_))));
+        drop(guards);
+
+        // Now idle -> soft-delete succeeds!
+        let trash = mr.delete_repo(&key).await.unwrap();
+        assert_eq!(trash.repo, "web-01");
+        assert!(matches!(
+            mr.open_repo(&key, 1024 * 1024).await,
+            Err(StorageError::NotFound(_))
+        ));
+
+        // Listing trash finds it
+        let list = mr.list_trash(Some("hosts")).await.unwrap();
+        assert_eq!(list.len(), 1);
+
+        // Restore under custom name, then verify conflict when target already exists
+        let alt_key = mr
+            .restore_trash("hosts", &trash.trash_name, Some("web-02"))
+            .await
+            .unwrap();
+        assert_eq!(alt_key.repo, "web-02");
+
+        // Re-create web-01, delete it, then fail restoring duplicate web-02 on top of web-02
+        mr.create_repo(&key, 1024 * 1024).await.unwrap();
+        let dup_trash = mr.delete_repo(&key).await.unwrap();
+        assert!(matches!(
+            mr.restore_trash("hosts", &dup_trash.trash_name, Some("web-02")).await,
+            Err(StorageError::RepoAlreadyExists(_))
+        ));
+        mr.purge_trash_entry("hosts", &dup_trash.trash_name).await.unwrap();
+        {
+            let g = mr.open_repo(&alt_key, 1024 * 1024).await.unwrap();
+            assert_eq!(g.head_blob(&id).unwrap(), payload.len() as u64);
+        }
+
+        // Delete web-02 & purge it explicitly
+        let trash2 = mr.delete_repo(&alt_key).await.unwrap();
+        assert!(mr.purge_trash_entry("hosts", &trash2.trash_name).await.unwrap() > 0);
+        assert!(mr.list_trash(None).await.unwrap().is_empty());
+
+        // Orphaned .purging-* dir sweep on startup
+        let orphan = dir.path().join("hosts/.purging-stale-999");
+        fs::create_dir_all(&orphan).unwrap();
+        fs::write(orphan.join("junk"), b"123").unwrap();
+        assert_eq!(mr.sweep_orphaned_purging().await.unwrap(), 1);
+        assert!(!orphan.exists());
+
+        mr.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lru_eviction_and_warm_stats_and_clean_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let mr = Arc::new(MultiRepo::new(
+            dir.path(),
+            test_storage_cfg(dir.path()),
+            CancellationToken::new(),
+        ));
+
+        for i in 1..=4 {
+            let k = ObjectRepo {
+                group: "g".to_string(),
+                repo: format!("r{i}"),
+            };
+            mr.create_repo(&k, 1024 * 1024).await.unwrap();
+            let g = mr.open_repo(&k, 1024 * 1024).await.unwrap();
+            g.put_blob_bytes(ObjectId::config(), b"cfg").await.unwrap();
+        }
+
+        // max_open_repos is 2 -> evict_idle_repos reduces open repos to <= 2 while preserving stats
+        assert_eq!(mr.inner.lock().await.repos.len(), 4);
+        // Set repo_idle_timeout to 60s so only LRU excess (4 - 2 = 2) evicts
+        let evicted = mr.evict_idle_repos().await;
+        assert_eq!(evicted, 2);
+        assert_eq!(mr.inner.lock().await.repos.len(), 2);
+        assert_eq!(mr.list_repos_with_stats().len(), 4);
+
+        mr.shutdown().await;
+
+        // Fresh MultiRepo warms local stats from disk
+        let mr2 = MultiRepo::new(
+            dir.path(),
+            test_storage_cfg(dir.path()),
+            CancellationToken::new(),
+        );
+        mr2.warm_local_stats(&["g".to_string()]).await;
+        assert_eq!(mr2.list_repos_with_stats().len(), 4);
+        mr2.shutdown().await;
+    }
+}

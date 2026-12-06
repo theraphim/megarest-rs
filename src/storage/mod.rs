@@ -1,10 +1,17 @@
 //! Core storage domain types, naming/hash validation, and repository statistics.
 
+pub mod fd_cache;
+pub mod local_repo;
+pub mod multi_repo;
 pub mod pack_format;
+pub mod redb_index;
+pub mod verify;
 
 use std::fmt;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
+use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
@@ -183,6 +190,136 @@ impl RepoStats {
     pub fn reclaimable_bytes(&self) -> u64 {
         self.dead_bytes.saturating_sub(self.punched_bytes)
     }
+}
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("object already exists (immutable): {0}")]
+    AlreadyExists(String),
+    #[error("repository already exists: {0}")]
+    RepoAlreadyExists(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
+    #[error("checksum mismatch")]
+    ChecksumMismatch,
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+    #[error("payload too large ({0} bytes)")]
+    PayloadTooLarge(u64),
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+    #[error("operation cancelled")]
+    Cancelled,
+    #[error("format error: {0}")]
+    Format(#[from] pack_format::FormatError),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("index db error: {0}")]
+    Db(String),
+    #[error("{0}")]
+    Other(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BlobEntry {
+    pub name: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PackSummary {
+    pub vol_id: u64,
+    pub sealed: bool,
+    pub live_blobs: u64,
+    pub total_blobs: u64,
+    pub live_bytes: u64,
+    pub dead_bytes: u64,
+    pub punched_bytes: u64,
+    pub reclaimable_bytes: u64,
+    pub apparent_bytes: u64,
+    pub allocated_bytes: u64,
+    pub created_unix: u64,
+    pub sealed_unix: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CompactOptions {
+    pub target_vol_id: Option<u64>,
+    pub dead_ratio_threshold: f64,
+    pub min_reclaimable_bytes: u64,
+    pub seal_active_if_dirty: bool,
+}
+
+impl Default for CompactOptions {
+    fn default() -> Self {
+        Self {
+            target_vol_id: None,
+            dead_ratio_threshold: 0.50,
+            min_reclaimable_bytes: 64 * 1024 * 1024,
+            seal_active_if_dirty: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct CompactProgress {
+    pub packs_done: u64,
+    pub packs_total: u64,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub needles_done: u64,
+    pub reclaimed_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct CompactReport {
+    pub packs_unlinked: u64,
+    pub packs_compacted: u64,
+    pub needles_copied: u64,
+    pub damaged_dropped: u64,
+    pub duplicates_dropped: u64,
+    pub reclaimed_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct VerifyProgress {
+    pub objects_done: u64,
+    pub objects_total: u64,
+    pub bytes_verified: u64,
+    pub corrupt_count: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct VerifyReport {
+    pub blobs_verified: u64,
+    pub locks_verified: u64,
+    pub bytes_verified: u64,
+    pub corrupt_items: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TrashEntry {
+    pub group: String,
+    pub repo: String,
+    pub trash_name: String,
+    pub deleted_at_unix_ns: i64,
+    pub disk_bytes: u64,
+}
+
+pub fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn unix_now_nanos() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
