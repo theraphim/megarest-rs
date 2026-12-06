@@ -142,6 +142,10 @@ impl MultiRepo {
         &self.cache
     }
 
+    pub fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
     pub fn open_count_sync(&self) -> usize {
         self.inner
             .try_lock()

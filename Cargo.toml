@@ -50,6 +50,9 @@ sd-notify = "0.4"
 socket2 = "0.6"
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.16", default-features = false }
+askama = "0.14"
+url = "2"
+percent-encoding = "2"
 
 [dev-dependencies]
 hyper = { version = "1", features = ["client", "http1", "http2"] }

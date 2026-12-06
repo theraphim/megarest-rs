@@ -1,0 +1,54 @@
+<div class="row g-3 mb-3">
+  <div class="col-md-3"><div class="card card-body py-2"><div class="small text-body-secondary">Total Requests</div><div class="fs-5 fw-semibold tabular-nums">{{ snapshot.total_requests }}</div></div></div>
+  <div class="col-md-3"><div class="card card-body py-2"><div class="small text-body-secondary">2xx / 4xx / 5xx</div><div class="fs-5 fw-semibold tabular-nums">{{ snapshot.status_2xx }} / {{ snapshot.status_4xx }} / {{ snapshot.status_5xx }}</div></div></div>
+  <div class="col-md-3"><div class="card card-body py-2"><div class="small text-body-secondary">Active (Storage / SSE)</div><div class="fs-5 fw-semibold tabular-nums">{{ snapshot.active_total }} ({{ snapshot.active_storage }} / {{ snapshot.active_sse }})</div></div></div>
+  <div class="col-md-3"><div class="card card-body py-2"><div class="small text-body-secondary">Slow Threshold</div><div class="fs-5 fw-semibold tabular-nums">{{ snapshot.slow_request_threshold_ms }} ms</div></div></div>
+</div>
+
+<div class="card mb-3">
+  <div class="card-header fw-semibold">In-Flight Requests ({{ snapshot.in_flight.len() }})</div>
+  <div class="table-responsive">
+    <table class="table table-sm mb-0 tabular-nums">
+      <thead><tr><th>Started</th><th>Method</th><th>Path</th><th>Client</th><th>Kind</th></tr></thead>
+      <tbody>
+        {% for r in snapshot.in_flight %}
+        <tr>
+          <td><code>{{ r.started_at_rfc3339 }}</code></td>
+          <td>{{ r.method }}</td>
+          <td><code>{{ r.path }}</code></td>
+          <td><code>{{ r.client_ip }}</code></td>
+          <td>{{ r.listener_kind.as_str() }}</td>
+        </tr>
+        {% endfor %}
+        {% if snapshot.in_flight.is_empty() %}
+        <tr><td colspan="5" class="text-center text-body-secondary py-2">None active</td></tr>
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-header fw-semibold">Recent Requests (Newest First, Queries &amp; Secrets Redacted)</div>
+  <div class="table-responsive">
+    <table class="table table-sm table-striped mb-0 tabular-nums">
+      <thead><tr><th>Time</th><th>Status</th><th>Method</th><th>Op</th><th>Group/Repo</th><th>Duration</th><th>Path</th></tr></thead>
+      <tbody>
+        {% for r in snapshot.recent %}
+        <tr>
+          <td><code>{{ r.timestamp_rfc3339 }}</code></td>
+          <td>{{ r.status }}</td>
+          <td>{{ r.method }}</td>
+          <td>{{ r.op.as_str() }}</td>
+          <td>{% if !r.group.is_empty() %}{{ r.group }}/{{ r.repo }}{% endif %}</td>
+          <td>{{ r.duration_ms }} ms</td>
+          <td><code>{{ r.path }}</code></td>
+        </tr>
+        {% endfor %}
+        {% if snapshot.recent.is_empty() %}
+        <tr><td colspan="7" class="text-center text-body-secondary py-3">No matching requests</td></tr>
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>

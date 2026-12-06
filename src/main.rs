@@ -17,5 +17,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(megarest::server::serve(config_file.as_deref(), None))
+    runtime.block_on(megarest::server::serve(
+        config_file.as_deref(),
+        Some(megarest::ui::setup_ui),
+    ))
 }

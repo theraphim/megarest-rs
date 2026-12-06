@@ -6,4 +6,5 @@ pub mod reload;
 pub mod server;
 pub mod storage;
 pub mod telemetry;
+pub mod ui;
 pub mod x509;

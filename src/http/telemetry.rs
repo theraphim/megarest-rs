@@ -170,6 +170,8 @@ pub struct InFlightRequest {
 #[derive(Debug, Clone, Default)]
 pub struct RequestFilter {
     pub group: Option<String>,
+    pub repo: Option<String>,
+    pub op: Option<String>,
     pub method: Option<String>,
     pub status_class: Option<String>,
     pub path_prefix: Option<String>,
@@ -182,6 +184,18 @@ impl RequestFilter {
         if let Some(ref g) = self.group
             && !g.is_empty()
             && e.group != *g
+        {
+            return false;
+        }
+        if let Some(ref r) = self.repo
+            && !r.is_empty()
+            && e.repo != *r
+        {
+            return false;
+        }
+        if let Some(ref op) = self.op
+            && !op.is_empty()
+            && !e.op.as_str().eq_ignore_ascii_case(op)
         {
             return false;
         }

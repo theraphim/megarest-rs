@@ -1,0 +1,91 @@
+<div class="row g-3 mb-4">
+  <div class="col-md-3">
+    <div class="card h-100">
+      <div class="card-body">
+        <div class="text-body-secondary small">Health</div>
+        <div class="fs-5 fw-semibold">
+          {% if data.healthy %}
+          <span class="badge text-bg-success">Healthy</span>
+          {% else %}
+          <span class="badge text-bg-danger">Degraded</span>
+          {% endif %}
+        </div>
+        <div class="small text-body-secondary mt-1">{{ data.health_detail }}</div>
+        <div class="small text-body-secondary mt-1">Disk free: {{ data.base_path_disk_free_human }} / {{ data.base_path_disk_total_human }}</div>
+      </div>
+    </div>
+  </div>
+  <div class="col-md-3">
+    <div class="card h-100">
+      <div class="card-body">
+        <div class="text-body-secondary small">Repositories</div>
+        <div class="fs-5 fw-semibold tabular-nums">{{ data.total_repos }} repos ({{ data.groups_count }} groups)</div>
+        <div class="small text-body-secondary mt-1">Open local: {{ data.open_local_repos }} | S3 groups: {{ data.s3_groups_count }}</div>
+        <div class="small text-body-secondary">Snapshots: {{ data.total_snapshots }}</div>
+      </div>
+    </div>
+  </div>
+  <div class="col-md-3">
+    <div class="card h-100">
+      <div class="card-body">
+        <div class="text-body-secondary small">Storage Usage</div>
+        <div class="fs-5 fw-semibold tabular-nums">{{ data.total_logical_human }}</div>
+        <div class="small text-body-secondary mt-1">Allocated: {{ data.total_allocated_human }} | Apparent: {{ data.total_apparent_human }}</div>
+        <div class="small text-body-secondary">Reclaimable: {{ data.total_reclaimable_human }}</div>
+      </div>
+    </div>
+  </div>
+  <div class="col-md-3">
+    <div class="card h-100">
+      <div class="card-body">
+        <div class="text-body-secondary small">Caches &amp; HTTP</div>
+        <div class="fs-5 fw-semibold tabular-nums">S3-FIFO {{ data.cache_hit_ratio }}</div>
+        <div class="small text-body-secondary mt-1">Cache: {{ data.cache_usage_human }} ({{ data.cache.entries }} entries)</div>
+        <div class="small text-body-secondary">FD Cache: {{ data.fd_cache_open }} open (hits {{ data.fd_cache_hits }} / misses {{ data.fd_cache_misses }})</div>
+        <div class="small text-body-secondary">In-flight: {{ data.http.active_total }} ({{ data.http.active_storage }} storage, {{ data.http.active_sse }} SSE)</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="row g-3">
+  <div class="col-lg-6">
+    <div class="card mb-3">
+      <div class="card-header fw-semibold">Listeners</div>
+      <div class="table-responsive">
+        <table class="table table-sm table-striped mb-0 tabular-nums">
+          <thead><tr><th>Address</th><th>Kind</th><th>UI</th><th>Storage</th></tr></thead>
+          <tbody>
+            {% for l in data.listeners %}
+            <tr>
+              <td><code>{{ l.address }}</code></td>
+              <td>{{ l.kind.as_str() }}</td>
+              <td>{{ l.policy.allow_ui }}</td>
+              <td>{% if l.policy.ui_only %}ui_only{% else %}main{% endif %}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+  <div class="col-lg-6">
+    <div class="card mb-3">
+      <div class="card-header fw-semibold">Last Reload &amp; TLS</div>
+      <div class="card-body small">
+        <div>Trigger: <strong>{{ data.reload.last_trigger.as_str() }}</strong> at <code>{{ data.reload.last_reload_at_rfc3339 }}</code>
+          {% if data.reload.last_reload_ok %}<span class="badge text-bg-success ms-1">OK</span>{% else %}<span class="badge text-bg-danger ms-1">Error</span>{% endif %}
+        </div>
+        {% if let Some(err) = data.reload.last_reload_error %}
+        <div class="text-danger mt-1">{{ err }}</div>
+        {% endif %}
+        {% if let Some(cert) = data.reload.tls_cert %}
+        <div class="mt-2">
+          <div>Subject: <code>{{ cert.subject }}</code></div>
+          <div>Expires: <code>{{ cert.not_after_rfc3339 }}</code></div>
+        </div>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+</div>

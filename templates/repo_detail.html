@@ -1,0 +1,23 @@
+{% extends "layout.html" %}
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
+  <div>
+    <nav aria-label="breadcrumb">
+      <ol class="breadcrumb mb-1 small">
+        <li class="breadcrumb-item"><a href="{{ layout.p("/groups") }}">Groups</a></li>
+        <li class="breadcrumb-item"><a href="{{ data.group_url }}">{{ data.group }}</a></li>
+        <li class="breadcrumb-item active">{{ data.repo }}</li>
+      </ol>
+    </nav>
+    <h1 id="main-content" class="h3 mb-0" tabindex="-1">Repository: {{ data.group }}/{{ data.repo }}
+      {% if data.is_s3 %}<span class="badge text-bg-info">S3</span>{% else %}<span class="badge text-bg-secondary">Local</span>{% endif %}
+    </h1>
+  </div>
+  <a class="btn btn-sm btn-outline-secondary" href="{{ data.json_url }}">JSON</a>
+</div>
+
+<div id="repo-action-feedback"></div>
+<div id="repo-live-body">
+  {% include "repo_body.html" %}
+</div>
+{% endblock %}

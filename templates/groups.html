@@ -1,0 +1,47 @@
+{% extends "layout.html" %}
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
+  <h1 id="main-content" class="h3 mb-0" tabindex="-1">Groups</h1>
+  <a class="btn btn-sm btn-outline-secondary" href="{{ layout.p("/groups?format=json") }}">JSON</a>
+</div>
+<div class="card">
+  <div class="table-responsive">
+    <table class="table table-sm table-hover mb-0 tabular-nums">
+      <thead>
+        <tr>
+          <th>Group</th>
+          <th>Backend</th>
+          <th>Pack Target</th>
+          <th>Users</th>
+          <th>Repos</th>
+          <th>Logical</th>
+          <th>Allocated</th>
+          <th>Reclaimable</th>
+          <th>Snapshots</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for g in groups %}
+        <tr>
+          <td>
+            <a href="{{ g.detail_url }}" class="fw-semibold">{{ g.name }}</a>
+            {% if g.orphaned %}<span class="badge text-bg-warning ms-1">unconfigured local dir</span>{% endif %}
+          </td>
+          <td>{{ g.backend }}</td>
+          <td>{{ g.pack_target_human }}</td>
+          <td>{{ g.user_count }}</td>
+          <td>{{ g.repo_count }}</td>
+          <td>{{ g.logical_human }}</td>
+          <td>{{ g.allocated_human }}</td>
+          <td>{{ g.reclaimable_human }}</td>
+          <td>{{ g.snapshot_count }}</td>
+        </tr>
+        {% endfor %}
+        {% if groups.is_empty() %}
+        <tr><td colspan="9" class="text-center text-body-secondary py-3">No groups declared</td></tr>
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

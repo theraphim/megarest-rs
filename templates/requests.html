@@ -1,0 +1,27 @@
+{% extends "layout.html" %}
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
+  <h1 id="main-content" class="h3 mb-0" tabindex="-1">HTTP Requests</h1>
+  <a class="btn btn-sm btn-outline-secondary" href="{{ json_url }}">JSON</a>
+</div>
+
+<form method="get" action="{{ layout.p("/requests") }}" class="row g-2 mb-3">
+  <div class="col-md-2"><input name="group" value="{{ filter.group }}" class="form-control form-control-sm" placeholder="Group"/></div>
+  <div class="col-md-2"><input name="repo" value="{{ filter.repo }}" class="form-control form-control-sm" placeholder="Repo"/></div>
+  <div class="col-md-1"><input name="method" value="{{ filter.method }}" class="form-control form-control-sm" placeholder="Method"/></div>
+  <div class="col-md-2"><input name="op" value="{{ filter.op }}" class="form-control form-control-sm" placeholder="Op"/></div>
+  <div class="col-md-1"><input name="status" value="{{ filter.status }}" class="form-control form-control-sm" placeholder="2xx/403"/></div>
+  <div class="col-md-2"><input name="path" value="{{ filter.path }}" class="form-control form-control-sm" placeholder="Path"/></div>
+  <div class="col-md-1"><input name="min_ms" value="{{ filter.min_ms }}" class="form-control form-control-sm" placeholder="Min ms"/></div>
+  <div class="col-md-1"><button type="submit" class="btn btn-primary btn-sm w-100">Filter</button></div>
+</form>
+
+<div
+  id="requests-live-body"
+  data-sse-url="{{ events_url }}"
+  data-sse-target="#requests-live-body"
+  data-sse-status="#conn"
+>
+  {% include "requests_body.html" %}
+</div>
+{% endblock %}

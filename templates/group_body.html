@@ -1,0 +1,43 @@
+<div class="card">
+  <div class="table-responsive">
+    <table class="table table-sm table-hover mb-0 tabular-nums">
+      <thead>
+        <tr>
+          <th>Repository</th>
+          <th>Logical</th>
+          <th>Apparent</th>
+          <th>Allocated</th>
+          <th>Reclaimable</th>
+          <th>Snapshots</th>
+          <th>Deletes Since Compact</th>
+          <th>Packs</th>
+          <th>Last Modified</th>
+          <th>Status</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in repos %}
+        <tr>
+          <td><a href="{{ r.detail_url }}" class="fw-semibold">{{ r.repo }}</a></td>
+          <td>{{ r.logical_human }}</td>
+          <td>{{ r.apparent_human }}</td>
+          <td>{{ r.allocated_human }}</td>
+          <td>{{ r.reclaimable_human }}</td>
+          <td>{{ r.snapshot_count }}</td>
+          <td>{{ r.deletes_since_compaction }}</td>
+          <td>{{ r.pack_count }}</td>
+          <td><code>{{ r.last_modified_rfc3339 }}</code></td>
+          <td>
+            {% if r.compaction_in_progress %}<span class="badge text-bg-warning">compacting</span>{% endif %}
+            {% if r.verify_in_progress %}<span class="badge text-bg-info">verifying</span>{% endif %}
+            {% if !r.compaction_in_progress && !r.verify_in_progress %}idle{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+        {% if repos.is_empty() %}
+        <tr><td colspan="10" class="text-center text-body-secondary py-3">No repositories yet</td></tr>
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>

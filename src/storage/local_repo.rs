@@ -298,6 +298,27 @@ impl LocalRepo {
         self.index.list_blobs(kind)
     }
 
+    pub fn list_blobs_in_pack(
+        &self,
+        vol_id: u64,
+    ) -> Result<Vec<(ObjectKind, Option<[u8; 32]>, BlobLocation)>, StorageError> {
+        self.index.list_blobs_in_pack(vol_id)
+    }
+
+    pub fn lock_count(&self) -> Result<usize, StorageError> {
+        Ok(self.index.list_locks()?.len())
+    }
+
+    pub fn deletes_log_bytes(&self) -> u64 {
+        fs::metadata(self.repo_dir.join("deletes.log"))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    }
+
+    pub fn read_watermark(&self) -> Result<Watermark, StorageError> {
+        self.index.get_watermark()
+    }
+
     pub async fn put_blob_bytes(&self, id: ObjectId, data: &[u8]) -> Result<(), StorageError> {
         let cursor = std::io::Cursor::new(data);
         self.put_blob_from_reader(id, Some(data.len() as u64), cursor)

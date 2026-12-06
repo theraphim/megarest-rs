@@ -1,0 +1,83 @@
+{% extends "layout.html" %}
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
+  <h1 id="main-content" class="h3 mb-0" tabindex="-1">Tools &amp; Diagnostics</h1>
+  <a class="btn btn-sm btn-outline-secondary" href="{{ layout.p("/tools?format=json") }}">JSON</a>
+</div>
+
+<div class="row g-3 mb-4">
+  <div class="col-lg-6">
+    <div class="card h-100">
+      <div class="card-header fw-semibold">Operations</div>
+      <div class="card-body d-flex flex-wrap gap-2 align-items-center">
+        <form method="post" action="{{ layout.p("/tools/reload") }}">
+          <button type="submit" class="btn btn-primary btn-sm">Reload Config, UI Users &amp; TLS</button>
+        </form>
+        <form method="post" action="{{ layout.p("/tools/cache/clear") }}">
+          <button type="submit" class="btn btn-outline-warning btn-sm">Clear S3-FIFO Cache ({{ cache.entries }} entries)</button>
+        </form>
+        {% if s3_groups_count > 0 %}
+        <form method="post" action="{{ layout.p("/tools/s3/rescan") }}">
+          <button type="submit" class="btn btn-outline-info btn-sm">Rescan S3 Stats ({{ s3_groups_count }} groups)</button>
+        </form>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+
+  <div class="col-lg-6">
+    <div class="card h-100">
+      <div class="card-header fw-semibold">UI Operators &amp; Session State</div>
+      <div class="card-body small">
+        <div>Configured operators: <strong>{{ ui_users_count }}</strong>
+          {% if !ui_users.is_empty() %}({% for u in ui_users %}{% if !loop.first %}, {% endif %}<code>{{ u }}</code>{% endfor %}){% endif %}
+        </div>
+        <div class="mt-1">Session key mode: {% if ephemeral_session_secret %}<span class="badge text-bg-warning">ephemeral</span>{% else %}<span class="badge text-bg-success">configured</span>{% endif %}</div>
+        <div class="mt-1">Config file: <code>{{ reload.auth_config_file }}</code> ({{ reload.groups_count }} groups, {{ reload.global_users_count }} global users)</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+{% if let Some(cert) = reload.tls_cert %}
+<div class="card mb-4">
+  <div class="card-header fw-semibold">Active Leaf X.509 Certificate</div>
+  <div class="card-body small">
+    <div>Subject: <code>{{ cert.subject }}</code> | Issuer: <code>{{ cert.issuer }}</code></div>
+    <div>Serial: <code>{{ cert.serial_hex }}</code> | Fingerprint (SHA-256): <code>{{ cert.sha256_fingerprint }}</code></div>
+    <div>Valid: <code>{{ cert.not_before_rfc3339 }}</code> → <code>{{ cert.not_after_rfc3339 }}</code></div>
+  </div>
+</div>
+{% endif %}
+
+<div class="card mb-4">
+  <div class="card-header fw-semibold">Reload History (Latest 64)</div>
+  <div class="table-responsive">
+    <table class="table table-sm table-striped mb-0 tabular-nums">
+      <thead><tr><th>Seq</th><th>Trigger</th><th>Time</th><th>Duration</th><th>Config</th><th>Result</th></tr></thead>
+      <tbody>
+        {% for rec in reload.history.iter().rev() %}
+        <tr>
+          <td>{{ rec.seq }}</td>
+          <td>{{ rec.trigger.as_str() }}</td>
+          <td><code>{{ rec.timestamp_rfc3339 }}</code></td>
+          <td>{{ rec.duration_ms }} ms</td>
+          <td>{{ rec.config_result.detail }}</td>
+          <td>{% if rec.ok %}<span class="badge text-bg-success">OK</span>{% else %}<span class="badge text-bg-danger">Error</span>{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+{% if let Some(cfg) = config %}
+<div class="card">
+  <div class="card-header fw-semibold">Effective Redacted Configuration</div>
+  <div class="card-body small">
+    <div>Base path: <code>{{ cfg.storage.base_path }}</code> | Pack target: {{ cfg.storage.pack_target_size }} B | Durability: <code>{{ cfg.storage.durability }}</code> | Cache: {{ cfg.storage.cache_bytes }} B</div>
+    <div>UI enabled: {{ cfg.ui.enabled }} | On main: {{ cfg.ui.on_main }} | Session secret set: {{ cfg.ui.has_session_secret }} | Log level: <code>{{ cfg.log_level }}</code></div>
+  </div>
+</div>
+{% endif %}
+{% endblock %}

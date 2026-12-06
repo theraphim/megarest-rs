@@ -1,0 +1,20 @@
+<div
+  class="border rounded p-2 bg-body-tertiary small"
+  {% if prog.running %}
+  data-sse-url="{{ prog.events_url }}"
+  data-sse-target="#{{ prog.container_id }}"
+  data-sse-status="#{{ prog.badge_id }}"
+  {% endif %}
+>
+  <div class="d-flex justify-content-between align-items-center mb-1">
+    <strong>{{ prog.title }}</strong>
+    <span id="{{ prog.badge_id }}" class="badge {% if prog.running %}text-bg-primary{% elif prog.error.is_some() %}text-bg-danger{% else %}text-bg-success{% endif %}">{{ prog.state_label }}</span>
+  </div>
+  <div class="progress mb-1" style="height: 8px;">
+    <div class="progress-bar" role="progressbar" style="width: {{ prog.percent }}%;" aria-valuenow="{{ prog.percent }}" aria-valuemin="0" aria-valuemax="100"></div>
+  </div>
+  <div class="text-body-secondary">{{ prog.detail }}</div>
+  {% if let Some(err) = prog.error %}
+  <div class="text-danger mt-1">{{ err }}</div>
+  {% endif %}
+</div>

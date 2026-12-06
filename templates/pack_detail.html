@@ -1,0 +1,53 @@
+{% extends "layout.html" %}
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
+  <div>
+    <nav aria-label="breadcrumb">
+      <ol class="breadcrumb mb-1 small">
+        <li class="breadcrumb-item"><a href="{{ layout.p("/groups") }}">Groups</a></li>
+        <li class="breadcrumb-item"><a href="{{ group_url }}">{{ group }}</a></li>
+        <li class="breadcrumb-item"><a href="{{ repo_url }}">{{ repo }}</a></li>
+        <li class="breadcrumb-item active">pack-{{ vol_id_hex }}.mrpk</li>
+      </ol>
+    </nav>
+    <h1 id="main-content" class="h3 mb-0" tabindex="-1">Pack <code>{{ vol_id_hex }}</code></h1>
+  </div>
+  <a class="btn btn-sm btn-outline-secondary" href="{{ json_url }}">JSON</a>
+</div>
+
+<div class="row g-3 mb-4">
+  <div class="col-md-3"><div class="card card-body"><div class="small text-body-secondary">State</div><div class="fw-semibold">{% if pack.sealed %}Sealed{% else %}Active{% endif %}</div></div></div>
+  <div class="col-md-3"><div class="card card-body"><div class="small text-body-secondary">Live / Total Needles</div><div class="fw-semibold tabular-nums">{{ pack.live_blobs }} / {{ pack.total_blobs }}</div></div></div>
+  <div class="col-md-3"><div class="card card-body"><div class="small text-body-secondary">Apparent / Allocated</div><div class="fw-semibold tabular-nums">{{ apparent_human }} / {{ allocated_human }}</div></div></div>
+  <div class="col-md-3"><div class="card card-body"><div class="small text-body-secondary">Reclaimable (Punched)</div><div class="fw-semibold tabular-nums">{{ reclaimable_human }} ({{ punched_human }})</div></div></div>
+</div>
+
+<div class="card">
+  <div class="card-header d-flex justify-content-between align-items-center">
+    <span class="fw-semibold">Live Indexed Entries ({{ total_entries }} total, page {{ page }} / {{ total_pages }})</span>
+    <div class="btn-group btn-group-sm">
+      {% if let Some(pu) = prev_url %}<a class="btn btn-outline-secondary" href="{{ pu }}">Prev</a>{% endif %}
+      {% if let Some(nu) = next_url %}<a class="btn btn-outline-secondary" href="{{ nu }}">Next</a>{% endif %}
+    </div>
+  </div>
+  <div class="table-responsive">
+    <table class="table table-sm table-striped mb-0 tabular-nums">
+      <thead><tr><th>Kind</th><th>ID / SHA-256</th><th>Offset</th><th>Length</th><th>Seq</th></tr></thead>
+      <tbody>
+        {% for e in entries %}
+        <tr>
+          <td>{{ e.kind }}</td>
+          <td><code>{{ e.id_hex }}</code></td>
+          <td>{{ e.needle_offset }}</td>
+          <td>{{ e.payload_human }} ({{ e.payload_len }} B)</td>
+          <td>{{ e.seq }}</td>
+        </tr>
+        {% endfor %}
+        {% if entries.is_empty() %}
+        <tr><td colspan="5" class="text-center text-body-secondary py-3">No live entries in this pack</td></tr>
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

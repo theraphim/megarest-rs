@@ -142,7 +142,7 @@ impl PackRecord {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Watermark {
     pub active_vol_id: u64,
     pub active_vol_offset: u64,
@@ -892,6 +892,17 @@ impl RedbIndex {
                 return Ok(None);
             };
             Ok(Some(PackRecord::decode(v.value())?))
+        })
+    }
+
+    pub fn get_watermark(&self) -> Result<Watermark, StorageError> {
+        self.with_read_db(|db| {
+            let rtx = db.begin_read().map_err(db_err)?;
+            let tbl = rtx.open_table(META_TABLE).map_err(db_err)?;
+            let Some(v) = tbl.get(META_WATERMARK).map_err(db_err)? else {
+                return Ok(Watermark::default());
+            };
+            Watermark::decode(v.value())
         })
     }
 

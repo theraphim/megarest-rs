@@ -1,0 +1,15 @@
+{% extends "layout.html" %}
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
+  <h1 id="main-content" class="h3 mb-0" tabindex="-1">Daemon Status</h1>
+  <a class="btn btn-sm btn-outline-secondary" href="{{ layout.p("/status?format=json") }}">JSON</a>
+</div>
+<div
+  id="status-live-body"
+  data-sse-url="{{ layout.p("/status/events") }}"
+  data-sse-target="#status-live-body"
+  data-sse-status="#conn"
+>
+  {% include "status_body.html" %}
+</div>
+{% endblock %}

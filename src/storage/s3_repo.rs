@@ -1296,6 +1296,10 @@ impl S3GroupClient {
         self.stats.read().get(&rk).map(|e| e.stats.clone())
     }
 
+    pub async fn lock_count(&self, repo: &str) -> Result<usize, StorageError> {
+        Ok(self.locks.list_locks(&self.group, repo).await?.len())
+    }
+
     pub fn needs_rescan(&self, repo: &str, max_age: Duration) -> bool {
         let rk = self.repo_key(repo);
         let now = unix_now_secs();
