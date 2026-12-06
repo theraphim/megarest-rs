@@ -601,6 +601,9 @@ pub struct AuthStore {
     hmac_key: [u8; 32],
     cache_ttl: Duration,
     cache: Mutex<AuthCache>,
+    cache_hits: AtomicU64,
+    cache_misses: AtomicU64,
+    cache_invalidations: AtomicU64,
 }
 
 impl AuthStore {
@@ -613,7 +616,18 @@ impl AuthStore {
             hmac_key,
             cache_ttl,
             cache: Mutex::new(AuthCache::default()),
+            cache_hits: AtomicU64::new(0),
+            cache_misses: AtomicU64::new(0),
+            cache_invalidations: AtomicU64::new(0),
         }
+    }
+
+    pub fn cache_stats(&self) -> (u64, u64, u64) {
+        (
+            self.cache_hits.load(Ordering::Relaxed),
+            self.cache_misses.load(Ordering::Relaxed),
+            self.cache_invalidations.load(Ordering::Relaxed),
+        )
     }
 
     pub fn snapshot(&self) -> Arc<CompiledAuth> {
@@ -628,7 +642,13 @@ impl AuthStore {
     pub fn reload(&self, next: CompiledAuth) -> u64 {
         self.compiled.store(Arc::new(next));
         let new_gen = self.auth_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        self.cache.lock().clear();
+        let mut g = self.cache.lock();
+        let evicted = g.map.len() as u64;
+        g.clear();
+        if evicted > 0 {
+            self.cache_invalidations
+                .fetch_add(evicted, Ordering::Relaxed);
+        }
         new_gen
     }
 
@@ -660,10 +680,13 @@ impl AuthStore {
                 pw_hmac: self.compute_pw_hmac(password),
             };
             if let Some(hit) = self.cache.lock().get(&key, Instant::now()) {
+                self.cache_hits.fetch_add(1, Ordering::Relaxed);
                 return check_perm(username, group, hit.can_delete, hit.can_delete_repo, perm);
             }
+            self.cache_misses.fetch_add(1, Ordering::Relaxed);
             Some(key)
         } else {
+            self.cache_misses.fetch_add(1, Ordering::Relaxed);
             None
         };
 

@@ -1,4 +1,9 @@
 pub mod auth;
 pub mod cache;
 pub mod config;
+pub mod http;
+pub mod reload;
+pub mod server;
 pub mod storage;
+pub mod telemetry;
+pub mod x509;

@@ -1,0 +1,384 @@
+//! Prometheus metrics registry, memory-only upkeep refresh, and `tracing` initialization.
+//!
+//! `render_metrics()` strictly reads atomic counters and cached in-memory `RepoStats`
+//! snapshots — zero S3 network listings and zero filesystem walks ever execute on `/metrics`.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
+
+use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+use parking_lot::Mutex;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, Registry};
+
+use crate::auth::AuthStore;
+use crate::storage::multi_repo::StorageManager;
+
+static PROM_HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
+static TRACING_INIT: OnceLock<()> = OnceLock::new();
+static UPKEEP_HOOKS: OnceLock<Mutex<Vec<Weak<dyn Fn() + Send + Sync>>>> = OnceLock::new();
+
+#[derive(Default)]
+struct DeltaTracker {
+    auth_hits: AtomicU64,
+    auth_misses: AtomicU64,
+    auth_invalidated: AtomicU64,
+    cache_small: AtomicU64,
+    cache_main: AtomicU64,
+    cache_miss: AtomicU64,
+    fd_hits: AtomicU64,
+    fd_misses: AtomicU64,
+    fd_evictions: AtomicU64,
+    s3_ops: Mutex<HashMap<(String, &'static str, &'static str), u64>>,
+}
+
+static DELTAS: OnceLock<DeltaTracker> = OnceLock::new();
+
+fn deltas() -> &'static DeltaTracker {
+    DELTAS.get_or_init(DeltaTracker::default)
+}
+
+#[inline]
+fn bump_delta(prev: &AtomicU64, cur: u64) -> u64 {
+    let mut old = prev.load(Ordering::Relaxed);
+    loop {
+        if cur <= old {
+            return 0;
+        }
+        match prev.compare_exchange_weak(old, cur, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return cur - old,
+            Err(actual) => old = actual,
+        }
+    }
+}
+
+fn describe_all_metrics() {
+    metrics::describe_counter!(
+        "megarest_http_requests_total",
+        "Completed HTTP requests by method, status, and group"
+    );
+    metrics::describe_histogram!(
+        "megarest_http_request_duration_seconds",
+        "HTTP request latency in seconds (group/repo labels populated post-auth only)"
+    );
+    metrics::describe_counter!(
+        "megarest_http_bytes_total",
+        "HTTP payload bytes transferred by direction and group"
+    );
+    metrics::describe_gauge!(
+        "megarest_http_in_flight_requests",
+        "Currently active HTTP requests"
+    );
+    metrics::describe_gauge!(
+        "megarest_http_in_flight_sse_streams",
+        "Currently active Admin UI SSE streams"
+    );
+    metrics::describe_counter!(
+        "megarest_auth_cache_total",
+        "Credential cache outcomes by result"
+    );
+    metrics::describe_counter!("megarest_ui_logins_total", "Admin UI login attempts by result");
+
+    metrics::describe_gauge!(
+        "megarest_repo_disk_bytes",
+        "Allocated physical bytes on disk (or S3 object sum)"
+    );
+    metrics::describe_gauge!(
+        "megarest_repo_apparent_bytes",
+        "Apparent pack file sizes in bytes"
+    );
+    metrics::describe_gauge!(
+        "megarest_repo_logical_bytes",
+        "Total logical live blob bytes in repository"
+    );
+    metrics::describe_gauge!(
+        "megarest_repo_reclaimable_bytes",
+        "Estimated reclaimable garbage bytes in repository"
+    );
+    metrics::describe_gauge!(
+        "megarest_repo_snapshot_count",
+        "Live snapshot count tracked in repository index"
+    );
+    metrics::describe_gauge!(
+        "megarest_repo_deletes_since_compaction",
+        "Deletes recorded since last compaction"
+    );
+    metrics::describe_gauge!(
+        "megarest_repo_last_modified_seconds",
+        "Unix timestamp of last repository write or delete"
+    );
+    metrics::describe_gauge!(
+        "megarest_repo_last_compaction_seconds",
+        "Unix timestamp of last compaction"
+    );
+    metrics::describe_gauge!(
+        "megarest_repo_compaction_running",
+        "Whether compaction is currently running (1 or 0)"
+    );
+
+    metrics::describe_histogram!(
+        "megarest_writer_batch_size",
+        "Group-commit writer batch size in commands"
+    );
+    metrics::describe_histogram!(
+        "megarest_writer_fdatasync_duration_seconds",
+        "Pack and delete log fdatasync duration in seconds"
+    );
+    metrics::describe_counter!(
+        "megarest_compaction_reclaimed_bytes_total",
+        "Total physical bytes reclaimed by pack compaction"
+    );
+    metrics::describe_counter!(
+        "megarest_punch_hole_reclaimed_bytes_total",
+        "Total interior payload bytes punched via FALLOC_FL_PUNCH_HOLE"
+    );
+    metrics::describe_counter!("megarest_reindex_total", "Total repository reindex runs by trigger");
+    metrics::describe_counter!(
+        "megarest_cache_requests_total",
+        "S3FifoCache lookups by tier (small, main, miss)"
+    );
+    metrics::describe_gauge!("megarest_cache_bytes", "S3FifoCache occupancy in bytes by queue");
+    metrics::describe_counter!(
+        "megarest_localfs_fd_cache_requests_total",
+        "FdCache file descriptor lookups by result"
+    );
+    metrics::describe_counter!(
+        "megarest_localfs_fd_cache_evictions_total",
+        "Total FdCache file descriptor evictions"
+    );
+    metrics::describe_counter!(
+        "megarest_s3_ops_total",
+        "S3 object_store operations by group, op, and status"
+    );
+}
+
+pub fn init_prometheus() -> &'static PrometheusHandle {
+    PROM_HANDLE.get_or_init(|| {
+        let handle = PrometheusBuilder::new()
+            .install_recorder()
+            .expect("install global Prometheus metrics recorder");
+        describe_all_metrics();
+        handle
+    })
+}
+
+pub fn init_tracing(log_level: &str) {
+    TRACING_INIT.get_or_init(|| {
+        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+            EnvFilter::new(if log_level.is_empty() {
+                "info"
+            } else {
+                log_level
+            })
+        });
+        let fmt_layer = tracing_subscriber::fmt::layer()
+            .with_target(true)
+            .with_thread_ids(false)
+            .compact();
+        let _ = Registry::default().with(filter).with(fmt_layer).try_init();
+    });
+}
+
+pub fn register_upkeep_hook(hook: &Arc<dyn Fn() + Send + Sync>) {
+    let hooks = UPKEEP_HOOKS.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = hooks.lock();
+    guard.retain(|w| w.strong_count() > 0);
+    guard.push(Arc::downgrade(hook));
+}
+
+pub fn run_metrics_upkeep() {
+    if let Some(hooks) = UPKEEP_HOOKS.get() {
+        let live: Vec<Arc<dyn Fn() + Send + Sync>> = {
+            let mut guard = hooks.lock();
+            guard.retain(|w| w.strong_count() > 0);
+            guard.iter().filter_map(Weak::upgrade).collect()
+        };
+        for cb in live {
+            cb();
+        }
+    }
+    if let Some(h) = PROM_HANDLE.get() {
+        h.run_upkeep();
+    }
+}
+
+pub fn render_metrics() -> String {
+    let handle = init_prometheus();
+    run_metrics_upkeep();
+    handle.render()
+}
+
+/// Synchronizes memory-only storage, cache, FD cache, S3 counter, and auth-cache metrics.
+///
+/// Strictly reads cached `RepoStats` and atomic counters without touching disk or S3.
+pub fn refresh_storage_metrics(storage: &StorageManager, auth: &AuthStore) {
+    let _ = init_prometheus();
+    let d = deltas();
+
+    for (rk, st, _is_s3) in storage.all_repo_stats() {
+        let g = rk.group;
+        let r = rk.repo;
+        metrics::gauge!("megarest_repo_disk_bytes", "group" => g.clone(), "repo" => r.clone())
+            .set(st.allocated_bytes as f64);
+        metrics::gauge!("megarest_repo_apparent_bytes", "group" => g.clone(), "repo" => r.clone())
+            .set(st.apparent_bytes as f64);
+        metrics::gauge!("megarest_repo_logical_bytes", "group" => g.clone(), "repo" => r.clone())
+            .set(st.logical_bytes as f64);
+        metrics::gauge!("megarest_repo_reclaimable_bytes", "group" => g.clone(), "repo" => r.clone())
+            .set(st.reclaimable_bytes() as f64);
+        metrics::gauge!("megarest_repo_snapshot_count", "group" => g.clone(), "repo" => r.clone())
+            .set(st.snapshot_count as f64);
+        metrics::gauge!(
+            "megarest_repo_deletes_since_compaction",
+            "group" => g.clone(),
+            "repo" => r.clone()
+        )
+        .set(st.deletes_since_compaction as f64);
+        metrics::gauge!(
+            "megarest_repo_last_modified_seconds",
+            "group" => g.clone(),
+            "repo" => r.clone()
+        )
+        .set(st.last_modified_unix as f64);
+        metrics::gauge!(
+            "megarest_repo_last_compaction_seconds",
+            "group" => g.clone(),
+            "repo" => r.clone()
+        )
+        .set(st.last_compaction_unix as f64);
+        metrics::gauge!(
+            "megarest_repo_compaction_running",
+            "group" => g,
+            "repo" => r
+        )
+        .set(if st.compaction_in_progress { 1.0 } else { 0.0 });
+    }
+
+    let cstats = storage.cache().detailed_stats();
+    metrics::gauge!("megarest_cache_bytes", "queue" => "small").set(cstats.small_bytes as f64);
+    metrics::gauge!("megarest_cache_bytes", "queue" => "main").set(cstats.main_bytes as f64);
+    let dh_small = bump_delta(&d.cache_small, cstats.hits_small);
+    if dh_small > 0 {
+        metrics::counter!("megarest_cache_requests_total", "tier" => "small").increment(dh_small);
+    }
+    let dh_main = bump_delta(&d.cache_main, cstats.hits_main);
+    if dh_main > 0 {
+        metrics::counter!("megarest_cache_requests_total", "tier" => "main").increment(dh_main);
+    }
+    let d_miss = bump_delta(&d.cache_miss, cstats.misses);
+    if d_miss > 0 {
+        metrics::counter!("megarest_cache_requests_total", "tier" => "miss").increment(d_miss);
+    }
+
+    let fd_stats = storage.fd_cache().stats();
+    let d_fd_hit = bump_delta(&d.fd_hits, fd_stats.hits);
+    if d_fd_hit > 0 {
+        metrics::counter!("megarest_localfs_fd_cache_requests_total", "result" => "hit")
+            .increment(d_fd_hit);
+    }
+    let d_fd_miss = bump_delta(&d.fd_misses, fd_stats.misses);
+    if d_fd_miss > 0 {
+        metrics::counter!("megarest_localfs_fd_cache_requests_total", "result" => "miss")
+            .increment(d_fd_miss);
+    }
+    let d_fd_ev = bump_delta(&d.fd_evictions, fd_stats.evictions);
+    if d_fd_ev > 0 {
+        metrics::counter!("megarest_localfs_fd_cache_evictions_total").increment(d_fd_ev);
+    }
+
+    let (ah, am, ai) = auth.cache_stats();
+    let d_ah = bump_delta(&d.auth_hits, ah);
+    if d_ah > 0 {
+        metrics::counter!("megarest_auth_cache_total", "result" => "hit").increment(d_ah);
+    }
+    let d_am = bump_delta(&d.auth_misses, am);
+    if d_am > 0 {
+        metrics::counter!("megarest_auth_cache_total", "result" => "miss").increment(d_am);
+    }
+    let d_ai = bump_delta(&d.auth_invalidated, ai);
+    if d_ai > 0 {
+        metrics::counter!("megarest_auth_cache_total", "result" => "invalidated").increment(d_ai);
+    }
+
+    let s3_snap = storage.s3_groups_snapshot();
+    let mut prev_s3 = d.s3_ops.lock();
+    for (grp, client) in s3_snap.iter() {
+        for (op, status, count) in client.counters().snapshot() {
+            let k = (grp.clone(), op, status);
+            let old = prev_s3.get(&k).copied().unwrap_or(0);
+            if count > old {
+                metrics::counter!(
+                    "megarest_s3_ops_total",
+                    "group" => grp.clone(),
+                    "op" => op,
+                    "status" => status
+                )
+                .increment(count - old);
+                prev_s3.insert(k, count);
+            }
+        }
+    }
+}
+
+pub fn record_http_request(
+    method: &str,
+    status: u16,
+    group_post_auth: &str,
+    repo_post_auth: &str,
+    elapsed_secs: f64,
+    bytes_in: u64,
+    bytes_out: u64,
+) {
+    let _ = init_prometheus();
+    let status_s = status.to_string();
+    metrics::counter!(
+        "megarest_http_requests_total",
+        "method" => method.to_string(),
+        "status" => status_s.clone(),
+        "group" => group_post_auth.to_string()
+    )
+    .increment(1);
+    metrics::histogram!(
+        "megarest_http_request_duration_seconds",
+        "method" => method.to_string(),
+        "status" => status_s,
+        "group" => group_post_auth.to_string(),
+        "repo" => repo_post_auth.to_string()
+    )
+    .record(elapsed_secs);
+    if bytes_in > 0 {
+        metrics::counter!(
+            "megarest_http_bytes_total",
+            "dir" => "in",
+            "group" => group_post_auth.to_string()
+        )
+        .increment(bytes_in);
+    }
+    if bytes_out > 0 {
+        metrics::counter!(
+            "megarest_http_bytes_total",
+            "dir" => "out",
+            "group" => group_post_auth.to_string()
+        )
+        .increment(bytes_out);
+    }
+}
+
+pub fn record_ui_login(result: &'static str) {
+    let _ = init_prometheus();
+    metrics::counter!("megarest_ui_logins_total", "result" => result).increment(1);
+}
+
+pub fn record_compaction_reclaimed(bytes: u64) {
+    if bytes > 0 {
+        let _ = init_prometheus();
+        metrics::counter!("megarest_compaction_reclaimed_bytes_total").increment(bytes);
+    }
+}
+
+pub fn record_reindex(trigger: &'static str) {
+    let _ = init_prometheus();
+    metrics::counter!("megarest_reindex_total", "trigger" => trigger).increment(1);
+}

@@ -1,15 +1,21 @@
-use megarest::config::Config;
+use std::path::PathBuf;
 
-fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args().skip(1);
+    let mut config_file: Option<PathBuf> = None;
+    while let Some(arg) = args.next() {
+        if arg == "serve" {
+            continue;
+        } else if arg == "--config" || arg == "-c" {
+            let p = args.next().ok_or("missing path after --config")?;
+            config_file = Some(PathBuf::from(p));
+        } else {
+            return Err(format!("unknown argument {arg:?} (Phase 6 adds full CLI subcommands)").into());
+        }
+    }
 
-    let cfg = Config::from_env_file_and_env(None).map_err(anyhow::Error::msg)?;
-    tracing::info!(
-        base_path = %cfg.storage.base_path.display(),
-        pack_target_size = cfg.storage.pack_target_size,
-        "megarest Phase 1 core initialized (server entrypoint arrives in Phase 4)"
-    );
-    Ok(())
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(megarest::server::serve(config_file.as_deref(), None))
 }
