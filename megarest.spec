@@ -55,7 +55,7 @@ install -D -m 0640 -T megarest.ui-users.toml %{buildroot}%{_sysconfdir}/%{name}/
 install -d -m 0750 %{buildroot}%{_sharedstatedir}/%{name}
 
 %files
-%doc SPEC.md DESIGN.md
+%doc SPEC.md DESIGN.md REPLICATION.md
 %{_bindir}/megarest
 %{_unitdir}/megarest.service
 %{_unitdir}/megarest.socket

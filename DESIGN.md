@@ -2,7 +2,7 @@
 
 This document specifies the internal architecture, binary on-disk formats, concurrency and durability invariants, crash recovery / reindexing algorithms, space reclamation, S3 integration, and phased implementation plan for the greenfield Rust rewrite of `megarest` in `megarest-rs`.
 
-For the external HTTP API, TOML schemas, Admin UI routes, CLI commands, and `MEGAREST_*` environment variables, see [`SPEC.md`](SPEC.md).
+For the external HTTP API, TOML schemas, Admin UI routes, CLI commands, and `MEGAREST_*` environment variables, see [`SPEC.md`](SPEC.md). For the planned 2-node post-quantum QUIC replication, config sync, per-group quotas, and managed `bcachefs` subvolume snapshot design (Phases 7–12), see [`REPLICATION.md`](REPLICATION.md).
 
 ---
 
