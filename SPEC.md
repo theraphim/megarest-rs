@@ -2,7 +2,7 @@
 
 `megarest` is a pure-Rust multi-group [restic REST backend](https://restic.readthedocs.io/en/latest/REST_backend.html) server (`restic` and `rustic` compatible) with zero C/C++ build dependencies. It organizes repositories under a mandatory `{group}/{repo}` hierarchy, stores local blobs in self-describing append-only `.mrpk` pack segments backed by a **100% disposable** per-repo `redb` index, supports per-group S3-compatible storage, provides soft-delete trash with automatic retention purge, and embeds a hardened 5-tab Troubleshooting & Admin Web UI.
 
-For internal storage formats, recovery invariants, lock ordering, concurrency, and implementation phases, see [`DESIGN.md`](DESIGN.md). For the planned 2-node post-quantum QUIC replication, config sync, per-group quotas, and managed `bcachefs` subvolume snapshot architecture (Phases 7–12), see [`REPLICATION.md`](REPLICATION.md).
+For internal storage formats, recovery invariants, lock ordering, concurrency, and implementation phases, see [`DESIGN.md`](DESIGN.md). For the planned Phases 7–12 architecture — 2-node post-quantum QUIC replication, stateless multi-frontend S3 mode (S3-native locks and S3 `ConfigStore`), capability URLs + `404` group-hidden Basic Auth, quotas, and direct-ioctl `bcachefs` subvolume snapshots — see [`REPLICATION.md`](REPLICATION.md).
 
 ---
 
@@ -189,7 +189,7 @@ Groups configured with `backend = "s3"` route repository operations to S3-compat
 - **Native restic S3 layout:**
   - Config singleton: `s3://{bucket}/{prefix}/{repo}/config`
   - All other objects (except locks): `s3://{bucket}/{prefix}/{repo}/{kind}/{64hex}`
-- **Lock storage:** S3 repository locks bypass S3 and live in a shared local `redb` database at `$MEGAREST_BASE_PATH/.s3-locks.redb`, keyed by `[group]\0[repo]\0[sha256: 32B]`.
+- **Lock storage:** S3 repository locks bypass S3 and live in a shared local `redb` database at `$MEGAREST_BASE_PATH/.s3-locks.redb`, keyed by `[group]\0[repo]\0[sha256: 32B]`. *(Phase 3 single-node behavior; planned Phase 7 in [`REPLICATION.md`](REPLICATION.md) moves locks natively to S3 `{prefix}/{repo}/locks/{64hex}` for stateless multi-frontend S3 deployments.)*
 - **Behavioral rules:**
   - `POST /backup/{group}/{repo}/?create=true` → `200 OK` no-op (prefix emerges on first upload; S3 stats record marks repo initialized if queried).
   - `DELETE /backup/{group}/{repo}/` → `501 Not Implemented`.

@@ -1,33 +1,41 @@
-# `megarest` (Rust) — 2-Node Replication, PQC Peer Transport & Managed `bcachefs` Snapshots
+# `megarest` (Rust) — 2-Node Replication, Stateless S3 Mode, Multi-Tenant Auth & `bcachefs` Snapshots
 
-This document specifies the 2-node active-backup replication, post-quantum QUIC peer transport, replicated configuration, per-group friend quotas, and managed `bcachefs` subvolume snapshot architecture extending the single-node `megarest-rs` engine defined in [`SPEC.md`](SPEC.md) and [`DESIGN.md`](DESIGN.md).
+This document specifies the 2-node active-backup replication, post-quantum QUIC peer transport, capability-URL + group-hidden multi-tenant auth, pluggable replicated/S3 `ConfigStore`, S3-native locks, per-group quotas, and direct-ioctl `bcachefs` subvolume snapshot architecture extending [`SPEC.md`](SPEC.md) and [`DESIGN.md`](DESIGN.md).
 
 > **Document Status:** Design specification (planned Phases 7–12 building on the completed single-node Phases 1–6 in [`DESIGN.md`](DESIGN.md)).
 
 ---
 
-## 1. Overview, Topology & Client Failover
+## 1. Overview, Deployment Profiles & Client Routing
 
-`megarest` supports a symmetric 2-node backup cluster (for example, a **Home** node and a **Colo** node), each backed by an independent local `bcachefs` storage pool. Both machines serve standard `restic` / `rustic` clients over HTTPS while replicating local groups asynchronously in the background and coordinating destructive/metadata state synchronously when online.
+The same `megarest` binary cleanly supports three first-class deployment profiles with zero mandatory feature lock-in:
+
+1. **Canonical single-node mode (`MEGAREST_PEER_ENABLED=false`, default):**
+   - Local `.mrpk` packs on any Linux filesystem (`ext4`, `xfs`, `bcachefs`), single-node `backend = "s3"`, or mixed per-group backends — with zero peer configuration, zero `.peer-state.redb` / `megarest peer init`, and zero QUIC listener/certs.
+   - Multi-tenant capability URLs (`/t/<token>/{repo}/`), `404` group-hiding Basic Auth, per-group quotas, `MEGAREST_MIN_FREE_BYTES`, in-UI `config.toml` / `ui-users.toml` editing, and direct-ioctl `bcachefs` snapshots (when on `bcachefs`) all function independently in single-node mode.
+2. **2-node Home ↔ Colo local-pack cluster on `bcachefs` (`MEGAREST_PEER_ENABLED=true`):**
+   - Two machines (e.g., Home and Colo) running independent `bcachefs` pools and `.mrpk` pack engines, connected over a post-quantum QUIC mTLS peer link, replicating local groups continuously via `seq` cursors while coordinating `DELETE`/repo lifecycle synchronously and keeping `config.toml` + `ui-users.toml` in sync over QUIC.
+3. **Stateless multi-frontend S3 mode ("point `megarest` at S3 and that's it"):**
+   - Multiple stateless `megarest` instances fronting one S3 bucket/endpoint with S3-native locks (`{prefix}/{repo}/locks/{64hex}`), S3-stored `config.toml` + `ui-users.toml` + shared `ui-session.secret` (with conditional `If-Match` CAS writes), requiring **zero local persistent disk** when all groups use `backend = "s3"`.
 
 ```mermaid
 flowchart LR
-    HomeClients["Home LAN Clients"] -->|"Split-horizon DNS -> Home (failover -> Colo)"| HomeHTTPS["Home: HTTPS /backup/{group}/{repo}/"]
-    Friends["Friends / External Clients"] -->|"Health-checked DNS -> Colo (failover -> Home)"| ColoHTTPS["Colo: HTTPS /backup/{group}/{repo}/"]
+    HomeClients["Home LAN Clients"] -->|"Split-horizon DNS -> Home (failover -> Colo)"| HomeHTTPS["Home: HTTPS /t/{tok}/{repo}/ or /backup/{g}/{r}/"]
+    Friends["Friends / External Clients"] -->|"Health-checked DNS -> Colo (failover -> Home)"| ColoHTTPS["Colo: HTTPS /t/{tok}/{repo}/ or /backup/{g}/{r}/"]
 
     HomeHTTPS --> HomeEngine["Home LocalRepo Engine (.mrpk + index.redb on bcachefs)"]
     ColoHTTPS --> ColoEngine["Colo LocalRepo Engine (.mrpk + index.redb on bcachefs)"]
 
     HomeEngine <-->|"QUIC mTLS (megarest-peer-v1): ML-DSA-65/87 + ML-KEM-1024"| ColoEngine
 
-    HomeEngine -.->|"RO snapshots"| HomeSnaps[".snapshots/{group}/{ts}/ (bcachefs)"]
-    ColoEngine -.->|"RO snapshots"| ColoSnaps[".snapshots/{group}/{ts}/ (bcachefs)"]
+    HomeEngine -.->|"RO kernel ioctl snapshots"| HomeSnaps[".snapshots/{group}/{ts}/ (bcachefs)"]
+    ColoEngine -.->|"RO kernel ioctl snapshots"| ColoSnaps[".snapshots/{group}/{ts}/ (bcachefs)"]
 ```
 
-### 1.1 Topology & Client Routing
+### 1.1 2-Node Topology & Client Failover
 
 - **Per-client / per-repo preferred node with failover:** Both Home and Colo are writable primary targets for their preferred clients (for example, Home LAN machines write to Home at LAN speed; friends write to Colo), and either side seamlessly accepts backups and restores when the peer is down.
-- **Stock `restic` / `rustic` compatibility (single URL):** Both nodes expose the same `/backup/{group}/{repo}/` HTTPS endpoint for a shared hostname (such as `backup.example.com`) using valid certificates hot-reloaded via `DynamicCertResolver`.
+- **Stock `restic` / `rustic` compatibility (single URL):** Both nodes expose `/t/<token>/{repo}/` (capability URLs) and `/backup/{group}/{repo}/` (Basic Auth) over HTTPS for a shared hostname (such as `backup.example.com`) using valid certificates hot-reloaded via `DynamicCertResolver`.
   - Home LAN uses split-horizon DNS resolving the shared hostname to Home (falling back to Colo if Home is down).
   - External DNS uses health-checked DNS resolving to Colo, automatically flipping to Home on a Colo outage.
 - **Independent storage pools:** Each node maintains its own `.mrpk` pack files, `deletes.log`, and disposable `index.redb` on its own `bcachefs` pool. Compaction (`compact`) and sparse hole-punching (`FALLOC_FL_PUNCH_HOLE`) run locally on each machine without transferring rewritten multi-GiB pack files over the WAN.
@@ -36,14 +44,14 @@ flowchart LR
 
 1. **Zero WAN latency on bulk `POST` uploads:** Client `POST` requests (`data`, `index`, `snapshots`, `keys`) commit locally via `writer_actor` group-commit `fdatasync` and immediately return `200 OK`. Replication runs asynchronously via per-repo `seq` cursors, tolerating a small steady-state loss window (typically seconds) while achieving local disk/LAN upload speeds.
 2. **100% backup & restore availability during single-node outages:** Either surviving node serves `GET`, `HEAD`, `LIST`, `locks`, and immutable `POST` uploads when its peer is offline.
-3. **Zero chunk-resurrection or split-brain corruption:** Non-lock `DELETE` (`forget` / `prune`), repository creation (`?create=true`), `config` singleton writes, and repository soft-deletes (`DELETE /{group}/{repo}/`) require synchronous peer coordination and reject with `503 Service Unavailable` when the peer is offline or lagging (overridable only via explicit break-glass standalone mode with `cluster_epoch` fencing).
+3. **Zero chunk-resurrection or split-brain corruption:** Non-lock `DELETE` (`forget` / `prune`), repository creation (`?create=true`), `config` singleton writes, and repository soft-deletes (`DELETE .../{repo}/`) require synchronous peer coordination in 2-node mode and reject with `503 Service Unavailable` when the peer is offline or lagging (overridable only via explicit break-glass standalone mode with `cluster_epoch` fencing).
 4. **Zero changes to `.mrpk` or `deletes.log` binary formats:** All replication tracking lives in `index.redb` (`seq_index`) and `$MEGAREST_BASE_PATH/.peer-state.redb`. Existing `.mrpk` (`MRPK0001`/`MRND`/`MRTOC001`/`MRPKEND1`) and `deletes.log` (`MRDEL001`/`MRDL`) files remain 100% compatible.
 
 ---
 
 ## 2. Post-Quantum QUIC Peer Transport & Authentication (`ALPN = megarest-peer-v1`)
 
-The two nodes communicate over a dedicated raw `quinn` QUIC listener and dialer (`ALPN = megarest-peer-v1`) directly across the public Internet (or VPN, if configured), completely isolated from the `/backup/` restic HTTP surface and Admin UI.
+When `MEGAREST_PEER_ENABLED=true`, the two nodes communicate over a dedicated raw `quinn` QUIC listener and dialer (`ALPN = megarest-peer-v1`) directly across the public Internet (or VPN, if configured), completely isolated from the `/backup/` / `/t/` restic HTTP surface and Admin UI.
 
 ### 2.1 Cryptographic Suite & `Cargo.toml` Provider Migration
 
@@ -64,12 +72,20 @@ Following the December 2, 2026 NSA/ONCD/CISA advisories and industry migration a
   - ECDSA P-384 (`1.3.132.0.34`, `secp384r1`)
   so both HTTPS certificates and peer ML-DSA certificates display accurate algorithm metadata in the Admin UI.
 
-### 2.2 Bidirectional NAT-Friendly Connection Lifecycle
+### 2.2 Systemd Packet Socket & Bidirectional NAT-Friendly Connection Lifecycle
 
 Because Home may sit behind residential NAT or a dynamic IP address while Colo has a static public IP:
 
-1. **Flexible dial/listen roles:** Either node may configure `MEGAREST_LISTEN_PEER_QUIC` (UDP listen socket), `MEGAREST_PEER_ENDPOINT` (outbound UDP `host:port`), or both.
-   - Typical setup: Colo sets `MEGAREST_LISTEN_PEER_QUIC="0.0.0.0:18443"` (and optionally `MEGAREST_PEER_ENDPOINT` if Home port-forwards); Home sets `MEGAREST_PEER_ENDPOINT="colo.example.com:18443"`.
+1. **Systemd packet socket activation (`systemd/megarest-peer@.socket`):**
+   - Packaged servers use a dedicated systemd datagram socket unit mirroring `crabfiler-quic@.socket`:
+     ```ini
+     [Socket]
+     ListenDatagram=%I
+     Service=megarest.service
+     FileDescriptorName=peer-quic
+     ```
+   - `collect_listeners` in [`src/server.rs`](src/server.rs) inspects `sd_notify::listen_fds_with_names(true)` and matches `FileDescriptorName=peer-quic` (or `SOCK_DGRAM`) to hand the pre-bound `UdpSocket` directly to `quinn::Endpoint::new(...)`.
+   - `MEGAREST_LISTEN_PEER_QUIC` remains available as an optional non-systemd/dev UDP bind fallback (`collect_listeners`). A dial-only Home node simply does not enable `megarest-peer@.socket` and sets only `MEGAREST_PEER_ENDPOINT`.
 2. **Symmetric bidirectional multiplexing:** Once a single authenticated `quinn::Connection` is established (regardless of which side initiated the UDP dial), **both** nodes start stream accept loops and open outbound bidirectional streams over that same connection.
 3. **Dual-dial tie-breaking:** If both nodes dial simultaneously and form two active connections, `Hello`/`HelloAck` compares persistent `node_id` (`[u8; 16]`): the node with the lexicographically higher `node_id` keeps its outbound connection, and the duplicate connection is closed cleanly.
 4. **Liveness & migration:** QUIC keepalives fire every `5s` (`max_idle_timeout = 15s`) to keep NAT bindings open; `quinn` connection migration handles Home WAN IP changes mid-connection; reconnect uses exponential backoff (`1s` to `30s`) with jitter.
@@ -87,12 +103,12 @@ Every bidirectional stream carries one request message from initiator to respond
 +--------------------------------------------------------------------------------+
 ```
 
-- Large payloads (`FetchBlob`, `PeerPutConfig`, `PeerLockPut`) stream in **`256 KiB` chunks** directly from pack `pread_exact` / staging files without full-object RAM buffering and validate `Sha256` incrementally.
+- Large payloads (`FetchBlob`, `PeerPutConfig`, `PeerLockPut`, `ConfigPush`) stream in **`256 KiB` chunks** directly from pack `pread_exact` / staging files without full-object RAM buffering and validate `Sha256` incrementally.
 - `header_len` is bounded (e.g., `<= 16 MiB` for listing headers; bulk listings paginate via `limit` / `after_seq` / `after_key`).
 
 | `op_tag` | Name | Initiator -> Responder | Payload / Response Behavior |
 |---|---|---|---|
-| `0x01` | `Hello` / `HelloAck` | Connection handshake | Exchanges `protocol_version`, `node_id`, `cluster_epoch`, `standalone_mode`, `config_version`, `config_updated_unix`, `config_origin_node`, `config_sha256`, and `replicated_groups`. Rejects peer on `cluster_epoch` mismatch (sets local/peer state to `NeedsRebootstrap`). |
+| `0x01` | `Hello` / `HelloAck` | Connection handshake | Exchanges `protocol_version`, `node_id`, `cluster_epoch`, `standalone_mode`, `config_version`, `config_updated_unix`, `config_origin_node`, `config_sha256`, `ui_users_version`, `ui_users_updated_unix`, `ui_users_origin_node`, `ui_users_sha256`, and `replicated_groups`. Rejects peer on `cluster_epoch` mismatch (sets local/peer state to `NeedsRebootstrap`). |
 | `0x02` | `Ping` | Health / RTT probe | Returns timestamp + remote disk `free_bytes` + active sync summary for UI/metrics. |
 | `0x03` | `ListRepos` | Discovery / bootstrap | Lists all existing `{group}/{repo}` directories inside replicated local groups (excluding `.trash-*`). |
 | `0x04` | `ListSeqSince` | Cursor puller | `{ group, repo, after_seq, limit }`. Returns `max_seq` and ordered `SeqEntry` records (`seq`, `kind`, `sha256`, `payload_len`) where `origin == Local`. |
@@ -102,12 +118,12 @@ Every bidirectional stream carries one request message from initiator to respond
 | `0x10` | `PeerDelete` | Sync non-lock `DELETE` | `{ group, repo, kind, sha256_hex, expected_peer_max_seq }`. Verifies peer `max_local_seq <= expected_peer_max_seq` (no unseen concurrent local writes) and commits durable tombstone (`deletes.log` `fdatasync`). |
 | `0x11` | `PeerCreateRepo` | Sync `POST ?create=true` | `{ group, repo }`. Creates `{group}/{repo}` on peer or succeeds idempotently if identical empty repo exists. |
 | `0x12` | `PeerPutConfig` | Sync `POST /config` | `{ group, repo, expected_seq, payload_len, sha256_hex }` + raw `config` bytes. Ensures identical singleton `config` across both nodes. |
-| `0x13` | `PeerSoftDeleteRepo` | Sync `DELETE /{group}/{repo}/` | `{ group, repo }`. Atomically renames peer `{group}/{repo}` -> `.trash-{repo}-{unixnano}`; returns `409` if peer repo has active refs/compaction. |
+| `0x13` | `PeerSoftDeleteRepo` | Sync `DELETE .../{repo}/` | `{ group, repo }`. Atomically renames peer `{group}/{repo}` -> `.trash-{repo}-{unixnano}`; returns `409` if peer repo has active refs/compaction. |
 | `0x20` | `PeerLockPut` | Online lock mirror | `{ group, repo, sha256_hex, payload_len }` + lock bytes. |
 | `0x21` | `PeerLockDelete` | Online lock mirror | `{ group, repo, sha256_hex }`. |
 | `0x22` | `PeerLockList` | Online lock visibility | `{ group, repo }` -> list of peer lock `64hex` IDs. |
 | `0x23` | `PeerLockGet` | Online lock fallback | `{ group, repo, sha256_hex }` -> raw lock bytes when lock resides only on peer. |
-| `0x30` | `ConfigPush` | Replicated `config.toml` | `{ version, updated_unix, origin_node, prev_sha256, payload_len, sha256_hex }` + raw TOML bytes. |
+| `0x30` | `ConfigPush` | Replicated TOML config | `{ target: "config" \| "ui_users", version, updated_unix, origin_node, prev_sha256, payload_len, sha256_hex }` + raw TOML bytes. |
 
 ---
 
@@ -126,24 +142,25 @@ The binary formats in [`src/storage/pack_format.rs`](src/storage/pack_format.rs)
 | `seq_index` | `u64` (`seq`) | `[origin: u8][kind: u8][id_len: u8][sha256: 0\|32B]` (`3` bytes for `config`, `35` bytes otherwise) | Ordered delta feed for `ListSeqSince`. `origin = 0` (`Local`) for client writes; `origin = 1` (`Replicated`) for blobs pulled from peer (suppressing echo loops). |
 
 Key invariants on `seq_index`:
-- **Write atomicity:** `writer_actor` inserts `(seq -> entry)` in the same `redb` write transaction that updates `blobs`, `packs`, and `meta.watermark`. When `DeleteBlob` deletes a blob, its `seq_index` entry may be pruned (or skipped during `ListSeqSince` if absent from `blobs`).
+- **Write atomicity:** `writer_actor` inserts `(seq -> entry)` in the same `redb` write transaction that updates `blobs`, `packs`, and `meta.watermark`. When `DeleteBlob` deletes a blob, its `seq_index` entry is pruned (or skipped during `ListSeqSince` if absent from `blobs`).
 - **Compaction neutrality:** `CompactSwap` preserves `loc.seq` on rewritten needles (already enforced in [`src/storage/local_repo.rs`](src/storage/local_repo.rs)) and never mutates `seq_index` or generates new `Local` sequence numbers, so local compaction never triggers WAN re-replication.
 - **Disposable rebuild behavior:** On a full `index.redb` rebuild from `.mrpk` TOCs (`full_reindex`), `seq_index` is repopulated from surviving needles' `seq` values with `origin = Local`. Because `ListSeqSince` consumer pulls skip any `(kind, sha256)` already present on the peer, a post-reindex scan at worst performs fast metadata hash comparison rather than transferring payloads.
 
 ### 3.3 Cluster State Database (`$MEGAREST_BASE_PATH/.peer-state.redb`)
 
-Stored inside `$MEGAREST_BASE_PATH` alongside `.s3-locks.redb`, `.peer-state.redb` persists cluster identity, fencing state, config replication metadata, and per-repo pull progress:
+Used **only when `MEGAREST_PEER_ENABLED=true`** and stored inside `$MEGAREST_BASE_PATH`, `.peer-state.redb` persists cluster identity, fencing state, config/ui-users replication metadata, and per-repo pull progress:
 
 | Table | Key | Value | Purpose |
 |---|---|---|---|
-| `cluster_meta` | `&str` | Binary / JSON value | Stores `node_id: [u8; 16]`, `cluster_epoch: u64` (starts at `1`), `standalone_mode: bool`, `init_dev: u64` (device ID guard), `config_version: u64`, `config_updated_unix: u64`, `config_origin_node: [u8; 16]`, `config_sha256: [u8; 32]`, and `config_conflict: bool`. |
+| `cluster_meta` | `&str` | Binary / JSON value | Stores `node_id: [u8; 16]`, `cluster_epoch: u64` (starts at `1`), `standalone_mode: bool`, `init_dev: u64` (device ID guard), `config_version: u64`, `config_updated_unix: u64`, `config_origin_node: [u8; 16]`, `config_sha256: [u8; 32]`, `config_conflict: bool`, and matching `ui_users_{version,updated_unix,origin_node,sha256,conflict}` fields. |
 | `repo_cursors` | `[group]\0[repo]` | `PeerRepoCursor` | Tracks `peer_pulled_seq: u64` (highest remote `seq` applied locally), `peer_acked_seq: u64` (last `local_seq` confirmed pulled by peer), `last_full_reconcile_unix: u64`, `last_sync_unix: u64`, and `state` (`Synced` \| `CatchingUp` \| `Bootstrapping` \| `NeedsRebootstrap`). |
 
 ### 3.4 Unmounted-Disk Safety Guard
 
-When `MEGAREST_PEER_ENABLED=true`, an operator must run `megarest peer init` once after mounting the `bcachefs` storage pool at `$MEGAREST_BASE_PATH`. This creates `.peer-state.redb` (generating `node_id` and recording `stat().st_dev` / `fs_uuid` metadata). On every `serve` startup with replication enabled:
+When `MEGAREST_PEER_ENABLED=true`, an operator runs `megarest peer init` once after mounting the `bcachefs` storage pool at `$MEGAREST_BASE_PATH`. This creates `.peer-state.redb` (generating `node_id` and recording `stat().st_dev` / `fs_uuid` metadata). On every `serve` startup with `MEGAREST_PEER_ENABLED=true`:
 - If `$MEGAREST_BASE_PATH/.peer-state.redb` is missing, `megarest` **fails startup immediately** with an actionable error instead of treating an empty mountpoint on `/` as a blank replica and pulling terabytes onto the root filesystem.
 - An explicitly initialized empty disk *with* `.peer-state.redb` triggers automatic empty-disk bootstrap cleanly.
+- Single-node deployments (`MEGAREST_PEER_ENABLED=false`) never check or create `.peer-state.redb`.
 
 ---
 
@@ -151,7 +168,7 @@ When `MEGAREST_PEER_ENABLED=true`, an operator must run `megarest peer init` onc
 
 ### 4.1 Consistency Truth Table
 
-For replicated groups (`backend = "local"` and `replicate = true`):
+For replicated groups (`backend = "local"`, `replicate = true`, and `MEGAREST_PEER_ENABLED=true`), applying identically whether accessed via `/t/<token>/{repo}/...` or `/backup/{group}/{repo}/...`:
 
 | HTTP Operation | Peer Online & Repo Caught Up | Peer Offline or Repo Lagging | Break-Glass Standalone Mode |
 |---|---|---|---|
@@ -159,11 +176,11 @@ For replicated groups (`backend = "local"` and `replicate = true`):
 | `POST` (`data`, `index`, `snapshots`, `keys`) | Local commit (`origin=Local`) -> `200 OK`; streamed async over QUIC | Local commit (`origin=Local`) -> `200 OK`; queued via `seq_index` | Local commit -> `200 OK` |
 | `POST` / `DELETE` / `LIST` on `locks/*` | Best-effort mirror `POST`/`DELETE` (`2s` timeout); `LIST` unions local + peer; `GET` falls back to peer | Local-only `locks` (safe: non-lock `DELETE` is blocked) | Local-only `locks` |
 | `DELETE` (`data`, `index`, `snapshots`, `keys`, `config`) | **Synchronous peer-first delete** (`PeerDelete` then local `DeleteBlob` -> `200 OK` / `404`) | **`503 Service Unavailable`** (`Retry-After: 30`) | Local delete -> `200 OK` (bumps `cluster_epoch` at activation) |
-| `POST /{group}/{repo}/?create=true` | **Synchronous `PeerCreateRepo`** then local create -> `200 OK` | **`503 Service Unavailable`** | Local create -> `200 OK` |
-| `POST /{group}/{repo}/config` | **Synchronous `PeerPutConfig`** then local write -> `200 OK` | **`503 Service Unavailable`** | Local write -> `200 OK` |
-| `DELETE /{group}/{repo}/` (soft-delete) | **Synchronous `PeerSoftDeleteRepo`** then local `.trash-*` rename (`409` if busy on either) | **`503 Service Unavailable`** | Local `.trash-*` rename -> `200 OK` |
+| `POST .../{repo}/?create=true` | **Synchronous `PeerCreateRepo`** then local create -> `200 OK` | **`503 Service Unavailable`** | Local create -> `200 OK` |
+| `POST .../{repo}/config` | **Synchronous `PeerPutConfig`** then local write -> `200 OK` | **`503 Service Unavailable`** | Local write -> `200 OK` |
+| `DELETE .../{repo}/` (soft-delete) | **Synchronous `PeerSoftDeleteRepo`** then local `.trash-*` rename (`409` if busy on either) | **`503 Service Unavailable`** | Local `.trash-*` rename -> `200 OK` |
 
-Non-replicated local groups (`replicate = false`) and S3-backed groups (`backend = "s3"`) never replicate or consult the peer and retain pure single-node behavior.
+Non-replicated local groups (`replicate = false`), single-node instances (`MEGAREST_PEER_ENABLED=false`), and S3-backed groups (`backend = "s3"`) never replicate or consult the peer and retain pure single-node / stateless S3 behavior.
 
 ### 4.2 Continuous Async Pull & Consistent-Prefix Ordering
 
@@ -249,9 +266,32 @@ sync_delete_lock (async) -> compact_lock -> writer_actor -> io_lock.read() / io_
 
 ---
 
-## 5. Replicated `config.toml`, Replication Opt-Out & Friend Quotas
+## 5. Multi-Tenant Auth, Pluggable `ConfigStore`, S3-Native Locks & Quotas
 
-### 5.1 Extended `config.toml` Schema (`#[serde(deny_unknown_fields)]`)
+### 5.1 Multi-Tenant Auth: Capability URLs + Hardened Basic Auth
+
+To give friends a friction-free backup experience and ensure zero cross-tenant information leaks, `megarest` supports **two complementary stock-client authentication methods** routing into the exact same group/repo engine:
+
+#### A. Opaque Capability URLs (`/t/<token>/{repo}/{path...}`) — Recommended for Friends
+
+- You generate a scoped capability token for a friend's group (`[[groups.<name>.tokens]]` in `config.toml`) and hand them a single standard `rest:` URL:
+  ```text
+  rest:https://backup.example.com/t/mr1_9fK3vX8pL2qR7wZ4nM6bT1cY5hJ0dS2a/laptop/
+  ```
+- **Zero client friction:** Works natively in stock `restic`, `rustic`, Backrest, and Vorta with no username/password, no URL-encoding headaches, and no custom header flags. You can issue separate tokens per device or role (e.g. an append-only backup token with `can_delete = false` vs. a prune token with `can_delete = true`).
+- **Complete tenant isolation:** `{group}` does not appear in the URL path at all, making other groups structurally unaddressable. Unknown, revoked, or expired tokens — or tokens scoped to specific `repos` hitting an unlisted repo — return **`404 Not Found`** (never `401` + `WWW-Authenticate: Basic`).
+- **Constant-time `O(1)` lookup:** Tokens carry a prefix (`mr1_`) + 192 bits of entropy (`base64url` no-pad); `config.toml` stores only `token_hash = "<64-hex sha256(raw_token)>"`. Requests hash the presented token and look it up in `AuthStore` with zero bcrypt CPU overhead (verified with constant-time comparison).
+- **Mandatory log & telemetry redaction:** [`src/http/telemetry.rs`](src/http/telemetry.rs), `tracing` spans, Prometheus labels, and Admin UI `/requests` MUST scrub `/t/<token>/...` to `/t/[redacted]/...` before recording or printing. Any reverse proxy in front of `megarest` should be configured not to log raw `/t/` request paths.
+- **Route separation:** Capability URLs use `/t/<token>/{repo}/{path...}` while Basic Auth stays strictly on `/backup/{group}/{repo}/{path...}`. We deliberately do **not** overload `/backup/{repo}/` so group and repo paths never collide.
+
+#### B. Hardened Group-Hidden Basic Auth (`/backup/{group}/{repo}/{path...}`)
+
+Fixes the existing group-enumeration oracle in [`src/http/handlers.rs`](src/http/handlers.rs) and [`src/auth/mod.rs`](src/auth/mod.rs):
+- **Cross-group invisibility (`404 Not Found`):** If an authenticated group-scoped user probes another existing group (e.g., Alice's valid credentials against `/backup/bob/repo/`), `megarest` returns **`404 Not Found`** — completely indistinguishable from a non-existent group.
+- **External scanner defense:** If credentials are invalid or the username does not exist, `verify_request` runs constant-time dummy bcrypt regardless of whether `{group}` exists in `config.toml`, returning a uniform **`403 Forbidden`** (or `401 Unauthorized` when the `Authorization: Basic` header is missing). Scanners can no longer distinguish existing vs. non-existing groups by status code or latency.
+- **Intra-group `403`:** `403 Forbidden` is returned to an authenticated tenant only for intra-group permission denials (`DELETE` without `can_delete`, repo delete without `can_delete_repo`, or immutable object overwrite).
+
+### 5.2 Extended `config.toml` Schema (`#[serde(deny_unknown_fields)]`)
 
 [`src/auth/mod.rs`](src/auth/mod.rs) extends `AuthConfigFile`, `DefaultConfig`, and `GroupConfig` while preserving strict `#[serde(deny_unknown_fields)]` validation and full backward compatibility with existing single-node configs:
 
@@ -268,15 +308,24 @@ can_delete = true
 can_delete_repo = true
 
 [default]
-backend = "local"
+backend = "local"               # or "s3"
 pack_target_size = "1GiB"
 replicate = true                # default true for backend = "local"; S3 never replicates
 snapshot_schedule = "6h"        # optional managed bcachefs snapshot interval
-snapshot_retention = "7d:28,30d:12" # optional retention policy
+snapshot_retention = "7d:28,30d:12"
 
 [groups.friends-alice]
 quota = "2TiB"                  # optional logical_bytes ceiling for this group
 # Inherits replicate = true, snapshot_schedule, snapshot_retention from [default]
+
+[[groups.friends-alice.tokens]]
+id = "alice-laptop-append"
+token_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+can_delete = false
+can_delete_repo = false
+# Optional restrictions:
+# repos = ["laptop"]            # empty / omitted = all repos in group
+# expires_unix = 1830297600
 
 [groups.scratch]
 replicate = false               # opt out of Home <-> Colo replication
@@ -288,45 +337,67 @@ Field resolution rules:
 - `replicate`: `GroupConfig.replicate` -> `DefaultConfig.replicate` -> `true` (when effective backend is `Local`). Setting `replicate = true` on a `backend = "s3"` group is rejected at config validation time.
 - `quota`: `Option<String>` parsed via `parse_bytes` into `Option<u64>` (`GroupConfig.quota` -> `DefaultConfig.quota` -> `None`). Enforced against the sum of `RepoStats.logical_bytes` across non-trash repos in `{group}`.
 - `snapshot_schedule` & `snapshot_retention`: parsed durations / tiered keep specs (`GroupConfig` -> `DefaultConfig` -> `MEGAREST_BCACHEFS_*` env defaults).
+- **S3 config-store credential inheritance:** When `MEGAREST_CONFIG_S3_BUCKET` is configured, `[default]` (and any group with `backend = "s3"`) inherits S3 endpoint, bucket, region, credentials, TLS CA, and path-style defaults from `MEGAREST_CONFIG_S3_*` unless explicitly overridden in TOML. Setting `s3_prefix` remains disallowed in `[default]` so groups stay isolated under `{group}/`.
 
-### 5.2 Versioned `config.toml` Replication Over QUIC
+### 5.3 Pluggable `ConfigStore` (`config.toml`, `ui-users.toml` & `ui-session.secret`)
 
-Because both nodes need identical user credentials, group declarations, and quotas:
-1. **Local edits anywhere (even offline):** Edits performed via the Admin UI Config Editor or `megarest config` CLI atomically increment `[meta].version` (`max(local_version, peer_version) + 1`), set `updated_unix` and `origin_node`, persist `config.toml`, reload `AuthStore`, and—if the CLI did the edit—signal the running daemon (`SIGHUP` or control reload) to push `ConfigPush` over QUIC.
-2. **Peer convergence (`ConfigPush` & `Hello`):**
-   - If incoming `(version, updated_unix, origin_node)` strictly supersedes local metadata, the receiver validates the TOML cleanly (`CompiledAuth::compile` — rejecting corrupt configs without overwriting disk), writes `config.toml` atomically (preserving file mode/ownership), updates `.peer-state.redb`, and triggers `Reloader` so `AuthStore` updates live.
-   - **Partition concurrent-edit conflict detection:** If a peer presents a different `config_sha256` whose `prev_sha256` does **not** match the receiver's ancestor (both nodes independently edited `config.toml` while disconnected), the higher `(version, updated_unix, origin_node)` still wins for continuity, the displaced file is saved as `config.toml.conflict-{unix}`, `config_conflict = true` is set in `.peer-state.redb`, and a warning banner + Prometheus alert gauge (`megarest_peer_config_conflict == 1`) remain active until acknowledged/cleared in the UI or CLI.
-3. **Systemd writeability (`ProtectSystem=strict`):** Update [`systemd/megarest.service`](systemd/megarest.service) to include `ReadWritePaths=/etc/megarest` and update [`megarest.spec`](megarest.spec) so `/etc/megarest` (`0750 megarest:megarest`) and `/etc/megarest/config.toml` (`0640 megarest:megarest`) allow atomic temp-file + `rename` writes by both the `megarest` service user and root-invoked `megarest config` CLI (which already preserves mode/ownership via [`src/cli/cfgtool.rs`](src/cli/cfgtool.rs)).
+Both `AuthStore` (`config.toml`) and `UiUsersStore` (`ui-users.toml`) read and persist through a unified `ConfigStore` trait with three deployment-driven backends:
 
-### 5.3 Friend Quotas & Disk-Full Guard
+1. **Local File (canonical single-node default):**
+   - Reads and atomically writes `$MEGAREST_AUTH_CONFIG_FILE` and `$MEGAREST_UI_USERS_FILE` (`SIGHUP` / UI reload / `megarest config` / `megarest ui-user`).
+2. **Local File + QUIC Replication (2-node Home ↔ Colo local cluster):**
+   - Edits made via Admin UI or `megarest config` / `megarest ui-user` increment `[meta].version` (`max(local, peer) + 1`), update `updated_unix` + `origin_node`, persist locally, and push `ConfigPush { target: "config" | "ui_users", ... }` over QUIC (works even while offline).
+   - Receiver validates with `CompiledAuth::compile` / `UiUsersStore::parse` before touching disk, persists atomically, updates `.peer-state.redb`, and triggers `Reloader`.
+   - **Partition concurrent-edit conflict detection:** If both nodes independently edited `config.toml` (or `ui-users.toml`) while partitioned (`prev_sha256` mismatch), the higher `(version, updated_unix, origin_node)` wins, the displaced file is saved as `*.conflict-{unix}`, and `config_conflict` / `ui_users_conflict` raises an Admin UI banner + Prometheus alert until cleared.
+   - **Systemd writeability:** Add `ReadWritePaths=/etc/megarest` to [`systemd/megarest.service`](systemd/megarest.service) and package `/etc/megarest` (`0750 megarest:megarest`) and `/etc/megarest/{config,ui-users}.toml` (`0640 megarest:megarest`) in [`megarest.spec`](megarest.spec) so both the daemon and root-run CLI share write access safely.
+3. **S3-Backed `ConfigStore` (stateless multi-frontend S3 mode):**
+   - Activated when `MEGAREST_CONFIG_S3_BUCKET` (and endpoint/creds) are set.
+   - Stores `s3://{bucket}/{prefix}/config.toml` and `s3://{bucket}/{prefix}/ui-users.toml` (default prefix `_megarest`).
+   - **Zero local disk required:** When `MEGAREST_CONFIG_S3_BUCKET` is set, `MEGAREST_PEER_ENABLED=false`, and all configured groups use `backend = "s3"`, `$MEGAREST_BASE_PATH` does not need to exist or be mounted; `/healthz` probes S3 config-store reachability instead of `statvfs($MEGAREST_BASE_PATH)`.
+   - **Conditional CAS (`If-Match: <ETag>`):** UI and CLI writes read the object + `ETag`, bump `[meta].version`, and write via `object_store` `PutMode::Update(UpdateVersion { e_tag, .. })`. Concurrent edits across frontends fail cleanly on `412 Precondition Failed` (auto-retrying safe non-conflicting changes or returning an explicit conflict error) instead of silently overwriting.
+   - **Automatic ETag polling:** Every frontend performs a cheap `HEAD` every `MEGAREST_CONFIG_S3_POLL_INTERVAL` (`15s` default), downloading and hot-reloading `AuthStore` / `UiUsersStore` whenever `ETag` changes (retaining the last valid compiled state in RAM across transient S3 outages).
+   - **Shared Admin UI session secret:** When `MEGAREST_UI_SESSION_SECRET` / `_FILE` is unset in S3-config mode, frontends coordinate once to create `s3://{bucket}/{prefix}/ui-session.secret` via `PutMode::Create` (`If-None-Match: *`, falling back to `GET` on `AlreadyExists`), so load-balanced Admin UI cookies work across all frontends without extra config.
 
-- **Global free-space floor (`MEGAREST_MIN_FREE_BYTES`, default `10GiB`, `0` disables):** Checked via `statvfs($MEGAREST_BASE_PATH)` (cached briefly, e.g., `1s`, and refreshed on writes).
-- **Per-group quota (`quota`):** Checked against the group's cached aggregate `logical_bytes` across `MultiRepo` (warmed on startup, updated atomically on `PutBlob` / `DeleteBlob` / `delete_repo`).
+### 5.4 S3-Native Locks (Replacing `.s3-locks.redb`)
+
+To make `backend = "s3"` 100% stateless across multiple `megarest` frontends and directly compatible with native `restic -r s3:...`:
+- **Remove `$MEGAREST_BASE_PATH/.s3-locks.redb`** (`S3LocksStore` in [`src/storage/s3_repo.rs`](src/storage/s3_repo.rs)).
+- Route `ObjectKind::Locks` on S3 groups directly to S3 object storage at:
+  ```text
+  s3://{bucket}/{prefix}/{repo}/locks/{64hex}
+  ```
+- Enforce `PutMode::Create` (`If-None-Match: *`) on lock `POST` (preserving `403` on collision), standard `store.list` / `store.get` / `store.delete` (`Error::NotFound` -> `404`), and **bypass `S3FifoCache`** for `ObjectKind::Locks` so lock visibility across frontends is always fresh.
+
+### 5.5 Friend Quotas & Disk-Full Guard
+
+- **Global free-space floor (`MEGAREST_MIN_FREE_BYTES`, default `10GiB`, `0` disables):**
+  - On `bcachefs`, reads `free_now` from `BCH_IOCTL_QUERY_ACCOUNTING_v2` (capturing true allocator headroom across RAID/replica policies), falling back to `statvfs($MEGAREST_BASE_PATH)` on other local filesystems (cached ~`1s`, refreshed on writes). Ignored in zero-disk S3-only mode.
+- **Per-group quota (`quota`):** Checked against the group's cached aggregate `logical_bytes` across non-trash repos.
+  - *Multi-frontend S3 note:* On shared S3 buckets without local storage, each frontend's cached `RepoStats` refreshes every `MEGAREST_S3_STATS_REFRESH_INTERVAL` (`5m` default), making cross-frontend S3 quotas soft/approximate within that refresh window.
 - **Degraded behavior (`507 Insufficient Storage`):**
   - When `group_logical_bytes + upload_len > group_quota` **or** `available_bytes.saturating_sub(upload_len) < min_free_bytes`:
     - Client `POST` of **`data`** blobs fails immediately with **`507 Insufficient Storage`**.
-    - **`locks`**, **`DELETE`** (all kinds), **`GET` / `HEAD` / `LIST`**, and small **`config` / `keys` / `index` / `snapshots`** writes (`<= 64 MiB` total prune headroom while over quota, blocked only if disk is critically `< min_free_bytes / 4`) remain **allowed** so friends can run `restic forget --prune` to reclaim space back under quota!
+    - **`locks`**, **`DELETE`** (all kinds), **`GET` / `HEAD` / `LIST`**, and small **`config` / `keys` / `index` / `snapshots`** writes (`<= 64 MiB` total prune headroom while over quota, blocked only if local disk drops critically `< min_free_bytes / 4`) remain **allowed** so friends can run `restic forget --prune` to reclaim space back under quota.
   - Inbound peer replication (`PutReplicatedBlob`) ignores per-group `quota` and enforces only `MEGAREST_MIN_FREE_BYTES`, preventing split-brain replication stalls if a friend exceeded quota while partitioned.
 
 ---
 
-## 6. Managed `bcachefs` Subvolume Snapshots (Ransomware Protection)
+## 6. Managed `bcachefs` Subvolume Snapshots via Direct Kernel IOCTLs
 
-Even when a friend has `can_delete = true` (or their client machine is compromised by ransomware that runs `restic forget --prune`), `megarest` protects historical backups with **immutable read-only `bcachefs` snapshots stored outside the `/backup/` API namespace**.
+Even when a friend has `can_delete = true` (or their client machine is compromised by ransomware running `restic forget --prune`), `megarest` protects historical backups with **immutable read-only `bcachefs` snapshots stored outside the `/backup/` and `/t/` API namespaces** — managed directly via Linux kernel `ioctl` calls with zero external `bcachefs` CLI subprocesses.
 
 ### 6.1 Subvolume & Snapshot Layout
 
 ```text
 $MEGAREST_BASE_PATH/                     # Mounted bcachefs filesystem
-  .peer-state.redb
-  .s3-locks.redb
-  .snapshots/                            # Hidden from client /backup/ API (leading '.')
+  .peer-state.redb                       # Only when MEGAREST_PEER_ENABLED=true
+  .snapshots/                            # Unreachable via client HTTP API (leading '.')
     {group}/
-      20261208T020000Z/                  # `bcachefs subvolume snapshot --read-only`
+      20261208T020000Z/                  # Read-only subvolume snapshot via BCH_IOCTL_SUBVOLUME_CREATE
         {repo}/
           packs/*.mrpk
           deletes.log
-  {group}/                               # bcachefs subvolume (replaces plain mkdir)
+  {group}/                               # bcachefs subvolume
     {repo}/
       packs/*.mrpk
       deletes.log
@@ -335,41 +406,43 @@ $MEGAREST_BASE_PATH/                     # Mounted bcachefs filesystem
 ```
 
 Why **per-group subvolumes**:
-- **Zero disruption to existing repo lifecycle:** Soft-deleting a repo (`{group}/{repo}` -> `{group}/.trash-{repo}-{unixnano}`) remains an atomic intra-subvolume `rename` (with `renameat2(RENAME_NOREPLACE)`) and trash purge calls normal `remove_dir_all` without needing privileged `bcachefs subvolume delete` during client/trash cleanup.
+- **Zero disruption to existing repo lifecycle:** Soft-deleting a repo (`{group}/{repo}` -> `{group}/.trash-{repo}-{unixnano}`) remains an atomic intra-subvolume `rename` (`renameat2(RENAME_NOREPLACE)`) and trash purge calls normal `remove_dir_all`.
 - **Per-group isolation & opt-out:** Scratch groups (`snapshot_schedule = "off"`) stay independent so their churn doesn't pin extents for other friends' groups.
-- **Crash-consistent without stopping writers:** Because `.mrpk` appends and `deletes.log` tombstones are self-describing and checksummed, taking `bcachefs subvolume snapshot --read-only` on `{group}/` is always point-in-time consistent even under live `POST` traffic. Optionally, the scheduler flushes dirty `redb` transactions across open repos in `{group}` before snapshotting; even without flushing `index.redb`, any restored snapshot cleanly rebuilds `index.redb` on open.
+- **Crash-consistent without stopping writers:** Because `.mrpk` appends and `deletes.log` tombstones are self-describing and checksummed, taking a read-only subvolume snapshot on `{group}/` is always point-in-time consistent under live `POST` traffic. The scheduler optionally flushes dirty `redb` transactions before snapshotting; even without flushing `index.redb`, any restored snapshot cleanly rebuilds `index.redb` on open.
 
-### 6.2 Auto-Detection, Migration & Permissions
+### 6.2 Direct Kernel IOCTLs, Auto-Detection & Unprivileged Execution
 
-- **Filesystem detection (`statfs`):** On startup / group creation, check `f_type == BCACHEFS_SUPER_MAGIC` (`0xca451a4e`). If `MEGAREST_BCACHEFS_SNAPSHOTS` is `auto` (default), snapshots enable automatically when `$MEGAREST_BASE_PATH` is on `bcachefs` and disable gracefully on ext4/xfs/tmpfs (`error` only if explicitly set to `true` on non-`bcachefs`).
-- **Auto-creation & existing-dir migration:** New local groups created when `bcachefs` snapshots are active are created via `bcachefs subvolume create $MEGAREST_BASE_PATH/{group}`. If an existing plain directory `{group}/` is found (upgrading from a non-subvolume layout), `megarest` logs a clear warning and provides `megarest snapshot init-group <group>` (creates `{group}.subvol.tmp`, clones/reflinks contents or moves repos cleanly while idle, and atomically swaps into place).
-- **Unprivileged operation (`User=megarest`):** Creating and deleting `bcachefs` subvolumes/snapshots uses `bcachefs` kernel ioctls (`bcachefs subvolume snapshot --read-only` / `bcachefs subvolume delete`). Under `systemd`, `megarest.service` documents granting only the minimal required capability (or configuring `CAP_SYS_ADMIN` / `user_subvol_rm`-equivalent kernel mount permissions when supported by the host kernel) alongside `ReadWritePaths=$MEGAREST_BASE_PATH` so the daemon manages snapshots cleanly without running as root.
+Implemented in `src/storage/bcachefs.rs` using `libc::ioctl` (~150–200 lines matching the `bcachefs` kernel UAPI in `fs/bcachefs/bcachefs_ioctl.rs` and `fs/bcachefs/vfs/ioctl.rs`):
 
-### 6.3 Scheduled Snapshots, Retention & CoW Space Accounting
+| Kernel IOCTL | Code | Purpose |
+|---|---|---|
+| `BCH_IOCTL_SUBVOLUME_CREATE` / `_v2` | `_IOW(0xbc, 16, IoctlSubvolume)` / `29` | Create per-group subvolume (`flags = 0`) and read-only snapshot (`flags = SNAPSHOT_CREATE \| SNAPSHOT_RO = 0x3`). |
+| `BCH_IOCTL_SUBVOLUME_DESTROY` / `_v2` | `_IOW(0xbc, 17, IoctlSubvolume)` / `30` | Destroy expired/deleted read-only snapshots. |
+| `BCH_IOCTL_SUBVOLUME_LIST` | `_IOWR(0xbc, 31, IoctlSubvolReaddir)` | Enumerate child subvolumes/snapshots directly from kernel B-tree. |
+| `BCH_IOCTL_SUBVOLUME_TO_PATH` | `_IOWR(0xbc, 32, IoctlSubvolToPath)` | Resolve subvolume IDs back to paths relative to filesystem root. |
+| `BCH_IOCTL_SNAPSHOT_TREE_v2` (fallback v1) | `_IOWR(0xbc, 35, IoctlSnapshotTreeQueryV2)` / `33` | Query exact per-snapshot `sectors * 512` exclusive & tree-cumulative CoW accounting. |
+| `BCH_IOCTL_QUERY_ACCOUNTING_v2` | `_IOW(0xbc, 37, IoctlQueryAccountingV2)` | Optional per-replica `free_now` free-space check on multi-device pools. |
 
-- **Scheduler:** Background task under `MultiRepo`'s `CancellationToken` evaluates each local group's `snapshot_schedule` (e.g., `6h`, `24h`, `off`), skips unchanged groups when no repo's `last_modified_unix` advanced since the previous snapshot, runs `bcachefs subvolume snapshot --read-only $BASE/{group} $BASE/.snapshots/{group}/{UTC_TS}`, and prunes expired snapshots via `bcachefs subvolume delete` according to `snapshot_retention` (supporting simple count/age e.g. `14d` or tiered specs e.g. `24h:7,7d:4,30d:6`).
-- **Space attribution (`list-snapshots --json`):** A periodic background task (every `5m` + after create/delete, never during `/metrics` HTTP scrapes) runs `bcachefs subvolume list-snapshots --json --flat --readonly $BASE/{group}` to cache **own (exclusive) bytes** and **cumulative bytes** per snapshot in memory for the Admin UI and Prometheus gauges.
+- **Zero `CAP_SYS_ADMIN` / root required:** Kernel `subvolume_create` checks only standard VFS `MAY_WRITE | MAY_EXEC` + `may_mkdir`, `subvolume_destroy` checks only `MAY_WRITE` on the victim inode, and listing/tree queries check only directory accessibility. `megarest.service` keeps `User=megarest` and `NoNewPrivileges=yes` cleanly.
+- **Zero CLI / JSON fragility:** No shelling out to `bcachefs`, no `bcachefs-tools` runtime dependency, and no CLI text/JSON parsing.
+- **Filesystem auto-detection & migration:** `statfs` checks `f_type == BCACHEFS_SUPER_MAGIC` (`0xca451a4e`). When `MEGAREST_BCACHEFS_SNAPSHOTS=auto` (default), snapshots enable automatically on `bcachefs` and disable cleanly on `ext4`/`xfs`/`tmpfs` (`error` only if explicitly set to `true` on non-`bcachefs`). Existing plain `{group}/` directories migrate via `megarest snapshot init-group <group>` (creates `{group}.subvol.tmp` via `BCH_IOCTL_SUBVOLUME_CREATE`, moves/reflinks contents while idle, and swaps atomically).
 
-### 6.4 Instant Reflink Repository Restore
+### 6.3 Scheduled Snapshots, Tiered Retention & Instant `FICLONE` Restore
 
-Restoring a repository `{repo}` from snapshot `$BASE/.snapshots/{group}/{ts}/{repo}` (to either original `{repo}` if deleted, or a new clone name such as `{repo}-recovered`):
-1. Rejects with `409 Conflict` if target `{group}/{target_repo}` already exists (or if soft-delete isn't cleared first).
-2. Creates `{group}/tmp/restore-<uuid>/packs/` and reflinks (`libc::ioctl(dst_fd, FICLONE, src_fd)`, falling back to `copy_file_range` only if `EXDEV`/`EOPNOTSUPP`) every `packs/*.mrpk` file and `deletes.log`.
-   - **Time & space cost:** `O(pack_count)` syscalls (`< 10 ms` even for a 6.4 TiB repository) and **zero extra physical data blocks** until future compactions diverge.
-   - `index.redb` is intentionally **not** copied from the snapshot; opening the restored repository automatically runs fast TOC-based `full_reindex` (`< 2s`) to produce a clean, verified `index.redb`.
-3. Atomically renames `tmp/restore-<uuid>` into `{group}/{target_repo}` via `rename_noreplace` and, when online with a peer, propagates the restored repository normally (`PeerCreateRepo` + `seq_index` pull).
+- **Scheduler & cached accounting:** Background task under `MultiRepo`'s `CancellationToken` evaluates each local group's `snapshot_schedule`, skips unchanged groups when no repo's `last_modified_unix` advanced, invokes `BCH_IOCTL_SUBVOLUME_CREATE` (`SNAPSHOT_CREATE | SNAPSHOT_RO`) into `.snapshots/{group}/{YYYYMMDDTHHMMSSZ}`, and prunes expired snapshots via `BCH_IOCTL_SUBVOLUME_DESTROY` per `snapshot_retention` (e.g. `14d` or tiered `24h:7,7d:4,30d:6`). Snapshot tree accounting (`BCH_IOCTL_SNAPSHOT_TREE_v2`) refreshes on a `5m` background cadence + after create/delete (never during `/metrics` scrapes).
+- **Instant reflink repository restore:** Restoring `{repo}` from `$BASE/.snapshots/{group}/{ts}/{repo}` to `{target_repo}` rejects with `409 Conflict` if target exists, creates `{group}/tmp/restore-<uuid>/packs/`, reflinks `packs/*.mrpk` and `deletes.log` via `libc::ioctl(dst_fd, FICLONE, src_fd)` (`O(pack_count)` syscalls, zero extra data blocks, falling back to `copy_file_range` on `EXDEV`/`EOPNOTSUPP`), omits `index.redb` so opening triggers automatic TOC-based `full_reindex`, atomically renames into `{group}/{target_repo}` (`rename_noreplace`), and replicates to peer when online.
 
 ---
 
-## 7. Environment Variables, CLI, Admin UI & Prometheus Metrics
+## 7. Environment Variables, Systemd Units, CLI, Admin UI & Metrics
 
 ### 7.1 New Environment Variables (`MEGAREST_*`)
 
 | Variable | Default | Description |
 |---|---|---|
-| `MEGAREST_PEER_ENABLED` | `false` | Enable 2-node QUIC replication & cluster state guard (requires `.peer-state.redb`). |
-| `MEGAREST_LISTEN_PEER_QUIC` | *(empty)* | UDP `ip:port` bind for incoming QUIC mTLS peer connections (`ALPN = megarest-peer-v1`). |
-| `MEGAREST_PEER_ENDPOINT` | *(empty)* | Peer UDP `host:port` target to dial proactively (supports NAT/dynamic Home client dialing static Colo). |
+| `MEGAREST_PEER_ENABLED` | `false` | Enable 2-node QUIC replication & `.peer-state.redb` disk guard. |
+| `MEGAREST_LISTEN_PEER_QUIC` | *(empty)* | Optional non-systemd/dev UDP `ip:port` bind for incoming QUIC mTLS peer connections (prefer `systemd/megarest-peer@.socket`). |
+| `MEGAREST_PEER_ENDPOINT` | *(empty)* | Peer UDP `host:port` target to dial proactively (supports NAT/dynamic Home dialing static Colo). |
 | `MEGAREST_PEER_TLS_CERT_FILE` | *(unset)* | Local node ML-DSA-65/87 peer certificate PEM path. |
 | `MEGAREST_PEER_TLS_KEY_FILE` | *(unset)* | Local node ML-DSA-65/87 peer private key PKCS#8 PEM path (`0600`). |
 | `MEGAREST_PEER_CERT_SHA256` | *(unset)* | Expected 64-hex SHA-256 fingerprint of the peer's DER leaf certificate (enforced during mTLS). |
@@ -377,49 +450,72 @@ Restoring a repository `{repo}` from snapshot `$BASE/.snapshots/{group}/{ts}/{re
 | `MEGAREST_PEER_MAX_BANDWIDTH` | `0` *(unlimited)* | Optional WAN replication rate cap (e.g., `20MiB/s` or `20MiB`). |
 | `MEGAREST_PEER_SYNC_TIMEOUT` | `5s` | Max wait for bidirectional catch-up on synchronous `DELETE` / `init` / `config` / repo delete before `503`. |
 | `MEGAREST_PEER_RECONCILE_INTERVAL` | `24h` | Periodic full anti-entropy hash reconciliation interval (`0` disables periodic sweep). |
-| `MEGAREST_MIN_FREE_BYTES` | `10GiB` | Global `statvfs` free-space floor below which client `data` uploads (and inbound replication) reject with `507`. |
-| `MEGAREST_BCACHEFS_SNAPSHOTS` | `auto` | Managed `bcachefs` subvolume snapshots: `auto` (enable on `bcachefs`), `true` (require), or `false`. |
-| `MEGAREST_BCACHEFS_BIN` | `bcachefs` | Path/binary name for `bcachefs` subvolume management CLI. |
+| `MEGAREST_CONFIG_S3_ENDPOINT` | *(unset)* | S3 endpoint for S3-backed `ConfigStore` (`config.toml`, `ui-users.toml`, `ui-session.secret`). |
+| `MEGAREST_CONFIG_S3_BUCKET` | *(unset)* | S3 bucket enabling stateless S3 `ConfigStore` mode (also inherited by `[default]`/`[groups.*]` S3 groups). |
+| `MEGAREST_CONFIG_S3_PREFIX` | `_megarest` | Key prefix for `ConfigStore` objects in `MEGAREST_CONFIG_S3_BUCKET`. |
+| `MEGAREST_CONFIG_S3_ACCESS_KEY` | *(unset)* | S3 access key for `ConfigStore` (inherited by S3 groups if unset). |
+| `MEGAREST_CONFIG_S3_SECRET_KEY` / `_FILE` | *(unset)* | S3 secret key or file path for `ConfigStore`. |
+| `MEGAREST_CONFIG_S3_REGION` | `us-east-1` | S3 region for `ConfigStore`. |
+| `MEGAREST_CONFIG_S3_USE_SSL` | *(inferred)* | TLS toggle for S3 `ConfigStore`. |
+| `MEGAREST_CONFIG_S3_PATH_STYLE` | `true` | Path-style S3 addressing for `ConfigStore`. |
+| `MEGAREST_CONFIG_S3_CA_FILE` | *(unset)* | Custom CA PEM path for S3 `ConfigStore`. |
+| `MEGAREST_CONFIG_S3_POLL_INTERVAL` | `15s` | Background `HEAD` ETag refresh interval for S3 `ConfigStore` (`0` disables polling). |
+| `MEGAREST_S3_STATS_REFRESH_INTERVAL` | `5m` | Background `RepoStats` refresh interval on shared S3 buckets. |
+| `MEGAREST_MIN_FREE_BYTES` | `10GiB` | Local filesystem free-space floor (`statvfs` or `bcachefs` `free_now`) below which client `data` uploads (and inbound replication) reject with `507`. |
+| `MEGAREST_BCACHEFS_SNAPSHOTS` | `auto` | Managed `bcachefs` subvolume snapshots via kernel ioctls: `auto`, `true`, or `false`. |
 | `MEGAREST_BCACHEFS_DEFAULT_SCHEDULE` | `off` | Default snapshot interval when omitted from `config.toml` `[default]` (e.g. `6h`). |
 | `MEGAREST_BCACHEFS_DEFAULT_RETENTION` | `7d:14,30d:6` | Default retention policy for managed read-only snapshots. |
 
-### 7.2 CLI Subcommands
+### 7.2 Systemd Packaging Updates
+
+- **`systemd/megarest-peer@.socket`:** Packaged datagram socket template (`ListenDatagram=%I`, `Service=megarest.service`, `FileDescriptorName=peer-quic`) for peer QUIC traffic without exposing extra configuration in env files.
+- **`systemd/megarest.service` & `megarest.spec`:** Add `ReadWritePaths=/etc/megarest` under `ProtectSystem=strict` and set `/etc/megarest` (`0750 megarest:megarest`) + `/etc/megarest/{config,ui-users}.toml` (`0640 megarest:megarest`) so QUIC config replication and Admin UI config edits succeed without lowering sandbox hardening (`NoNewPrivileges=yes`, `User=megarest`).
+
+### 7.3 CLI Subcommands
 
 - **`megarest peer keygen --out-dir <dir> [--alg ml-dsa-65|ml-dsa-87]`** — Generates node ML-DSA cert/key PEMs and prints `MEGAREST_PEER_CERT_SHA256=<hex>`.
-- **`megarest peer init`** — Initializes `$MEGAREST_BASE_PATH/.peer-state.redb` (generating `node_id`, recording filesystem mount guard, `cluster_epoch = 1`) on a freshly mounted `bcachefs` disk.
-- **`megarest peer status [--json]`** — Queries local Admin UI/status socket or `.peer-state.redb` for peer connection state, RTT, epoch, config version/conflict state, and per-repo replication lag.
-- **`megarest peer resync [<group>/<repo>]`** — Triggers immediate full-set anti-entropy reconciliation across all replicated repos (or one repo).
-- **`megarest peer break-glass --confirm "ENABLE STANDALONE MODE"`** — Increments `cluster_epoch` and enters standalone mode so `DELETE`/`init`/`config` resume after permanent peer death.
-- **`megarest peer rebootstrap --confirm "REBOOTSTRAP FROM PEER"`** — Adopts the higher-epoch peer's `cluster_epoch`, purges conflicting local divergence (or moves to `.trash-*`), and pulls clean state from the peer.
-- **`megarest snapshot {list, create, restore, delete, init-group}`** — Inspect RO snapshots (including exclusive/cumulative CoW sizes), trigger immediate snapshots, restore a repo via `FICLONE` reflink (`--target`), delete snapshots, or migrate a pre-existing plain group directory into a `bcachefs` subvolume.
-- **`megarest config ...` extensions:** Adds `--replicate <bool>`, `--quota <bytes|none>`, `--snapshot-schedule <dur|off>`, `--snapshot-retention <spec>` to `group` subcommands, bumps `[meta]` version/timestamp, and optionally signals the running daemon to reload and `ConfigPush` immediately.
+- **`megarest peer init`** — Initializes `$MEGAREST_BASE_PATH/.peer-state.redb` on a mounted `bcachefs` disk (`node_id`, device guard, `cluster_epoch = 1`).
+- **`megarest peer status [--json]`** — Shows peer connection state, RTT, epoch, config/ui-users sync state, and per-repo lag.
+- **`megarest peer resync [<group>/<repo>]`** — Triggers immediate full-set anti-entropy reconciliation.
+- **`megarest peer break-glass --confirm "ENABLE STANDALONE MODE"`** — Increments `cluster_epoch` and enters standalone mode.
+- **`megarest peer rebootstrap --confirm "REBOOTSTRAP FROM PEER"`** — Adopts higher-epoch peer's `cluster_epoch` and cleanly syncs from the peer.
+- **`megarest snapshot {list, create, restore, delete, init-group}`** — Inspect RO snapshots (exclusive/cumulative CoW bytes via `BCH_IOCTL_SNAPSHOT_TREE_v2`), trigger snapshots, restore via `FICLONE` reflink (`--target`), destroy snapshots, or migrate a plain group dir into a `bcachefs` subvolume.
+- **`megarest config ...` extensions:**
+  - Works seamlessly across local file, QUIC-replicated, and S3-backed `ConfigStore` (`MEGAREST_CONFIG_S3_*`).
+  - Extends `group` commands with `--replicate <bool>`, `--quota <bytes|none>`, `--snapshot-schedule <dur|off>`, `--snapshot-retention <spec>`.
+  - Adds `megarest config group token --group=<g> {list, add, revoke}` (generating `mr1_<secret>` once on `add`, printing ready-to-paste `rest:https://.../t/mr1_.../` template, storing only SHA-256 `token_hash`).
+- **`megarest ui-user {list, add, remove, passwd}`** — Full CRUD for `ui-users.toml` across local file, QUIC-replicated, and S3 `ConfigStore`.
 
-### 7.3 Admin Web UI Extensions
+### 7.4 Admin Web UI Extensions
 
 All new UI routes enforce existing `UiAuthManager` sessions, `CrossOriginProtection` CSRF checks, `?format=json`, `Notify`-coalesced SSE updates, and exact typed confirmations:
 
 1. **Tab 6 — Peer (`/peer`, `/peer/events`):**
    - Connection badge (`Connected` / `Disconnected` / `NeedsRebootstrap` / `Standalone`), QUIC RTT, peer endpoint, local & peer ML-DSA certificate details (`sig_alg`, `sha256_fingerprint`, expiry), `node_id`, and `cluster_epoch`.
-   - Config replication status (`version`, `updated_unix`, `origin_node`) + prominent conflict alert banner if `config_conflict == true` with conflict diff summary and clear action.
-   - Per-repo replication lag table (`peer_pulled_seq`, `peer_acked_seq`, `sync_state`, bytes/objects pending, last synced timestamp) + **Resync Now** trigger (`POST /peer/resync`).
-   - **Typed-confirmation danger actions:**
-     - `POST /peer/break-glass` (typed confirmation: `"ENABLE STANDALONE MODE"`)
-     - `POST /peer/rebootstrap` (typed confirmation: `"REBOOTSTRAP FROM PEER"`)
-2. **In-UI Config Editor (inside `/groups` and `/groups/{group}`):**
-   - Forms to add/edit/remove global `[[users]]` and `[groups.<name>].users` (bcrypt-hashed server-side via `spawn_blocking`), set `can_delete` / `can_delete_repo`, create/edit groups (`replicate`, `quota`, `snapshot_schedule`, `snapshot_retention`).
-   - Saves atomically with bumped `[meta]` version, reloads `AuthStore` immediately, and pushes `ConfigPush` over QUIC when peer is online.
-3. **Managed `bcachefs` Snapshots UI (on `/groups/{group}` and `/groups/{group}/snapshots`):**
+   - `ConfigStore` sync status (`config.toml` and `ui-users.toml` versions, origin, conflict warning banner with conflict diff clear action).
+   - Per-repo replication lag table (`peer_pulled_seq`, `peer_acked_seq`, `sync_state`, pending bytes/objects, last sync timestamp) + **Resync Now** (`POST /peer/resync`).
+   - **Typed-confirmation danger actions:** `POST /peer/break-glass` (`"ENABLE STANDALONE MODE"`) and `POST /peer/rebootstrap` (`"REBOOTSTRAP FROM PEER"`).
+2. **In-UI Config, Capability Token & UI Operator Editors (in `/groups`, `/groups/{group}`, and `/tools`):**
+   - Forms to add/edit/remove global `[[users]]`, `[groups.<name>].users`, and group settings (`replicate`, `quota`, `snapshot_schedule`, `snapshot_retention`).
+   - **Capability Tokens panel per group:** Create/list/revoke `[[groups.<name>.tokens]]`, displaying the full `/t/<token>/{repo}/` URL **once** at creation time (never recoverable later since only `token_hash` is persisted).
+   - **UI Operators panel (`/tools/ui-users`):** Add/remove/change password for `ui-users.toml` accounts.
+   - All edits save atomically through `ConfigStore` (writing local + pushing `ConfigPush` over QUIC in 2-node mode, or `If-Match` CAS put in S3 mode) and reload live immediately.
+3. **Managed `bcachefs` Snapshots UI (`/groups/{group}` and `/groups/{group}/snapshots`):**
    - Group quota progress bar (`logical_bytes / quota`) and snapshot policy summary.
    - Table of RO snapshots showing timestamp, exclusive (`own`) CoW bytes, cumulative bytes, and repo list.
-   - **Take Snapshot Now** (`POST /groups/{group}/snapshots/create`), **Restore Repo** via `FICLONE` reflink (`POST /groups/{group}/snapshots/{snap}/restore` with `source_repo` and `target_repo`), and **Delete Snapshot** (`POST /groups/{group}/snapshots/{snap}/delete` with typed confirmation `{snap}`).
+   - **Take Snapshot Now**, **Restore Repo** via `FICLONE` reflink, and **Delete Snapshot** (typed confirmation `{snap}`).
+4. **Request Telemetry Redaction (`/requests`):**
+   - Redacts `/t/<token>/...` paths to `/t/[redacted]/...` across in-flight gauges, recent/slow/error ring buffers, SSE streams, and logs.
 
-### 7.4 Prometheus Metrics (`GET /metrics`)
+### 7.5 Prometheus Metrics (`GET /metrics`)
 
-All new metrics read strictly from atomic counters and cached snapshots in RAM (zero live QUIC round-trips, zero disk walks, and zero `bcachefs` subprocess calls during `/metrics` scrapes):
+All new metrics read strictly from atomic counters and cached snapshots in RAM (zero live QUIC round-trips, zero disk walks, and zero kernel snapshot queries during `/metrics` scrapes):
 
 - `megarest_peer_connected` (`0|1`), `megarest_peer_rtt_seconds`, `megarest_peer_cluster_epoch`, `megarest_peer_standalone_mode` (`0|1`), `megarest_peer_needs_rebootstrap` (`0|1`), `megarest_peer_config_version`, `megarest_peer_config_conflict` (`0|1`)
 - `megarest_peer_repo_lag_seqs{group,repo}`, `megarest_peer_repo_unsynced_bytes{group,repo}`
 - `megarest_peer_replicated_blobs_total{dir="in|out"}`, `megarest_peer_replicated_bytes_total{dir="in|out"}`, `megarest_peer_healed_blobs_total`, `megarest_peer_sync_ops_total{op,result}`
+- `megarest_config_store_sync_total{backend="local|quic|s3",result}`
+- `megarest_auth_token_requests_total{result="ok|not_found|expired|scope_denied"}`
 - `megarest_group_quota_bytes{group}`, `megarest_group_logical_bytes{group}`, `megarest_fs_free_bytes`, `megarest_quota_rejections_total{reason="group_quota|min_free"}`
 - `megarest_bcachefs_snapshots_count{group}`, `megarest_bcachefs_snapshot_exclusive_bytes{group}`, `megarest_bcachefs_snapshot_last_success_seconds{group}`
 
@@ -429,31 +525,35 @@ All new metrics read strictly from atomic counters and cached snapshots in RAM (
 
 Continuing directly from the completed single-node Phases 1–6 in [`DESIGN.md`](DESIGN.md):
 
-- **Phase 7 — Storage & Quota Foundation:**
-  - Add `seq_index` (`INDEX_SCHEMA_VERSION = 2`) to [`src/storage/redb_index.rs`](src/storage/redb_index.rs) with `Local` vs `Replicated` origin tracking and automatic v1->v2 TOC rebuild on open.
-  - Create `$MEGAREST_BASE_PATH/.peer-state.redb` store + unmounted-disk guard.
-  - Extend `AuthConfigFile`, `DefaultConfig`, and `GroupConfig` (`[meta]`, `replicate`, `quota`, `snapshot_schedule`, `snapshot_retention`), add `MEGAREST_MIN_FREE_BYTES`, and implement `507 Insufficient Storage` enforcement with prune/lock headroom.
+- **Phase 7 — Storage, S3-Native Locks, Multi-Tenant Auth & Quotas:**
+  - Replace `.s3-locks.redb` in [`src/storage/s3_repo.rs`](src/storage/s3_repo.rs) with S3-native `{prefix}/{repo}/locks/{64hex}` (`PutMode::Create`, bypassing `S3FifoCache`).
+  - Add capability URLs (`/t/<token>/{repo}/`, `[[groups.<name>.tokens]]`), `/t/[redacted]/` telemetry scrubbing, and `404` group-hiding + constant-time Basic Auth hardening in [`src/http/handlers.rs`](src/http/handlers.rs) and [`src/auth/mod.rs`](src/auth/mod.rs).
+  - Add `seq_index` (`INDEX_SCHEMA_VERSION = 2`) to [`src/storage/redb_index.rs`](src/storage/redb_index.rs) with automatic v1->v2 TOC rebuild, `.peer-state.redb` + unmounted-disk guard (active only when `MEGAREST_PEER_ENABLED=true`), group `quota` / `replicate` / snapshot config fields, `MEGAREST_MIN_FREE_BYTES`, and `507 Insufficient Storage` with prune/lock headroom.
 - **Phase 8 — `aws-lc-rs` Migration & PQC QUIC Peer Transport:**
   - Switch [`Cargo.toml`](Cargo.toml) TLS stack from `ring` to `aws-lc-rs`, upgrade `rustls >= 0.23.44`, add `quinn` (`rustls-aws-lc-rs`) and `rcgen`.
   - Update [`src/x509.rs`](src/x509.rs) with ML-DSA-44/65/87 and P-384 OID recognition.
-  - Build `src/peer/` (`transport.rs`, `certs.rs`, `protocol.rs`) implementing `ALPN = megarest-peer-v1`, ML-DSA pinned-cert mTLS + ML-KEM key exchange, NAT-friendly symmetric multiplexing, dual-dial tie-breaking, and `megarest peer keygen` / `init`.
+  - Add `systemd/megarest-peer@.socket` (`FileDescriptorName=peer-quic`) + `SOCK_DGRAM` activation in [`src/server.rs`](src/server.rs).
+  - Build `src/peer/` implementing `ALPN = megarest-peer-v1`, ML-DSA pinned-cert mTLS + ML-KEM key exchange, NAT-friendly symmetric multiplexing, dual-dial tie-breaking, and `megarest peer keygen` / `init`.
 - **Phase 9 — Async Replication, Sync Coordination & Self-Healing:**
   - Implement per-repo cursor pullers with `SeqNotify`, concurrent `FetchBlob`, token-bucket bandwidth throttling, and consistent-prefix barriers.
   - Implement synchronous peer-first `PeerDelete` (`sync_delete_lock`), `PeerCreateRepo`, `PeerPutConfig`, `PeerSoftDeleteRepo`, and online `locks/*` visibility.
   - Implement empty-disk bootstrap, periodic anti-entropy reconciliation, `cluster_epoch` fencing (`break-glass` / `rebootstrap`), and transparent read/`verify` self-healing on `EIO` or SHA-256 mismatch.
-- **Phase 10 — Versioned `config.toml` Replication:**
-  - Implement `ConfigPush` + `Hello` config convergence, conflict backup (`config.toml.conflict-*`), and `systemd/megarest.service` + `megarest.spec` writeability updates for `/etc/megarest`.
-- **Phase 11 — Managed `bcachefs` Subvolume Snapshots:**
-  - Implement `statfs` `BCACHEFS_SUPER_MAGIC` detection, per-group subvolume creation/migration, scheduled `--read-only` snapshots + tiered retention pruning, cached `list-snapshots --json` usage accounting, and `FICLONE` instant reflink repo restores.
+- **Phase 10 — Pluggable `ConfigStore` (QUIC Replication + Stateless S3 Mode):**
+  - Implement unified `ConfigStore` supporting local file, 2-node QUIC `ConfigPush` (`config.toml` + `ui-users.toml` with conflict detection), and S3-backed `ConfigStore` (`MEGAREST_CONFIG_S3_*`, `If-Match` CAS, ETag polling, atomic `ui-session.secret` bootstrap, zero-local-disk S3-only startup/`/healthz`).
+  - Update [`systemd/megarest.service`](systemd/megarest.service) (`ReadWritePaths=/etc/megarest`) and [`megarest.spec`](megarest.spec).
+- **Phase 11 — Direct-IOCTL `bcachefs` Subvolume Snapshots:**
+  - Build `src/storage/bcachefs.rs` wrapping `BCH_IOCTL_SUBVOLUME_{CREATE,DESTROY,LIST,TO_PATH}`, `BCH_IOCTL_SNAPSHOT_TREE_v2`, and `BCH_IOCTL_QUERY_ACCOUNTING_v2` with unprivileged VFS checks (`NoNewPrivileges=yes`).
+  - Implement `statfs` `BCACHEFS_SUPER_MAGIC` detection, per-group subvolume creation/migration, scheduled `--read-only` snapshots + tiered retention pruning, cached CoW tree accounting, and `FICLONE` instant reflink repo restores.
 - **Phase 12 — Admin UI, CLI, Metrics & Fault-Injection Suite:**
-  - Implement Tab 6 (`/peer`), in-UI `config.toml` editor, group Snapshots UI, CLI parity (`peer`, `snapshot`, extended `config`), and Prometheus metrics.
-  - Add automated 2-node fault-injection integration tests (loopback QUIC):
-    1. Partition during bulk `POST`s on both Home & Colo followed by bidirectional resync and consistent-prefix crash simulation mid-backup.
-    2. Rejection (`503`) of non-lock `DELETE` / `?create=true` / `POST /config` / repo delete while peer is offline, and restoration of `locks` + `POST` + `GET` availability.
-    3. Concurrent `PeerDelete` race against unseen peer writes (`expected_peer_max_seq` mismatch -> safe retry/abort).
-    4. Break-glass `cluster_epoch` bump + stale-node reconnect fencing (`NeedsRebootstrap`) + clean rebootstrap.
-    5. Empty initialized disk auto-bootstrap vs. uninitialized mountpoint safety abort.
-    6. Induced local `.mrpk` bit-rot / `EIO` -> transparent read-time self-heal from peer.
-    7. Over-quota (`507`) blocking new `data` while permitting `locks` + `forget --prune` + inbound replication.
-    8. Concurrent `config.toml` partition edit conflict detection + convergence.
-    9. `FICLONE` reflink snapshot restore + automatic `index.redb` TOC rebuild verification.
+  - Implement Tab 6 (`/peer`), in-UI `config.toml` + capability token + `ui-users.toml` editors, group Snapshots UI, CLI parity (`peer`, `snapshot`, `config group token`, `ui-user`), and Prometheus metrics.
+  - Add automated integration & fault-injection tests covering:
+    1. Canonical single-node mode (local + S3) with zero peer state and full backward compatibility.
+    2. Multi-frontend stateless S3 mode (2 `megarest` servers sharing S3 locks, S3 `config.toml` CAS edits, S3 `ui-users.toml`, and `ui-session.secret`, zero local disk).
+    3. Multi-tenant capability URL (`/t/<token>/{repo}/`) and Basic Auth cross-group `404` hiding + `/requests` redaction.
+    4. Partition during bulk `POST`s on Home & Colo -> bidirectional resync + consistent-prefix mid-backup crash verification.
+    5. Rejection (`503`) of non-lock `DELETE` / `?create=true` / `POST /config` / repo delete offline, plus `PeerDelete` `expected_peer_max_seq` race handling.
+    6. Break-glass `cluster_epoch` bump + stale-node reconnect fencing (`NeedsRebootstrap`) + clean rebootstrap.
+    7. Empty initialized disk auto-bootstrap vs. uninitialized mountpoint abort when `MEGAREST_PEER_ENABLED=true`.
+    8. Induced `.mrpk` bit-rot / `EIO` -> transparent read-time self-heal from peer.
+    9. Over-quota (`507`) blocking `data` while permitting `locks` + `forget --prune` + inbound replication.
+    10. Concurrent `config.toml` / `ui-users.toml` conflict detection + convergence, and `FICLONE` snapshot restore + TOC reindex verification.
