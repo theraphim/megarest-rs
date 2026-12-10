@@ -2,7 +2,7 @@
 
 `megarest` is a pure-Rust multi-group [restic REST backend](https://restic.readthedocs.io/en/latest/REST_backend.html) server (`restic` and `rustic` compatible) with zero C/C++ build dependencies. It organizes repositories under a mandatory `{group}/{repo}` hierarchy, stores local blobs in self-describing append-only `.mrpk` pack segments backed by a **100% disposable** per-repo `redb` index, supports per-group S3-compatible storage, provides soft-delete trash with automatic retention purge, and embeds a hardened 5-tab Troubleshooting & Admin Web UI.
 
-For internal storage formats, recovery invariants, lock ordering, concurrency, and implementation phases, see [`DESIGN.md`](DESIGN.md). For the planned Phases 7–12 architecture — 2-node post-quantum QUIC replication, stateless multi-frontend S3 mode (S3-native locks and S3 `ConfigStore`), capability URLs + `404` group-hidden Basic Auth, quotas, and direct-ioctl `bcachefs` subvolume snapshots — see [`REPLICATION.md`](REPLICATION.md).
+For internal storage formats, recovery invariants, lock ordering, concurrency, and implementation phases, see [`DESIGN.md`](DESIGN.md). For the planned Phases 7–13 architecture — 2-node post-quantum QUIC replication, stateless multi-frontend S3 mode (S3-native locks and S3 `ConfigStore`), capability URLs + `404` group-hidden Basic Auth, self-service User Portal (`/portal/`), quotas, and direct-ioctl `bcachefs` subvolume snapshots — see [`REPLICATION.md`](REPLICATION.md).
 
 ---
 

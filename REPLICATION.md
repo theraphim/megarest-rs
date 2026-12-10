@@ -1,8 +1,8 @@
-# `megarest` (Rust) — 2-Node Replication, Stateless S3 Mode, Multi-Tenant Auth & `bcachefs` Snapshots
+# `megarest` (Rust) — 2-Node Replication, Stateless S3 Mode, Multi-Tenant Auth, User Portal & `bcachefs` Snapshots
 
-This document specifies the 2-node active-backup replication, post-quantum QUIC peer transport, capability-URL + group-hidden multi-tenant auth, pluggable replicated/S3 `ConfigStore`, S3-native locks, per-group quotas, and direct-ioctl `bcachefs` subvolume snapshot architecture extending [`SPEC.md`](SPEC.md) and [`DESIGN.md`](DESIGN.md).
+This document specifies the 2-node active-backup replication, post-quantum QUIC peer transport, capability-URL + group-hidden multi-tenant auth, self-service User Portal (`/portal/`), pluggable replicated/S3 `ConfigStore`, S3-native locks, per-group quotas, and direct-ioctl `bcachefs` subvolume snapshot architecture extending [`SPEC.md`](SPEC.md) and [`DESIGN.md`](DESIGN.md).
 
-> **Document Status:** Design specification (planned Phases 7–12 building on the completed single-node Phases 1–6 in [`DESIGN.md`](DESIGN.md)).
+> **Document Status:** Design specification (planned Phases 7–13 building on the completed single-node Phases 1–6 in [`DESIGN.md`](DESIGN.md)).
 
 ---
 
@@ -12,11 +12,11 @@ The same `megarest` binary cleanly supports three first-class deployment profile
 
 1. **Canonical single-node mode (`MEGAREST_PEER_ENABLED=false`, default):**
    - Local `.mrpk` packs on any Linux filesystem (`ext4`, `xfs`, `bcachefs`), single-node `backend = "s3"`, or mixed per-group backends — with zero peer configuration, zero `.peer-state.redb` / `megarest peer init`, and zero QUIC listener/certs.
-   - Multi-tenant capability URLs (`/t/<token>/{repo}/`), `404` group-hiding Basic Auth, per-group quotas, `MEGAREST_MIN_FREE_BYTES`, in-UI `config.toml` / `ui-users.toml` editing, and direct-ioctl `bcachefs` snapshots (when on `bcachefs`) all function independently in single-node mode.
+   - Multi-tenant capability URLs (`/t/<token>/{repo}/`), `404` group-hiding Basic Auth, the tenant User Portal (`/portal/`), per-group quotas, `MEGAREST_MIN_FREE_BYTES`, in-UI `config.toml` / `ui-users.toml` editing, and direct-ioctl `bcachefs` snapshots (when on `bcachefs`) all function independently in single-node mode.
 2. **2-node Home ↔ Colo local-pack cluster on `bcachefs` (`MEGAREST_PEER_ENABLED=true`):**
    - Two machines (e.g., Home and Colo) running independent `bcachefs` pools and `.mrpk` pack engines, connected over a post-quantum QUIC mTLS peer link, replicating local groups continuously via `seq` cursors while coordinating `DELETE`/repo lifecycle synchronously and keeping `config.toml` + `ui-users.toml` in sync over QUIC.
 3. **Stateless multi-frontend S3 mode ("point `megarest` at S3 and that's it"):**
-   - Multiple stateless `megarest` instances fronting one S3 bucket/endpoint with S3-native locks (`{prefix}/{repo}/locks/{64hex}`), S3-stored `config.toml` + `ui-users.toml` + shared `ui-session.secret` (with conditional `If-Match` CAS writes), requiring **zero local persistent disk** when all groups use `backend = "s3"`.
+   - Multiple stateless `megarest` instances fronting one S3 bucket/endpoint with S3-native locks (`{prefix}/{repo}/locks/{64hex}`), S3-stored `config.toml` + `ui-users.toml` + shared `ui-session.secret` (with conditional `If-Match` CAS writes) + shared User Portal (`/portal/`), requiring **zero local persistent disk** when all groups use `backend = "s3"`.
 
 ```mermaid
 flowchart LR
@@ -307,6 +307,14 @@ password_hash = "$2b$12$..."
 can_delete = true
 can_delete_repo = true
 
+# Human User Portal accounts (cannot authenticate to /backup/ or /t/)
+[[portal_users]]
+username = "alice"
+password_hash = "$2b$12$..."    # bcrypt-only; optional when SSO-only
+groups = ["friends-alice"]      # 1+ declared groups; validated at compile time
+# email = "alice@example.org"   # optional OIDC / SSO match
+# oidc_sub = "sub-12345"        # optional OIDC subject binding
+
 [default]
 backend = "local"               # or "s3"
 pack_target_size = "1GiB"
@@ -337,6 +345,7 @@ Field resolution rules:
 - `replicate`: `GroupConfig.replicate` -> `DefaultConfig.replicate` -> `true` (when effective backend is `Local`). Setting `replicate = true` on a `backend = "s3"` group is rejected at config validation time.
 - `quota`: `Option<String>` parsed via `parse_bytes` into `Option<u64>` (`GroupConfig.quota` -> `DefaultConfig.quota` -> `None`). Enforced against the sum of `RepoStats.logical_bytes` across non-trash repos in `{group}`.
 - `snapshot_schedule` & `snapshot_retention`: parsed durations / tiered keep specs (`GroupConfig` -> `DefaultConfig` -> `MEGAREST_BCACHEFS_*` env defaults).
+- `[[portal_users]]` isolation & validation: usernames are `LOWER(BTRIM(username))` normalized and globally unique; every entry in `groups` must reference a declared `[groups.<name>]`; `password_hash` (when present) must be valid bcrypt. Portal accounts are **never** accepted on `/backup/` or `/t/`, and machine backup credentials (`[[groups.<g>.users]]`, `[[groups.<g>.tokens]]`) are **never** accepted on `/portal/login`.
 - **S3 config-store credential inheritance:** When `MEGAREST_CONFIG_S3_BUCKET` is configured, `[default]` (and any group with `backend = "s3"`) inherits S3 endpoint, bucket, region, credentials, TLS CA, and path-style defaults from `MEGAREST_CONFIG_S3_*` unless explicitly overridden in TOML. Setting `s3_prefix` remains disallowed in `[default]` so groups stay isolated under `{group}/`.
 
 ### 5.3 Pluggable `ConfigStore` (`config.toml`, `ui-users.toml` & `ui-session.secret`)
@@ -346,17 +355,18 @@ Both `AuthStore` (`config.toml`) and `UiUsersStore` (`ui-users.toml`) read and p
 1. **Local File (canonical single-node default):**
    - Reads and atomically writes `$MEGAREST_AUTH_CONFIG_FILE` and `$MEGAREST_UI_USERS_FILE` (`SIGHUP` / UI reload / `megarest config` / `megarest ui-user`).
 2. **Local File + QUIC Replication (2-node Home ↔ Colo local cluster):**
-   - Edits made via Admin UI or `megarest config` / `megarest ui-user` increment `[meta].version` (`max(local, peer) + 1`), update `updated_unix` + `origin_node`, persist locally, and push `ConfigPush { target: "config" | "ui_users", ... }` over QUIC (works even while offline).
+   - Edits made via Admin UI, User Portal self-service (e.g. token minting/password changes), or `megarest config` / `megarest ui-user` increment `[meta].version` (`max(local, peer) + 1`), update `updated_unix` + `origin_node`, persist locally, and push `ConfigPush { target: "config" | "ui_users", ... }` over QUIC (works even while offline).
    - Receiver validates with `CompiledAuth::compile` / `UiUsersStore::parse` before touching disk, persists atomically, updates `.peer-state.redb`, and triggers `Reloader`.
    - **Partition concurrent-edit conflict detection:** If both nodes independently edited `config.toml` (or `ui-users.toml`) while partitioned (`prev_sha256` mismatch), the higher `(version, updated_unix, origin_node)` wins, the displaced file is saved as `*.conflict-{unix}`, and `config_conflict` / `ui_users_conflict` raises an Admin UI banner + Prometheus alert until cleared.
    - **Systemd writeability:** Add `ReadWritePaths=/etc/megarest` to [`systemd/megarest.service`](systemd/megarest.service) and package `/etc/megarest` (`0750 megarest:megarest`) and `/etc/megarest/{config,ui-users}.toml` (`0640 megarest:megarest`) in [`megarest.spec`](megarest.spec) so both the daemon and root-run CLI share write access safely.
+   - **Failover portal sessions:** Setting the same `MEGAREST_PORTAL_SESSION_SECRET` on both nodes (or sharing via peer state) keeps friend browser sessions valid across Colo ↔ Home failover.
 3. **S3-Backed `ConfigStore` (stateless multi-frontend S3 mode):**
    - Activated when `MEGAREST_CONFIG_S3_BUCKET` (and endpoint/creds) are set.
    - Stores `s3://{bucket}/{prefix}/config.toml` and `s3://{bucket}/{prefix}/ui-users.toml` (default prefix `_megarest`).
    - **Zero local disk required:** When `MEGAREST_CONFIG_S3_BUCKET` is set, `MEGAREST_PEER_ENABLED=false`, and all configured groups use `backend = "s3"`, `$MEGAREST_BASE_PATH` does not need to exist or be mounted; `/healthz` probes S3 config-store reachability instead of `statvfs($MEGAREST_BASE_PATH)`.
-   - **Conditional CAS (`If-Match: <ETag>`):** UI and CLI writes read the object + `ETag`, bump `[meta].version`, and write via `object_store` `PutMode::Update(UpdateVersion { e_tag, .. })`. Concurrent edits across frontends fail cleanly on `412 Precondition Failed` (auto-retrying safe non-conflicting changes or returning an explicit conflict error) instead of silently overwriting.
+   - **Conditional CAS (`If-Match: <ETag>`):** UI, Portal, and CLI writes read the object + `ETag`, bump `[meta].version`, and write via `object_store` `PutMode::Update(UpdateVersion { e_tag, .. })`. Concurrent edits across frontends fail cleanly on `412 Precondition Failed` (auto-retrying safe non-conflicting changes or returning an explicit conflict error) instead of silently overwriting.
    - **Automatic ETag polling:** Every frontend performs a cheap `HEAD` every `MEGAREST_CONFIG_S3_POLL_INTERVAL` (`15s` default), downloading and hot-reloading `AuthStore` / `UiUsersStore` whenever `ETag` changes (retaining the last valid compiled state in RAM across transient S3 outages).
-   - **Shared Admin UI session secret:** When `MEGAREST_UI_SESSION_SECRET` / `_FILE` is unset in S3-config mode, frontends coordinate once to create `s3://{bucket}/{prefix}/ui-session.secret` via `PutMode::Create` (`If-None-Match: *`, falling back to `GET` on `AlreadyExists`), so load-balanced Admin UI cookies work across all frontends without extra config.
+   - **Shared UI & Portal session secret:** When `MEGAREST_UI_SESSION_SECRET` / `_FILE` is unset in S3-config mode, frontends coordinate once to create `s3://{bucket}/{prefix}/ui-session.secret` via `PutMode::Create` (`If-None-Match: *`, falling back to `GET` on `AlreadyExists`), so load-balanced Admin UI cookies work across all frontends without extra config. When `MEGAREST_PORTAL_SESSION_SECRET` / `_FILE` is also unset in S3-config mode, the User Portal derives its signing key from that same shared secret using a distinct domain-separation prefix (`SHA256("megarest-portal-session-v1\0" || secret)`), so Admin and Portal cookies still cannot cross-authenticate while surviving load balancing seamlessly.
 
 ### 5.4 S3-Native Locks (Replacing `.s3-locks.redb`)
 
@@ -434,9 +444,64 @@ Implemented in `src/storage/bcachefs.rs` using `libc::ioctl` (~150–200 lines m
 
 ---
 
-## 7. Environment Variables, Systemd Units, CLI, Admin UI & Metrics
+## 7. User / Tenant Self-Service Portal (`/portal/`)
 
-### 7.1 New Environment Variables (`MEGAREST_*`)
+While the Admin Web UI stays isolated on private/operator listeners, `megarest` provides a dedicated, strictly tenant-scoped **User Portal** for friends so they can check quotas and backups, manage their own device tokens/passwords, restore from trash or read-only snapshots, and copy setup commands without administrator intervention.
+
+### 7.1 Listener Policy & Strict Admin/Portal Isolation
+
+Extend `ListenerPolicy` in [`src/http/telemetry.rs`](src/http/telemetry.rs) and [`src/server.rs`](src/server.rs) with `allow_portal: bool` and `portal_only: bool`:
+
+- **Main storage listeners (`http`, `https`, `unix`):** When `MEGAREST_PORTAL_ENABLED=true`, mount `/portal/*` and `/static/*` directly on public storage listeners (and `GET /` redirects `303` to `<prefix>/portal/` whenever `allow_portal && !allow_ui`). All Admin UI routes (`/status`, `/groups`, `/trash`, `/requests`, `/tools`, `/peer`) continue returning **`404 Not Found`** unless `MEGAREST_UI_ON_MAIN=true`.
+- **Optional dedicated `portal_only` listener:** Configured via `systemd/megarest-portal.socket` (`FileDescriptorName=portal`), `MEGAREST_LISTEN_PORTAL_HTTP`, or `MEGAREST_LISTEN_PORTAL_UNIX` so a reverse proxy can route a separate hostname (e.g. `portal.example.com`) cleanly. Any request to `/backup/*`, `/t/*`, or Admin UI routes on a `portal_only` listener is rejected with **`404 Not Found`** before authentication.
+- **Dedicated `ui_only` listeners (`FileDescriptorName=ui` / `MEGAREST_LISTEN_UI_*`):** Reject `/portal/*`, `/backup/*`, and `/t/*` with **`404 Not Found`** before authentication.
+- **Domain-separated session cookie:** Issues `megarest_portal_session` (`HttpOnly; SameSite=Lax; Path=<base_path>/portal`, `; Secure` when HTTPS) signed with `SHA256("megarest-portal-session-v1\0" || secret)`. Even when sharing a backend secret in S3 mode, `megarest_session` (Admin) and `megarest_portal_session` (Portal) are cryptographically non-interchangeable. Every request re-validates the account and group list against live `AuthStore`, so disabling a user or removing a group revokes active sessions immediately.
+- **Operational note:** Reverse proxies exposing public storage or portal listeners should block external requests to `/metrics` so Prometheus labels never expose group or repository names.
+
+### 7.2 Portal Authentication Modes (Built-In + Trusted Proxy + OIDC)
+
+1. **Built-in `[[portal_users]]` (`POST /portal/login`):**
+   - Verifies bcrypt against `[[portal_users]]` inside `tokio::task::spawn_blocking` (running a precomputed dummy cost-12 hash on unknown usernames).
+   - Protected by a dedicated `LoginLimiter` instance (15-minute sliding window: max `20` failures/IP and `10` failures/(username, IP) -> `429 Too Many Requests`) and `CrossOriginProtection` CSRF validation on all state-changing `POST` requests.
+2. **Trusted forward-auth proxy (`MEGAREST_PORTAL_PROXY_AUTH_ENABLED=true`):**
+   - Honors `MEGAREST_PORTAL_PROXY_USER_HEADER` (`Remote-User` default) and optional `MEGAREST_PORTAL_PROXY_GROUPS_HEADER` (`Remote-Groups` default, comma-separated) **strictly** when the peer is a Unix socket or inside `MEGAREST_UI_TRUSTED_PROXIES` (`ProxyMeta`). Headers from untrusted peers are ignored completely.
+   - Resolves authorized groups from matching `[[portal_users]]` entries and/or declared `[groups.<name>]` matching the groups header (applying optional `MEGAREST_PORTAL_PROXY_GROUP_PREFIX`, e.g., `backup:` -> group `<name>`).
+3. **Native OIDC Authorization Code + PKCE (`MEGAREST_PORTAL_OIDC_*`):**
+   - Uses `reqwest` + `rustls` (`aws-lc-rs`) against the configured issuer's `.well-known/openid-configuration` and JWKS endpoint.
+   - `GET /portal/oidc/start` generates PKCE (`S256`), `state`, and `nonce` in a short-lived signed `HttpOnly` cookie and redirects to the IdP; `GET /portal/oidc/callback` exchanges the code, verifies the ID token signature, `iss`, `aud`, `exp`, `nonce`, and `state`, maps `sub`/`email` to `[[portal_users]]` and/or `MEGAREST_PORTAL_OIDC_GROUPS_CLAIM` (with optional `MEGAREST_PORTAL_OIDC_GROUP_PREFIX`) to declared groups, and issues `megarest_portal_session`.
+
+### 7.3 Strict Tenant Scoping, Routes & Exclusions
+
+Every `/portal/groups/{group}/...` handler checks `session.groups.contains(group)` first and returns **`404 Not Found`** for unauthorized or non-existent groups — eliminating cross-tenant discovery. The Portal never exposes global disk capacity, other groups/repos, internal peer IPs/ports/cert fingerprints, server telemetry/logs, or Admin UI controls.
+
+| Method | Path | Behavior & Safety Guardrails |
+|---|---|---|
+| `GET/HEAD/POST` | `/portal/login` | Portal login page (shows password form when built-in auth enabled, OIDC button when configured). |
+| `GET` | `/portal/oidc/start`, `/portal/oidc/callback` | OIDC Authorization Code + PKCE initiation and callback verification. |
+| `POST` | `/portal/logout` | Clears `megarest_portal_session` and redirects `303` to `/portal/login`. |
+| `GET/POST` | `/portal/account/password` | Built-in portal user password change (requires current password; disabled for SSO-only accounts). |
+| `GET/HEAD` | `/portal/` | Redirects `303` to `/portal/groups/{only_group}` if user has 1 group, or renders a group selector if 2+. |
+| `GET/HEAD` | `/portal/groups/{group}` (`?format=json`) | Group dashboard: quota bar (`logical_bytes / quota`), repo table (`logical_bytes`, `snapshot_count`, `last_modified`), simplified replication badge (`"Synced"` \| `"Syncing"` \| `"Single-copy (replica offline)"` \| `"Local only"`), and copy-paste `restic`/`rustic` snippets using `MEGAREST_PORTAL_PUBLIC_URL`. |
+| `GET/HEAD` | `/portal/groups/{group}/events` | Live SSE stream scoped strictly to `{group}` repo/quota updates. |
+| `GET/HEAD` | `/portal/groups/{group}/credentials` | Lists `{group}`'s capability tokens (`id`, `can_delete`, `can_delete_repo`, `repos`, `expires_unix`, masked hash) and `[groups.<group>].users`. |
+| `POST` | `/portal/groups/{group}/tokens/create` | Mints new `/t/<token>/{repo}/` capability token (`mr1_...`), persists `token_hash` via `ConfigStore`, and displays the full `rest:` URL **once** in a flash banner. |
+| `POST` | `/portal/groups/{group}/tokens/{id}/revoke` | Removes token from `[[groups.<group>.tokens]]` via `ConfigStore` (instant revocation). |
+| `POST` | `/portal/groups/{group}/users/{create,passwd,update,delete}` | Self-service CRUD strictly for `[groups.<group>].users` Basic Auth credentials (cannot touch global `[[users]]` or other groups). |
+| `GET/HEAD` | `/portal/groups/{group}/trash` | Lists soft-deleted `.trash-*` repos strictly inside `{group}` (`local` groups only). |
+| `POST` | `/portal/groups/{group}/repos/{repo}/delete` | **Typed confirmation:** `{repo}`. Soft-deletes repo (`PeerSoftDeleteRepo` in 2-node mode: `503` if peer offline, `409` if busy, `400` on S3). **No permanent trash purge endpoint exists in the Portal.** |
+| `POST` | `/portal/groups/{group}/trash/{trash_name}/restore` | Restores `{group}/.trash-*` back to optional `target_name` (`409` if target exists; enforces 2-node peer sync when online). |
+| `GET/HEAD` | `/portal/groups/{group}/snapshots` | Lists `{group}`'s read-only `bcachefs` snapshot timestamps & contained repo names (omits global FS stats). |
+| `POST` | `/portal/groups/{group}/snapshots/{snap}/restore` | Instant `FICLONE` reflink clone of `{repo}` -> `{target_repo}` (`409` if target exists; checks group quota headroom & 2-node peer sync). **No snapshot delete endpoint exists in the Portal**, preserving ransomware immutability even if a friend's portal account is compromised. |
+
+**Explicitly excluded from the Portal:** on-demand SHA-256 `verify` (prevents user-triggered disk I/O DoS), pack compaction, global or per-group HTTP request logs, permanent trash purge, and `bcachefs` snapshot deletion.
+
+**Frontend stack:** Reuses the binary-embedded Bootstrap 5 + HTMX + `app.css`/`app.js` static assets under `/static/<hashed>` with dedicated Askama templates (`portal_layout.html`, `portal_login.html`, `portal_group.html`, `portal_credentials.html`, `portal_trash.html`, `portal_snapshots.html`, `portal_account.html`) — zero external CDNs or Node/JS build steps.
+
+---
+
+## 8. Environment Variables, Systemd Units, CLI, UI & Metrics
+
+### 8.1 New Environment Variables (`MEGAREST_*`)
 
 | Variable | Default | Description |
 |---|---|---|
@@ -465,13 +530,30 @@ Implemented in `src/storage/bcachefs.rs` using `libc::ioctl` (~150–200 lines m
 | `MEGAREST_BCACHEFS_SNAPSHOTS` | `auto` | Managed `bcachefs` subvolume snapshots via kernel ioctls: `auto`, `true`, or `false`. |
 | `MEGAREST_BCACHEFS_DEFAULT_SCHEDULE` | `off` | Default snapshot interval when omitted from `config.toml` `[default]` (e.g. `6h`). |
 | `MEGAREST_BCACHEFS_DEFAULT_RETENTION` | `7d:14,30d:6` | Default retention policy for managed read-only snapshots. |
+| `MEGAREST_PORTAL_ENABLED` | `false` | Enable tenant User Portal (`/portal/`) on main storage listeners (auto-enabled on dedicated portal listeners unless explicitly `false`). |
+| `MEGAREST_LISTEN_PORTAL_HTTP` | *(empty)* | Comma-separated cleartext portal-only TCP bind addresses. |
+| `MEGAREST_LISTEN_PORTAL_UNIX` | *(empty)* | Comma-separated portal-only Unix domain socket paths. |
+| `MEGAREST_PORTAL_SESSION_SECRET` / `_FILE` | *(ephemeral or shared S3)* | HMAC signing secret for `megarest_portal_session` cookies (uses domain-separated shared secret in S3-config mode if unset). |
+| `MEGAREST_PORTAL_SESSION_TTL` | `24h` | User Portal session cookie lifetime (`> 0`). |
+| `MEGAREST_PORTAL_PUBLIC_URL` | *(derived from `Host`)* | Canonical base URL rendered in User Portal copy-paste `restic`/`rustic` snippets (e.g., `https://backup.example.com`). |
+| `MEGAREST_PORTAL_PROXY_AUTH_ENABLED` | `false` | Trust forward-auth identity headers on portal requests from `MEGAREST_UI_TRUSTED_PROXIES` / Unix sockets. |
+| `MEGAREST_PORTAL_PROXY_USER_HEADER` | `Remote-User` | Header carrying the authenticated portal username from a trusted auth proxy. |
+| `MEGAREST_PORTAL_PROXY_GROUPS_HEADER` | `Remote-Groups` | Optional comma-separated header mapping proxy groups to declared `megarest` groups. |
+| `MEGAREST_PORTAL_PROXY_GROUP_PREFIX` | *(empty)* | Optional required group prefix stripped before matching declared groups (e.g., `megarest:`). |
+| `MEGAREST_PORTAL_OIDC_ISSUER` | *(unset)* | OIDC provider issuer URL (enables OIDC Authorization Code + PKCE login on `/portal/`). |
+| `MEGAREST_PORTAL_OIDC_CLIENT_ID` | *(unset)* | OIDC client ID. |
+| `MEGAREST_PORTAL_OIDC_CLIENT_SECRET` / `_FILE` | *(unset)* | Optional OIDC confidential-client secret. |
+| `MEGAREST_PORTAL_OIDC_REDIRECT_URL` | *(derived)* | Explicit OIDC callback URL (`<public_url>/portal/oidc/callback`). |
+| `MEGAREST_PORTAL_OIDC_GROUPS_CLAIM` | `groups` | ID-token/userinfo claim listing external group names for optional auto-mapping. |
+| `MEGAREST_PORTAL_OIDC_GROUP_PREFIX` | *(empty)* | Optional prefix stripped from `MEGAREST_PORTAL_OIDC_GROUPS_CLAIM` entries before matching declared groups. |
 
-### 7.2 Systemd Packaging Updates
+### 8.2 Systemd Packaging Updates
 
 - **`systemd/megarest-peer@.socket`:** Packaged datagram socket template (`ListenDatagram=%I`, `Service=megarest.service`, `FileDescriptorName=peer-quic`) for peer QUIC traffic without exposing extra configuration in env files.
-- **`systemd/megarest.service` & `megarest.spec`:** Add `ReadWritePaths=/etc/megarest` under `ProtectSystem=strict` and set `/etc/megarest` (`0750 megarest:megarest`) + `/etc/megarest/{config,ui-users}.toml` (`0640 megarest:megarest`) so QUIC config replication and Admin UI config edits succeed without lowering sandbox hardening (`NoNewPrivileges=yes`, `User=megarest`).
+- **`systemd/megarest-portal.socket`:** Optional portal-only socket unit (`/run/megarest/portal.sock`, `Service=megarest.service`, `FileDescriptorName=portal`) when exposing the User Portal via a separate reverse-proxy virtual host.
+- **`systemd/megarest.service` & `megarest.spec`:** Add `ReadWritePaths=/etc/megarest` under `ProtectSystem=strict` and set `/etc/megarest` (`0750 megarest:megarest`) + `/etc/megarest/{config,ui-users}.toml` (`0640 megarest:megarest`) so QUIC config replication, Admin UI edits, and User Portal self-service edits succeed without lowering sandbox hardening (`NoNewPrivileges=yes`, `User=megarest`).
 
-### 7.3 CLI Subcommands
+### 8.3 CLI Subcommands
 
 - **`megarest peer keygen --out-dir <dir> [--alg ml-dsa-65|ml-dsa-87]`** — Generates node ML-DSA cert/key PEMs and prints `MEGAREST_PEER_CERT_SHA256=<hex>`.
 - **`megarest peer init`** — Initializes `$MEGAREST_BASE_PATH/.peer-state.redb` on a mounted `bcachefs` disk (`node_id`, device guard, `cluster_epoch = 1`).
@@ -484,20 +566,22 @@ Implemented in `src/storage/bcachefs.rs` using `libc::ioctl` (~150–200 lines m
   - Works seamlessly across local file, QUIC-replicated, and S3-backed `ConfigStore` (`MEGAREST_CONFIG_S3_*`).
   - Extends `group` commands with `--replicate <bool>`, `--quota <bytes|none>`, `--snapshot-schedule <dur|off>`, `--snapshot-retention <spec>`.
   - Adds `megarest config group token --group=<g> {list, add, revoke}` (generating `mr1_<secret>` once on `add`, printing ready-to-paste `rest:https://.../t/mr1_.../` template, storing only SHA-256 `token_hash`).
+  - Adds `megarest config portal-user {list, add, remove, passwd, set}` for managing human `[[portal_users]]` accounts and group memberships across local, QUIC, and S3 `ConfigStore`.
 - **`megarest ui-user {list, add, remove, passwd}`** — Full CRUD for `ui-users.toml` across local file, QUIC-replicated, and S3 `ConfigStore`.
 
-### 7.4 Admin Web UI Extensions
+### 8.4 Admin Web UI Extensions
 
-All new UI routes enforce existing `UiAuthManager` sessions, `CrossOriginProtection` CSRF checks, `?format=json`, `Notify`-coalesced SSE updates, and exact typed confirmations:
+All new Admin UI routes enforce existing `UiAuthManager` sessions, `CrossOriginProtection` CSRF checks, `?format=json`, `Notify`-coalesced SSE updates, and exact typed confirmations:
 
 1. **Tab 6 — Peer (`/peer`, `/peer/events`):**
    - Connection badge (`Connected` / `Disconnected` / `NeedsRebootstrap` / `Standalone`), QUIC RTT, peer endpoint, local & peer ML-DSA certificate details (`sig_alg`, `sha256_fingerprint`, expiry), `node_id`, and `cluster_epoch`.
    - `ConfigStore` sync status (`config.toml` and `ui-users.toml` versions, origin, conflict warning banner with conflict diff clear action).
    - Per-repo replication lag table (`peer_pulled_seq`, `peer_acked_seq`, `sync_state`, pending bytes/objects, last sync timestamp) + **Resync Now** (`POST /peer/resync`).
    - **Typed-confirmation danger actions:** `POST /peer/break-glass` (`"ENABLE STANDALONE MODE"`) and `POST /peer/rebootstrap` (`"REBOOTSTRAP FROM PEER"`).
-2. **In-UI Config, Capability Token & UI Operator Editors (in `/groups`, `/groups/{group}`, and `/tools`):**
+2. **In-UI Config, Capability Token, Portal Users & UI Operator Editors (in `/groups`, `/groups/{group}`, and `/tools`):**
    - Forms to add/edit/remove global `[[users]]`, `[groups.<name>].users`, and group settings (`replicate`, `quota`, `snapshot_schedule`, `snapshot_retention`).
    - **Capability Tokens panel per group:** Create/list/revoke `[[groups.<name>.tokens]]`, displaying the full `/t/<token>/{repo}/` URL **once** at creation time (never recoverable later since only `token_hash` is persisted).
+   - **Portal Users panel:** Add/edit/remove `[[portal_users]]`, assign authorized groups, set optional `email`/`oidc_sub`, and reset passwords.
    - **UI Operators panel (`/tools/ui-users`):** Add/remove/change password for `ui-users.toml` accounts.
    - All edits save atomically through `ConfigStore` (writing local + pushing `ConfigPush` over QUIC in 2-node mode, or `If-Match` CAS put in S3 mode) and reload live immediately.
 3. **Managed `bcachefs` Snapshots UI (`/groups/{group}` and `/groups/{group}/snapshots`):**
@@ -507,7 +591,7 @@ All new UI routes enforce existing `UiAuthManager` sessions, `CrossOriginProtect
 4. **Request Telemetry Redaction (`/requests`):**
    - Redacts `/t/<token>/...` paths to `/t/[redacted]/...` across in-flight gauges, recent/slow/error ring buffers, SSE streams, and logs.
 
-### 7.5 Prometheus Metrics (`GET /metrics`)
+### 8.5 Prometheus Metrics (`GET /metrics`)
 
 All new metrics read strictly from atomic counters and cached snapshots in RAM (zero live QUIC round-trips, zero disk walks, and zero kernel snapshot queries during `/metrics` scrapes):
 
@@ -516,12 +600,14 @@ All new metrics read strictly from atomic counters and cached snapshots in RAM (
 - `megarest_peer_replicated_blobs_total{dir="in|out"}`, `megarest_peer_replicated_bytes_total{dir="in|out"}`, `megarest_peer_healed_blobs_total`, `megarest_peer_sync_ops_total{op,result}`
 - `megarest_config_store_sync_total{backend="local|quic|s3",result}`
 - `megarest_auth_token_requests_total{result="ok|not_found|expired|scope_denied"}`
+- `megarest_portal_logins_total{method="password|proxy|oidc",result}`
+- `megarest_portal_actions_total{action,result}`
 - `megarest_group_quota_bytes{group}`, `megarest_group_logical_bytes{group}`, `megarest_fs_free_bytes`, `megarest_quota_rejections_total{reason="group_quota|min_free"}`
 - `megarest_bcachefs_snapshots_count{group}`, `megarest_bcachefs_snapshot_exclusive_bytes{group}`, `megarest_bcachefs_snapshot_last_success_seconds{group}`
 
 ---
 
-## 8. Phased Implementation & Fault-Injection Test Plan (Phases 7–12)
+## 9. Phased Implementation & Fault-Injection Test Plan (Phases 7–13)
 
 Continuing directly from the completed single-node Phases 1–6 in [`DESIGN.md`](DESIGN.md):
 
@@ -544,8 +630,8 @@ Continuing directly from the completed single-node Phases 1–6 in [`DESIGN.md`]
 - **Phase 11 — Direct-IOCTL `bcachefs` Subvolume Snapshots:**
   - Build `src/storage/bcachefs.rs` wrapping `BCH_IOCTL_SUBVOLUME_{CREATE,DESTROY,LIST,TO_PATH}`, `BCH_IOCTL_SNAPSHOT_TREE_v2`, and `BCH_IOCTL_QUERY_ACCOUNTING_v2` with unprivileged VFS checks (`NoNewPrivileges=yes`).
   - Implement `statfs` `BCACHEFS_SUPER_MAGIC` detection, per-group subvolume creation/migration, scheduled `--read-only` snapshots + tiered retention pruning, cached CoW tree accounting, and `FICLONE` instant reflink repo restores.
-- **Phase 12 — Admin UI, CLI, Metrics & Fault-Injection Suite:**
-  - Implement Tab 6 (`/peer`), in-UI `config.toml` + capability token + `ui-users.toml` editors, group Snapshots UI, CLI parity (`peer`, `snapshot`, `config group token`, `ui-user`), and Prometheus metrics.
+- **Phase 12 — Admin UI, CLI, Metrics & Replication Fault-Injection Suite:**
+  - Implement Tab 6 (`/peer`), in-UI `config.toml` + capability token + portal-user + `ui-users.toml` editors, group Snapshots UI, CLI parity (`peer`, `snapshot`, `config group token`, `config portal-user`, `ui-user`), and Prometheus metrics.
   - Add automated integration & fault-injection tests covering:
     1. Canonical single-node mode (local + S3) with zero peer state and full backward compatibility.
     2. Multi-frontend stateless S3 mode (2 `megarest` servers sharing S3 locks, S3 `config.toml` CAS edits, S3 `ui-users.toml`, and `ui-session.secret`, zero local disk).
@@ -557,3 +643,8 @@ Continuing directly from the completed single-node Phases 1–6 in [`DESIGN.md`]
     8. Induced `.mrpk` bit-rot / `EIO` -> transparent read-time self-heal from peer.
     9. Over-quota (`507`) blocking `data` while permitting `locks` + `forget --prune` + inbound replication.
     10. Concurrent `config.toml` / `ui-users.toml` conflict detection + convergence, and `FICLONE` snapshot restore + TOC reindex verification.
+- **Phase 13 — User / Tenant Self-Service Portal (`/portal/`):**
+  - Add `[[portal_users]]` to [`src/auth/mod.rs`](src/auth/mod.rs), extend `ListenerPolicy` (`allow_portal`, `portal_only`, `FileDescriptorName=portal`, `systemd/megarest-portal.socket`), and wire domain-separated `megarest_portal_session` cookies.
+  - Implement built-in bcrypt login + dedicated `LoginLimiter`, trusted-proxy forward-auth (`ProxyMeta`), and native OIDC Authorization Code + PKCE (`reqwest` + JWKS verification).
+  - Build dedicated Askama templates and handlers for strictly tenant-scoped group dashboards, SSE live updates, `?format=json`, self-service capability token & group Basic Auth credential management, soft-delete/trash restore, and read-only `bcachefs` snapshot cloning (`FICLONE`).
+  - Add security isolation tests verifying Admin vs. Portal cookie non-interchangeability, `404` on cross-group portal URLs, backup credentials rejected on `/portal/login`, portal users rejected on `/backup/` and `/t/`, untrusted forward-auth headers ignored, and no snapshot-delete or trash-purge endpoints exposed on `/portal/`.
