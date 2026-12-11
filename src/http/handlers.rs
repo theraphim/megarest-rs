@@ -20,7 +20,7 @@ use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
-use crate::auth::{AuthError, AuthStore, EffectiveBackend, RequiredPerm};
+use crate::auth::{AuthError, AuthStore, EffectiveBackend, RequiredPerm, TokenAuthError};
 use crate::config::{RedactedConfigSummary, UiConfig};
 use crate::reload::Reloader;
 use crate::storage::fd_cache::statvfs;
@@ -358,17 +358,25 @@ async fn dispatch_request(
         return handle_metrics(state, &method);
     }
 
-    // 2. ui_only listeners reject all `/backup*` requests with 404 before auth.
-    if policy.ui_only && (raw_path == "/backup" || raw_path.starts_with("/backup/")) {
+    // 2. ui_only listeners reject all `/backup*` and `/t*` requests with 404 before auth.
+    if policy.ui_only
+        && (raw_path == "/backup"
+            || raw_path.starts_with("/backup/")
+            || raw_path == "/t"
+            || raw_path.starts_with("/t/"))
+    {
         return HandlerOutcome::simple(
             HttpOp::Other,
             status_text(StatusCode::NOT_FOUND, "not found"),
         );
     }
 
-    // 3. Restic `/backup/{group}/{repo}/...` wire boundary.
+    // 3. Restic `/backup/{group}/{repo}/...` and `/t/<token>/{repo}/...` wire boundaries.
     if raw_path == "/backup" || raw_path.starts_with("/backup/") {
         return handle_backup_request(state, req).await;
+    }
+    if raw_path == "/t" || raw_path.starts_with("/t/") {
+        return handle_token_request(state, req).await;
     }
 
     // 4. Embedded Admin UI (if allowed on this listener and router installed).
@@ -545,29 +553,12 @@ fn has_create_true(query: Option<&str>) -> bool {
         .any(|kv| kv.split_once('=') == Some(("create", "true")))
 }
 
-fn parse_backup_route(
-    raw_path: &str,
+fn parse_repo_tail(
+    tail: Option<&str>,
     method: &Method,
     query: Option<&str>,
-) -> Result<ParsedBackupRoute, (StatusCode, &'static str)> {
-    let rest = raw_path
-        .strip_prefix("/backup/")
-        .ok_or((StatusCode::BAD_REQUEST, "missing group and repository path"))?;
-
-    let (group, after_group) = rest
-        .split_once('/')
-        .ok_or((StatusCode::BAD_REQUEST, "missing repository path segment"))?;
-    validate_repo_or_group_name(group)
-        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid group name"))?;
-
-    let (repo, tail) = match after_group.split_once('/') {
-        Some((r, t)) => (r, Some(t)),
-        None => (after_group, None),
-    };
-    validate_repo_or_group_name(repo)
-        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid repository name"))?;
-
-    let (target, op, perm) = match tail {
+) -> Result<(BackupTarget, HttpOp, RequiredPerm), (StatusCode, &'static str)> {
+    match tail {
         None | Some("") => match *method {
             Method::POST => {
                 if !has_create_true(query) {
@@ -576,20 +567,21 @@ fn parse_backup_route(
                         "repository creation requires ?create=true",
                     ));
                 }
-                (
+                Ok((
                     BackupTarget::RepoRoot,
                     HttpOp::CreateRepo,
                     RequiredPerm::ReadWrite,
-                )
+                ))
             }
-            Method::DELETE => (
+            Method::DELETE => Ok((
                 BackupTarget::RepoRoot,
                 HttpOp::DeleteRepo,
                 RequiredPerm::DeleteRepo,
-            ),
-            _ => {
-                return Err((StatusCode::METHOD_NOT_ALLOWED, "method not allowed on repository root"));
-            }
+            )),
+            _ => Err((
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method not allowed on repository root",
+            )),
         },
         Some(subpath) => {
             let (kind_str, sub) = match subpath.split_once('/') {
@@ -615,7 +607,7 @@ fn parse_backup_route(
                         return Err((StatusCode::METHOD_NOT_ALLOWED, "method not allowed on config"));
                     }
                 };
-                (BackupTarget::ConfigSingleton, op, perm)
+                Ok((BackupTarget::ConfigSingleton, op, perm))
             } else {
                 let Some(id_part) = sub else {
                     return Err((
@@ -630,11 +622,11 @@ fn parse_backup_route(
                             "non-GET requests on object kind require an object ID",
                         ));
                     }
-                    (
+                    Ok((
                         BackupTarget::KindList(kind),
                         HttpOp::ListBlobs,
                         RequiredPerm::ReadWrite,
-                    )
+                    ))
                 } else {
                     if id_part.contains('/') {
                         return Err((StatusCode::BAD_REQUEST, "unexpected nested path under object ID"));
@@ -659,14 +651,81 @@ fn parse_backup_route(
                             return Err((StatusCode::METHOD_NOT_ALLOWED, "method not allowed on object"));
                         }
                     };
-                    (BackupTarget::BlobObject(obj_id), op, perm)
+                    Ok((BackupTarget::BlobObject(obj_id), op, perm))
                 }
             }
         }
+    }
+}
+
+fn parse_backup_route(
+    raw_path: &str,
+    method: &Method,
+    query: Option<&str>,
+) -> Result<ParsedBackupRoute, (StatusCode, &'static str)> {
+    let rest = raw_path
+        .strip_prefix("/backup/")
+        .ok_or((StatusCode::BAD_REQUEST, "missing group and repository path"))?;
+
+    let (group, after_group) = rest
+        .split_once('/')
+        .ok_or((StatusCode::BAD_REQUEST, "missing repository path segment"))?;
+    validate_repo_or_group_name(group)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid group name"))?;
+
+    let (repo, tail) = match after_group.split_once('/') {
+        Some((r, t)) => (r, Some(t)),
+        None => (after_group, None),
     };
+    validate_repo_or_group_name(repo)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid repository name"))?;
+
+    let (target, op, perm) = parse_repo_tail(tail, method, query)?;
 
     Ok(ParsedBackupRoute {
         group: group.to_string(),
+        repo: repo.to_string(),
+        target,
+        op,
+        perm,
+    })
+}
+
+struct ParsedTokenRoute<'a> {
+    token: &'a str,
+    repo: String,
+    target: BackupTarget,
+    op: HttpOp,
+    perm: RequiredPerm,
+}
+
+fn parse_token_route<'a>(
+    raw_path: &'a str,
+    method: &Method,
+    query: Option<&str>,
+) -> Result<ParsedTokenRoute<'a>, (StatusCode, &'static str)> {
+    let Some(rest) = raw_path.strip_prefix("/t/") else {
+        return Err((StatusCode::NOT_FOUND, "not found"));
+    };
+    let Some((token, after_token)) = rest.split_once('/') else {
+        return Err((StatusCode::NOT_FOUND, "not found"));
+    };
+    if token.is_empty() {
+        return Err((StatusCode::NOT_FOUND, "not found"));
+    }
+    let (repo, tail) = match after_token.split_once('/') {
+        Some((r, t)) => (r, Some(t)),
+        None => (after_token, None),
+    };
+    if repo.is_empty() {
+        return Err((StatusCode::NOT_FOUND, "not found"));
+    }
+    validate_repo_or_group_name(repo)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid repository name"))?;
+
+    let (target, op, perm) = parse_repo_tail(tail, method, query)?;
+    Ok(ParsedTokenRoute {
+        token,
         repo: repo.to_string(),
         target,
         op,
@@ -730,14 +789,76 @@ async fn handle_backup_request(
     }
 
     // Post-auth: group & repo are authenticated, safe to attach as low-cardinality telemetry labels.
+    execute_authenticated_repo_request(
+        state,
+        route.group,
+        route.repo,
+        route.target,
+        route.op,
+        &method,
+        req,
+    )
+    .await
+}
+
+async fn handle_token_request(
+    state: &Arc<AppState>,
+    req: Request<hyper::body::Incoming>,
+) -> HandlerOutcome {
+    let method = req.method().clone();
+    let raw_path = req.uri().path().to_string();
+    let query = req.uri().query().map(ToOwned::to_owned);
+
+    // Parse `/t/<token>/{repo}/...` structure; missing token or repo yields 404 without WWW-Authenticate.
+    let parsed = match parse_token_route(&raw_path, &method, query.as_deref()) {
+        Ok(parsed) => parsed,
+        Err((status, msg)) => {
+            return HandlerOutcome::simple(HttpOp::Other, status_text(status, msg));
+        }
+    };
+
+    let principal = match state
+        .auth
+        .verify_token_request(parsed.token, &parsed.repo, parsed.perm)
+    {
+        Ok(p) => p,
+        Err(TokenAuthError::NotFound) => {
+            return HandlerOutcome::simple(parsed.op, status_text(StatusCode::NOT_FOUND, "not found"));
+        }
+        Err(TokenAuthError::Forbidden) => {
+            return HandlerOutcome::simple(parsed.op, status_text(StatusCode::FORBIDDEN, "forbidden"));
+        }
+    };
+
+    execute_authenticated_repo_request(
+        state,
+        principal.group,
+        parsed.repo,
+        parsed.target,
+        parsed.op,
+        &method,
+        req,
+    )
+    .await
+}
+
+async fn execute_authenticated_repo_request(
+    state: &Arc<AppState>,
+    group: String,
+    repo: String,
+    target: BackupTarget,
+    op: HttpOp,
+    method: &Method,
+    req: Request<hyper::body::Incoming>,
+) -> HandlerOutcome {
     let auth_snap = state.auth.snapshot();
-    let Some(group_cfg) = auth_snap.groups.get(&route.group) else {
-        return HandlerOutcome::simple(route.op, status_text(StatusCode::NOT_FOUND, "group not found"));
+    let Some(group_cfg) = auth_snap.groups.get(&group) else {
+        return HandlerOutcome::simple(op, status_text(StatusCode::NOT_FOUND, "group not found"));
     };
 
     let repo_key = ObjectRepo {
-        group: route.group.clone(),
-        repo: route.repo.clone(),
+        group: group.clone(),
+        repo: repo.clone(),
     };
 
     let (resp, bytes_in, bytes_out, err_detail) = match &group_cfg.backend {
@@ -746,36 +867,47 @@ async fn handle_backup_request(
                 state,
                 &repo_key,
                 *pack_target_size,
-                &method,
-                route.target,
+                group_cfg.quota_bytes,
+                method,
+                target,
                 req,
             )
             .await
         }
         EffectiveBackend::S3(_) => {
-            let Some(s3) = state.storage.s3_group(&route.group) else {
+            let Some(s3) = state.storage.s3_group(&group) else {
                 return HandlerOutcome {
                     resp: status_text(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "S3 group backend not initialized",
                     ),
-                    op: route.op,
-                    post_auth_group: route.group,
-                    post_auth_repo: route.repo,
+                    op,
+                    post_auth_group: group,
+                    post_auth_repo: repo,
                     bytes_in: 0,
                     bytes_out: 0,
                     error_detail: Some("S3 client missing".to_string()),
                 };
             };
-            dispatch_s3(&s3, &route.repo, &method, route.target, req).await
+            dispatch_s3(
+                state,
+                &group,
+                &s3,
+                &repo,
+                group_cfg.quota_bytes,
+                method,
+                target,
+                req,
+            )
+            .await
         }
     };
 
     HandlerOutcome {
         resp,
-        op: route.op,
-        post_auth_group: route.group,
-        post_auth_repo: route.repo,
+        op,
+        post_auth_group: group,
+        post_auth_repo: repo,
         bytes_in,
         bytes_out,
         error_detail: err_detail,
@@ -786,6 +918,7 @@ async fn dispatch_local(
     state: &Arc<AppState>,
     repo_key: &ObjectRepo,
     pack_target_size: u64,
+    quota_bytes: Option<u64>,
     method: &Method,
     target: BackupTarget,
     req: Request<hyper::body::Incoming>,
@@ -808,16 +941,19 @@ async fn dispatch_local(
                 Err(e) => map_storage_error(&e, false),
             },
             Method::DELETE => match local.delete_repo(repo_key).await {
-                Ok(_) => (
-                    Response::builder()
-                        .status(StatusCode::OK)
-                        .header(CONTENT_LENGTH, "0")
-                        .body(MegaBody::empty())
-                        .unwrap(),
-                    0,
-                    0,
-                    None,
-                ),
+                Ok(_) => {
+                    state.storage.invalidate_free_bytes_cache();
+                    (
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(CONTENT_LENGTH, "0")
+                            .body(MegaBody::empty())
+                            .unwrap(),
+                        0,
+                        0,
+                        None,
+                    )
+                }
                 Err(e) => map_storage_error(&e, false),
             },
             _ => (
@@ -946,6 +1082,19 @@ async fn dispatch_local(
                             return (status_text(status, msg), 0, 0, Some(msg.to_string()));
                         }
                     };
+                    if let Err(e) = state
+                        .storage
+                        .check_upload_quota(
+                            &repo_key.group,
+                            quota_bytes,
+                            false,
+                            obj_id.kind,
+                            expected_len.unwrap_or(1),
+                        )
+                        .await
+                    {
+                        return map_storage_error(&e, false);
+                    }
                     let bytes_counter = Arc::new(AtomicU64::new(0));
                     let reader =
                         IncomingBodyReader::new(req.into_body(), Arc::clone(&bytes_counter));
@@ -954,16 +1103,19 @@ async fn dispatch_local(
                         .await;
                     let bytes_in = bytes_counter.load(Ordering::Relaxed);
                     match res {
-                        Ok(()) => (
-                            Response::builder()
-                                .status(StatusCode::OK)
-                                .header(CONTENT_LENGTH, "0")
-                                .body(MegaBody::empty())
-                                .unwrap(),
-                            bytes_in,
-                            0,
-                            None,
-                        ),
+                        Ok(()) => {
+                            state.storage.invalidate_free_bytes_cache();
+                            (
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_LENGTH, "0")
+                                    .body(MegaBody::empty())
+                                    .unwrap(),
+                                bytes_in,
+                                0,
+                                None,
+                            )
+                        }
                         Err(e) => {
                             let (r, _, _, msg) = map_storage_error(&e, false);
                             (r, bytes_in, 0, msg)
@@ -971,16 +1123,19 @@ async fn dispatch_local(
                     }
                 }
                 Method::DELETE => match guard.delete_blob(&obj_id).await {
-                    Ok(_) => (
-                        Response::builder()
-                            .status(StatusCode::OK)
-                            .header(CONTENT_LENGTH, "0")
-                            .body(MegaBody::empty())
-                            .unwrap(),
-                        0,
-                        0,
-                        None,
-                    ),
+                    Ok(_) => {
+                        state.storage.invalidate_free_bytes_cache();
+                        (
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_LENGTH, "0")
+                                .body(MegaBody::empty())
+                                .unwrap(),
+                            0,
+                            0,
+                            None,
+                        )
+                    }
                     Err(e) => map_storage_error(&e, false),
                 },
                 _ => (
@@ -994,9 +1149,13 @@ async fn dispatch_local(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_s3(
+    state: &Arc<AppState>,
+    group: &str,
     s3: &Arc<crate::storage::s3_repo::S3GroupClient>,
     repo: &str,
+    quota_bytes: Option<u64>,
     method: &Method,
     target: BackupTarget,
     req: Request<hyper::body::Incoming>,
@@ -1155,6 +1314,19 @@ async fn dispatch_s3(
                             return (status_text(status, msg), 0, 0, Some(msg.to_string()));
                         }
                     };
+                    if let Err(e) = state
+                        .storage
+                        .check_upload_quota(
+                            group,
+                            quota_bytes,
+                            true,
+                            obj_id.kind,
+                            expected_len.unwrap_or(1),
+                        )
+                        .await
+                    {
+                        return map_storage_error(&e, true);
+                    }
                     let bytes_counter = Arc::new(AtomicU64::new(0));
                     let reader =
                         IncomingBodyReader::new(req.into_body(), Arc::clone(&bytes_counter));
@@ -1279,6 +1451,9 @@ fn map_storage_error(
             (StatusCode::BAD_REQUEST, err.to_string())
         }
         StorageError::PayloadTooLarge(_) => (StatusCode::PAYLOAD_TOO_LARGE, err.to_string()),
+        StorageError::InsufficientStorage(_) => {
+            (StatusCode::INSUFFICIENT_STORAGE, err.to_string())
+        }
         StorageError::Unsupported(_) => (StatusCode::NOT_IMPLEMENTED, err.to_string()),
         StorageError::Cancelled => (StatusCode::SERVICE_UNAVAILABLE, err.to_string()),
         StorageError::Other(_) if is_s3 => (StatusCode::BAD_GATEWAY, err.to_string()),

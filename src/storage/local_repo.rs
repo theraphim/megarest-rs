@@ -30,8 +30,9 @@ use super::pack_format::{
     NEEDLE_HEADER_LEN, PACK_FILE_HEADER_LEN,
 };
 use super::redb_index::{
-    encode_stats, make_blob_key, recompute_stats_from_packs, BlobLocation, PackRecord,
-    RebuildOutcome, RedbIndex, Watermark, META_STATS, META_WATERMARK,
+    encode_seq_value, encode_stats, make_blob_key, recompute_stats_from_packs, BlobLocation,
+    PackRecord, RebuildOutcome, RedbIndex, SeqEntry, Watermark, WriteOrigin, META_STATS,
+    META_WATERMARK,
 };
 use super::{
     unix_now_secs, BlobEntry, CompactOptions, CompactProgress, CompactReport, ObjectId,
@@ -126,6 +127,7 @@ enum WriterCmd {
         id: ObjectId,
         payload: StagedPayload,
         actual_sha256: [u8; 32],
+        origin: WriteOrigin,
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
     DeleteBlob {
@@ -319,17 +321,66 @@ impl LocalRepo {
         self.index.get_watermark()
     }
 
+    pub fn max_seq(&self) -> Result<u64, StorageError> {
+        self.index.max_seq()
+    }
+
+    pub fn list_seq_since(
+        &self,
+        after_seq: u64,
+        limit: usize,
+        local_only: bool,
+    ) -> Result<(u64, Vec<SeqEntry>), StorageError> {
+        self.index.list_seq_since(after_seq, limit, local_only)
+    }
+
     pub async fn put_blob_bytes(&self, id: ObjectId, data: &[u8]) -> Result<(), StorageError> {
         let cursor = std::io::Cursor::new(data);
-        self.put_blob_from_reader(id, Some(data.len() as u64), cursor)
+        self.put_blob_from_reader_with_origin(id, Some(data.len() as u64), cursor, WriteOrigin::Local)
             .await
+    }
+
+    pub async fn put_replicated_blob_bytes(
+        &self,
+        id: ObjectId,
+        data: &[u8],
+    ) -> Result<(), StorageError> {
+        let cursor = std::io::Cursor::new(data);
+        self.put_blob_from_reader_with_origin(
+            id,
+            Some(data.len() as u64),
+            cursor,
+            WriteOrigin::Replicated,
+        )
+        .await
     }
 
     pub async fn put_blob_from_reader<R: AsyncRead + Unpin>(
         &self,
         id: ObjectId,
         expected_len: Option<u64>,
+        reader: R,
+    ) -> Result<(), StorageError> {
+        self.put_blob_from_reader_with_origin(id, expected_len, reader, WriteOrigin::Local)
+            .await
+    }
+
+    pub async fn put_replicated_blob_from_reader<R: AsyncRead + Unpin>(
+        &self,
+        id: ObjectId,
+        expected_len: Option<u64>,
+        reader: R,
+    ) -> Result<(), StorageError> {
+        self.put_blob_from_reader_with_origin(id, expected_len, reader, WriteOrigin::Replicated)
+            .await
+    }
+
+    async fn put_blob_from_reader_with_origin<R: AsyncRead + Unpin>(
+        &self,
+        id: ObjectId,
+        expected_len: Option<u64>,
         mut reader: R,
+        origin: WriteOrigin,
     ) -> Result<(), StorageError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(StorageError::Cancelled);
@@ -395,6 +446,7 @@ impl LocalRepo {
                 id,
                 payload: staged,
                 actual_sha256: actual_sha,
+                origin,
                 reply: tx,
             })
             .await
@@ -1396,7 +1448,7 @@ impl WriterActorState {
         self.watermark.active_vol_offset = PACK_FILE_HEADER_LEN as u64;
         self.active_file = Some(f);
 
-        self.index.write_txn(true, |_, packs_tbl, _, meta_tbl| {
+        self.index.write_txn(true, |_, packs_tbl, _, meta_tbl, _| {
             packs_tbl
                 .insert(vid, prec.encode().as_slice())
                 .map_err(|e| StorageError::Db(e.to_string()))?;
@@ -1461,7 +1513,7 @@ impl WriterActorState {
         self.watermark.active_vol_id = 0;
         self.watermark.active_vol_offset = 0;
 
-        let stats_out = self.index.write_txn(true, |_, packs_tbl, _, meta_tbl| {
+        let stats_out = self.index.write_txn(true, |_, packs_tbl, _, meta_tbl, _| {
             if is_empty {
                 packs_tbl
                     .remove(vid)
@@ -1536,6 +1588,8 @@ impl WriterActorState {
 
         let mut blob_put_ops: Vec<(Vec<u8>, BlobLocation)> = Vec::new();
         let mut blob_del_ops: Vec<Vec<u8>> = Vec::new();
+        let mut seq_put_ops: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut seq_del_ops: Vec<u64> = Vec::new();
         let mut lock_put_ops: Vec<([u8; 32], Vec<u8>)> = Vec::new();
         let mut lock_del_ops: Vec<[u8; 32]> = Vec::new();
         let mut pending_deletes: Vec<(u64, u64, u64)> = Vec::new(); // (vol_id, needle_off, payload_len)
@@ -1604,6 +1658,7 @@ impl WriterActorState {
                     id,
                     payload,
                     actual_sha256,
+                    origin,
                     reply,
                 } => {
                     let key = id.to_db_key();
@@ -1751,6 +1806,7 @@ impl WriterActorState {
                             old_p.live_bytes = old_p.live_bytes.saturating_sub(prev.payload_len);
                             old_p.dead_bytes += prev.payload_len;
                         }
+                        seq_del_ops.push(prev.seq);
                         pending_deletes.push((prev.vol_id, prev.needle_offset, prev.payload_len));
                     } else if id.kind == ObjectKind::Snapshots {
                         stats.snapshot_count += 1;
@@ -1774,6 +1830,7 @@ impl WriterActorState {
                     }
                     overlay_blobs.insert(key.clone(), Some(new_loc));
                     blob_put_ops.push((key, new_loc));
+                    seq_put_ops.push((seq, encode_seq_value(origin, id.kind, id.id)));
                     stats.last_modified_unix = now;
                     replies.push(BatchReply::Unit(reply, Ok(())));
                 }
@@ -1821,6 +1878,7 @@ impl WriterActorState {
                     stats.deletes_since_compaction += 1;
                     overlay_blobs.insert(key.clone(), None);
                     blob_del_ops.push(key);
+                    seq_del_ops.push(loc.seq);
                     pending_deletes.push((loc.vol_id, loc.needle_offset, loc.payload_len));
                     replies.push(BatchReply::Size(reply, Ok(loc.payload_len)));
                 }
@@ -1900,7 +1958,7 @@ impl WriterActorState {
         if dirty_redb_local || need_immediate_redb {
             let commit_res = self.index.write_txn(
                 need_immediate_redb,
-                |blobs_tbl, packs_tbl, locks_tbl, meta_tbl| {
+                |blobs_tbl, packs_tbl, locks_tbl, meta_tbl, seq_tbl| {
                     for k in &blob_del_ops {
                         blobs_tbl
                             .remove(k.as_slice())
@@ -1909,6 +1967,16 @@ impl WriterActorState {
                     for (k, loc) in &blob_put_ops {
                         blobs_tbl
                             .insert(k.as_slice(), loc.encode().as_slice())
+                            .map_err(|e| StorageError::Db(e.to_string()))?;
+                    }
+                    for (seq, val) in &seq_put_ops {
+                        seq_tbl
+                            .insert(*seq, val.as_slice())
+                            .map_err(|e| StorageError::Db(e.to_string()))?;
+                    }
+                    for seq in &seq_del_ops {
+                        seq_tbl
+                            .remove(*seq)
                             .map_err(|e| StorageError::Db(e.to_string()))?;
                     }
                     for k in &lock_del_ops {
@@ -2013,7 +2081,7 @@ impl WriterActorState {
             return Ok((0, 0));
         }
 
-        let stats_out = self.index.write_txn(true, |_, packs_tbl, _, meta_tbl| {
+        let stats_out = self.index.write_txn(true, |_, packs_tbl, _, meta_tbl, _| {
             for &vid in &to_remove {
                 packs_tbl
                     .remove(vid)
@@ -2137,7 +2205,7 @@ impl WriterActorState {
 
         let new_is_empty = new_prec.live_blobs == 0;
 
-        let stats_out = self.index.write_txn(true, |blobs_tbl, packs_tbl, _, meta_tbl| {
+        let stats_out = self.index.write_txn(true, |blobs_tbl, packs_tbl, _, meta_tbl, _| {
             for (k, loc) in &live_remaps {
                 blobs_tbl
                     .insert(k.as_slice(), loc.encode().as_slice())
@@ -2266,7 +2334,7 @@ impl WriterActorState {
         self.watermark.deletes_log_gen = new_gen;
         self.watermark.deletes_log_offset = new_offset;
 
-        self.index.write_txn(true, |_, _, _, meta_tbl| {
+        self.index.write_txn(true, |_, _, _, meta_tbl, _| {
             meta_tbl
                 .insert(META_WATERMARK, self.watermark.encode().as_slice())
                 .map_err(|e| StorageError::Db(e.to_string()))?;
@@ -2856,5 +2924,96 @@ mod tests {
         assert_eq!(s3fifo.detailed_stats().entries, 0);
 
         repo.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn seq_index_origins_deletes_compaction_and_v1_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("seq-repo");
+        make_empty_repo(&repo_dir);
+        let fd_cache = Arc::new(FdCache::new(32));
+
+        let repo = LocalRepo::open(&repo_dir, test_cfg(4096), Arc::clone(&fd_cache)).unwrap();
+        // seq 1: local config
+        repo.put_blob_bytes(ObjectId::config(), b"cfg-v1").await.unwrap();
+
+        let d1 = vec![0xA1u8; 2500];
+        let d1_id = ObjectId::with_digest(ObjectKind::Data, Sha256::digest(&d1).into()).unwrap();
+        let d2 = vec![0xB2u8; 2500];
+        let d2_id = ObjectId::with_digest(ObjectKind::Data, Sha256::digest(&d2).into()).unwrap();
+        let d3 = vec![0xC3u8; 512];
+        let d3_id = ObjectId::with_digest(ObjectKind::Snapshots, Sha256::digest(&d3).into()).unwrap();
+
+        // seq 2: local data d1
+        repo.put_blob_bytes(d1_id, &d1).await.unwrap();
+        // seq 3: replicated data d2 (rolls pack 1 -> sealed!)
+        repo.put_replicated_blob_bytes(d2_id, &d2).await.unwrap();
+        // seq 4: local snapshot d3
+        repo.put_blob_bytes(d3_id, &d3).await.unwrap();
+        // seq 5 (write) + seq 6 (delete tombstone of seq 1): local config overwrite
+        repo.put_blob_bytes(ObjectId::config(), b"cfg-v2").await.unwrap();
+
+        // local_only=true skips replicated d2 and displaced seq 1.
+        let (max_s, local_entries) = repo.list_seq_since(0, 100, true).unwrap();
+        assert_eq!(max_s, repo.max_seq().unwrap());
+        let local_kinds: Vec<ObjectKind> = local_entries.iter().map(|e| e.kind).collect();
+        assert_eq!(
+            local_kinds,
+            vec![ObjectKind::Data, ObjectKind::Snapshots, ObjectKind::Config]
+        );
+        assert_eq!(local_entries[0].sha256, d1_id.id);
+        assert_eq!(local_entries[1].sha256, d3_id.id);
+        assert_eq!(local_entries[2].origin, WriteOrigin::Local);
+
+        // local_only=false returns replicated d2 too.
+        let (_, all_entries) = repo.list_seq_since(0, 100, false).unwrap();
+        assert_eq!(all_entries.len(), 4);
+        assert_eq!(all_entries[1].origin, WriteOrigin::Replicated);
+        assert_eq!(all_entries[1].sha256, d2_id.id);
+
+        // Delete d1 -> pruned from list_seq_since; compaction preserves remaining seqs without new Local entries.
+        repo.delete_blob(&d1_id).await.unwrap();
+        let (_, after_del) = repo.list_seq_since(0, 100, true).unwrap();
+        assert_eq!(after_del.len(), 2);
+        let pre_compact_seqs: Vec<u64> = after_del.iter().map(|e| e.seq).collect();
+
+        repo.compact(
+            CompactOptions {
+                dead_ratio_threshold: 0.1,
+                min_reclaimable_bytes: 1,
+                seal_active_if_dirty: true,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let (_, after_compact) = repo.list_seq_since(0, 100, true).unwrap();
+        assert_eq!(
+            after_compact.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            pre_compact_seqs
+        );
+
+        // Downgrade META_SCHEMA_VERSION to 1 and reopen -> automatic TOC rebuild restores seq_index!
+        repo.index
+            .write_txn(true, |_, _, _, meta_tbl, _| {
+                meta_tbl
+                    .insert(crate::storage::redb_index::META_SCHEMA_VERSION, 1u32.to_le_bytes().as_slice())
+                    .map_err(|e| StorageError::Db(e.to_string()))?;
+                Ok(())
+            })
+            .unwrap();
+        repo.close().await.unwrap();
+
+        let reopened_idx = RedbIndex::open_or_rebuild(&repo_dir).unwrap();
+        assert!(reopened_idx.rebuilt);
+        let (_, rebuilt_entries) = reopened_idx.index.list_seq_since(0, 100, true).unwrap();
+        assert_eq!(rebuilt_entries.len(), 3); // d2, d3, config
+        assert!(rebuilt_entries.iter().any(|e| e.sha256 == d2_id.id));
+        assert!(rebuilt_entries.iter().any(|e| e.sha256 == d3_id.id));
+        assert!(rebuilt_entries.iter().any(|e| e.kind == ObjectKind::Config));
+        reopened_idx.index.close();
     }
 }

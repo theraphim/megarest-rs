@@ -12,6 +12,8 @@ use serde::Serialize;
 pub const MIN_PACK_TARGET_SIZE: u64 = 1024 * 1024; // 1 MiB
 pub const MAX_PACK_TARGET_SIZE: u64 = 1024 * 1024 * 1024 * 1024; // 1 TiB
 pub const DEFAULT_PACK_TARGET_SIZE: u64 = 1024 * 1024 * 1024; // 1 GiB
+pub const DEFAULT_MIN_FREE_BYTES: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB
+pub const DEFAULT_S3_STATS_REFRESH_INTERVAL: Duration = Duration::from_secs(300); // 5m
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DurabilityMode {
@@ -161,6 +163,8 @@ pub struct StorageConfig {
     pub repo_idle_timeout: Duration,
     pub max_open_repos: usize,
     pub trash_retention: Duration,
+    pub min_free_bytes: u64,
+    pub s3_stats_refresh_interval: Duration,
 }
 
 impl Default for StorageConfig {
@@ -183,6 +187,8 @@ impl Default for StorageConfig {
             repo_idle_timeout: Duration::from_secs(60),
             max_open_repos: 256,
             trash_retention: Duration::from_secs(720 * 3600),
+            min_free_bytes: DEFAULT_MIN_FREE_BYTES,
+            s3_stats_refresh_interval: DEFAULT_S3_STATS_REFRESH_INTERVAL,
         }
     }
 }
@@ -233,6 +239,7 @@ pub struct Config {
     pub tls_cert_file: Option<PathBuf>,
     pub tls_key_file: Option<PathBuf>,
     pub ui: UiConfig,
+    pub peer_enabled: bool,
     pub log_level: String,
 }
 
@@ -249,6 +256,7 @@ impl Default for Config {
             tls_cert_file: None,
             tls_key_file: None,
             ui: UiConfig::default(),
+            peer_enabled: false,
             log_level: "info".to_string(),
         }
     }
@@ -273,6 +281,8 @@ pub struct RedactedStorageConfig {
     pub repo_idle_timeout_secs: u64,
     pub max_open_repos: usize,
     pub trash_retention_secs: u64,
+    pub min_free_bytes: u64,
+    pub s3_stats_refresh_interval_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -301,6 +311,7 @@ pub struct RedactedConfigSummary {
     pub tls_cert_file: Option<String>,
     pub tls_key_file: Option<String>,
     pub ui: RedactedUiConfig,
+    pub peer_enabled: bool,
     pub log_level: String,
 }
 
@@ -461,6 +472,16 @@ impl Config {
             cfg.storage.trash_retention = parse_duration(v)?;
         }
 
+        if let Some(v) = get("MEGAREST_MIN_FREE_BYTES") {
+            cfg.storage.min_free_bytes = parse_bytes(v)?;
+        }
+
+        if let Some(v) = get("MEGAREST_S3_STATS_REFRESH_INTERVAL") {
+            cfg.storage.s3_stats_refresh_interval = parse_duration(v)?;
+        }
+
+        cfg.peer_enabled = parse_bool_opt(get("MEGAREST_PEER_ENABLED"), false)?;
+
         if let Some(v) = get("MEGAREST_LISTEN_HTTP") {
             cfg.listen_http = split_csv(v);
         }
@@ -553,6 +574,8 @@ impl Config {
                 repo_idle_timeout_secs: self.storage.repo_idle_timeout.as_secs(),
                 max_open_repos: self.storage.max_open_repos,
                 trash_retention_secs: self.storage.trash_retention.as_secs(),
+                min_free_bytes: self.storage.min_free_bytes,
+                s3_stats_refresh_interval_secs: self.storage.s3_stats_refresh_interval.as_secs(),
             },
             auth_config_file: self.auth_config_file.display().to_string(),
             auth_cache_ttl_secs: self.auth_cache_ttl.as_secs(),
@@ -591,6 +614,7 @@ impl Config {
                     .collect(),
                 slow_request_threshold_ms: self.ui.slow_request_threshold.as_millis() as u64,
             },
+            peer_enabled: self.peer_enabled,
             log_level: self.log_level.clone(),
         }
     }
@@ -780,6 +804,9 @@ mod tests {
         m.insert("MEGAREST_REPO_IDLE_TIMEOUT".into(), "90s".into());
         m.insert("MEGAREST_MAX_OPEN_REPOS".into(), "512".into());
         m.insert("MEGAREST_TRASH_RETENTION".into(), "14d".into());
+        m.insert("MEGAREST_MIN_FREE_BYTES".into(), "20GiB".into());
+        m.insert("MEGAREST_S3_STATS_REFRESH_INTERVAL".into(), "2m".into());
+        m.insert("MEGAREST_PEER_ENABLED".into(), "true".into());
         m.insert("MEGAREST_AUTH_CACHE_TTL".into(), "30s".into());
         m.insert("MEGAREST_UI_ENABLED".into(), "true".into());
         m.insert("MEGAREST_UI_ON_MAIN".into(), "false".into());
@@ -805,10 +832,16 @@ mod tests {
         assert_eq!(cfg.storage.repo_idle_timeout, Duration::from_secs(90));
         assert_eq!(cfg.storage.max_open_repos, 512);
         assert_eq!(cfg.storage.trash_retention, Duration::from_secs(14 * 86_400));
+        assert_eq!(cfg.storage.min_free_bytes, 20 * 1024 * 1024 * 1024);
+        assert_eq!(cfg.storage.s3_stats_refresh_interval, Duration::from_secs(120));
+        assert!(cfg.peer_enabled);
         assert_eq!(cfg.auth_cache_ttl, Duration::from_secs(30));
 
         let summary = cfg.redacted_summary();
         assert!(summary.ui.has_session_secret);
+        assert!(summary.peer_enabled);
+        assert_eq!(summary.storage.min_free_bytes, 20 * 1024 * 1024 * 1024);
+        assert_eq!(summary.storage.s3_stats_refresh_interval_secs, 120);
         let json = serde_json::to_string(&summary).unwrap();
         assert!(!json.contains("super-secret-session-key"));
     }

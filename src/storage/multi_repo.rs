@@ -7,10 +7,10 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use parking_lot::RwLock;
+use parking_lot::{Mutex as SyncMutex, RwLock};
 use tokio::sync::{Mutex, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -19,17 +19,20 @@ use uuid::Uuid;
 use crate::auth::{CompiledAuth, EffectiveBackend};
 use crate::cache::S3FifoCache;
 use crate::config::StorageConfig;
+use crate::telemetry;
 
-use super::fd_cache::{rename_noreplace, sync_dir, FdCache};
+use super::fd_cache::{rename_noreplace, statvfs, sync_dir, FdCache};
 use super::local_repo::{LocalRepo, LocalRepoConfig};
 use super::redb_index::RedbIndex;
-use super::s3_repo::{S3GroupClient, S3LocksStore};
+use super::s3_repo::S3GroupClient;
 use super::{
-    unix_now_nanos, unix_now_secs, validate_repo_or_group_name, CompactOptions, ObjectRepo,
-    RepoStats, StorageError, TrashEntry,
+    unix_now_nanos, unix_now_secs, validate_repo_or_group_name, CompactOptions, ObjectKind,
+    ObjectRepo, RepoStats, StorageError, TrashEntry,
 };
 
 const OPEN_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+pub const PRUNE_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
+const FREE_BYTES_CACHE_TTL: Duration = Duration::from_secs(1);
 
 struct RepoEntry {
     repo: Arc<LocalRepo>,
@@ -154,11 +157,13 @@ impl MultiRepo {
     }
 
     pub fn list_repos_with_stats(&self) -> Vec<(ObjectRepo, RepoStats)> {
-        self.stats
-            .read()
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()
+        let mut merged = self.stats.read().clone();
+        if let Ok(st) = self.inner.try_lock() {
+            for (k, entry) in &st.repos {
+                merged.insert(k.clone(), entry.repo.stats_snapshot());
+            }
+        }
+        merged.into_iter().collect()
     }
 
     pub fn get_cached_stats(&self, key: &ObjectRepo) -> Option<RepoStats> {
@@ -786,15 +791,17 @@ impl MultiRepo {
 }
 
 /// Top-level unified storage manager routing local groups via [`MultiRepo`] and S3 groups
-/// via [`S3GroupClient`], sharing [`FdCache`], [`S3FifoCache`], and `.s3-locks.redb`.
+/// via [`S3GroupClient`], sharing [`FdCache`] and [`S3FifoCache`].
 pub struct StorageManager {
     local: Arc<MultiRepo>,
-    s3_locks: Arc<S3LocksStore>,
     s3_groups: ArcSwap<HashMap<String, Arc<S3GroupClient>>>,
     storage_cfg: StorageConfig,
     cancel: CancellationToken,
+    fs_free_cache: SyncMutex<(Option<Instant>, u64)>,
+    fs_free_bytes_atomic: AtomicU64,
     warm_cancel: Mutex<Option<CancellationToken>>,
     warm_handles: Mutex<Vec<JoinHandle<()>>>,
+    bg_handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl StorageManager {
@@ -803,9 +810,9 @@ impl StorageManager {
         cancel: CancellationToken,
     ) -> Result<Self, StorageError> {
         fs::create_dir_all(&storage_cfg.base_path)?;
-        let s3_locks = Arc::new(S3LocksStore::open(
-            storage_cfg.base_path.join(".s3-locks.redb"),
-        )?);
+        let initial_free = statvfs(&storage_cfg.base_path)
+            .map(|d| d.available_bytes)
+            .unwrap_or(0);
         let local = Arc::new(MultiRepo::new(
             storage_cfg.base_path.clone(),
             storage_cfg.clone(),
@@ -813,12 +820,14 @@ impl StorageManager {
         ));
         Ok(Self {
             local,
-            s3_locks,
             s3_groups: ArcSwap::from_pointee(HashMap::new()),
             storage_cfg,
             cancel,
+            fs_free_cache: SyncMutex::new((Some(Instant::now()), initial_free)),
+            fs_free_bytes_atomic: AtomicU64::new(initial_free),
             warm_cancel: Mutex::new(None),
             warm_handles: Mutex::new(Vec::new()),
+            bg_handles: Mutex::new(Vec::new()),
         })
     }
 
@@ -835,11 +844,6 @@ impl StorageManager {
     #[inline]
     pub fn fd_cache(&self) -> &Arc<FdCache> {
         self.local.fd_cache()
-    }
-
-    #[inline]
-    pub fn s3_locks(&self) -> &Arc<S3LocksStore> {
-        &self.s3_locks
     }
 
     #[inline]
@@ -879,7 +883,6 @@ impl StorageManager {
                     let client = Arc::new(S3GroupClient::from_config(
                         group_name.clone(),
                         s3_cfg,
-                        Arc::clone(&self.s3_locks),
                         Arc::clone(self.cache()),
                         &self.storage_cfg,
                     )?);
@@ -954,8 +957,134 @@ impl StorageManager {
         *self.warm_handles.lock().await = handles;
     }
 
-    pub async fn spawn_background_tasks(&self) {
+    pub async fn spawn_background_tasks(self: &Arc<Self>) {
         self.local.spawn_background_tasks().await;
+
+        let mut bg = self.bg_handles.lock().await;
+
+        let mgr_fs = Arc::clone(self);
+        bg.push(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(10));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = mgr_fs.cancel.cancelled() => break,
+                    _ = interval.tick() => {
+                        let _ = mgr_fs.refresh_free_bytes_async(true).await;
+                    }
+                }
+            }
+        }));
+
+        let s3_interval = self.storage_cfg.s3_stats_refresh_interval;
+        if !s3_interval.is_zero() {
+            let mgr_s3 = Arc::clone(self);
+            bg.push(tokio::spawn(async move {
+                let start = tokio::time::Instant::now() + s3_interval;
+                let mut interval = tokio::time::interval_at(start, s3_interval);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = mgr_s3.cancel.cancelled() => break,
+                        _ = interval.tick() => {
+                            mgr_s3.rescan_all_s3().await;
+                        }
+                    }
+                }
+            }));
+        }
+    }
+
+    #[inline]
+    pub fn cached_free_bytes(&self) -> u64 {
+        self.fs_free_bytes_atomic.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn invalidate_free_bytes_cache(&self) {
+        self.fs_free_cache.lock().0 = None;
+    }
+
+    pub async fn refresh_free_bytes_async(&self, force: bool) -> Option<u64> {
+        if !force {
+            let g = self.fs_free_cache.lock();
+            if let (Some(ts), cached) = *g
+                && ts.elapsed() < FREE_BYTES_CACHE_TTL
+            {
+                return Some(cached);
+            }
+        }
+        let base = self.storage_cfg.base_path.clone();
+        match tokio::task::spawn_blocking(move || statvfs(&base)).await {
+            Ok(Ok(ds)) => {
+                self.fs_free_bytes_atomic
+                    .store(ds.available_bytes, Ordering::Relaxed);
+                *self.fs_free_cache.lock() = (Some(Instant::now()), ds.available_bytes);
+                Some(ds.available_bytes)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn group_logical_bytes(&self, group: &str) -> u64 {
+        self.all_repo_stats()
+            .into_iter()
+            .filter(|(rk, _, _)| rk.group == group && !rk.repo.starts_with('.'))
+            .map(|(_, st, _)| st.logical_bytes)
+            .fold(0u64, u64::saturating_add)
+    }
+
+    pub async fn check_upload_quota(
+        &self,
+        group: &str,
+        quota_bytes: Option<u64>,
+        is_s3: bool,
+        kind: ObjectKind,
+        upload_len: u64,
+    ) -> Result<(), StorageError> {
+        if kind == ObjectKind::Locks {
+            return Ok(());
+        }
+
+        let is_prune_meta = matches!(
+            kind,
+            ObjectKind::Config | ObjectKind::Keys | ObjectKind::Index | ObjectKind::Snapshots
+        );
+
+        if let Some(quota) = quota_bytes {
+            let used = self.group_logical_bytes(group);
+            let limit = if is_prune_meta {
+                quota.saturating_add(PRUNE_HEADROOM_BYTES)
+            } else {
+                quota
+            };
+            if used.saturating_add(upload_len) > limit {
+                telemetry::record_quota_rejection("group_quota");
+                return Err(StorageError::InsufficientStorage(format!(
+                    "group {group:?} logical quota exceeded ({used} + {upload_len} > {limit} bytes)"
+                )));
+            }
+        }
+
+        if !is_s3 && self.storage_cfg.min_free_bytes > 0 {
+            let avail = self
+                .refresh_free_bytes_async(false)
+                .await
+                .unwrap_or_else(|| self.cached_free_bytes());
+            let floor = if is_prune_meta {
+                self.storage_cfg.min_free_bytes / 4
+            } else {
+                self.storage_cfg.min_free_bytes
+            };
+            if avail.saturating_sub(upload_len) < floor {
+                telemetry::record_quota_rejection("min_free");
+                return Err(StorageError::InsufficientStorage(format!(
+                    "filesystem free space floor reached (available {avail}, upload {upload_len}, floor {floor} bytes)"
+                )));
+            }
+        }
+
+        Ok(())
     }
 
     /// Triggers bounded-concurrency rescan across all active S3 groups.
@@ -999,6 +1128,13 @@ impl StorageManager {
 
     pub async fn shutdown(&self) {
         self.cancel.cancel();
+        let bg_handles = {
+            let mut g = self.bg_handles.lock().await;
+            std::mem::take(&mut *g)
+        };
+        for h in bg_handles {
+            let _ = h.await;
+        }
         if let Some(wc) = self.warm_cancel.lock().await.take() {
             wc.cancel();
         }
@@ -1180,6 +1316,7 @@ mod tests {
             repo_idle_timeout: Duration::from_secs(60),
             max_open_repos: 2,
             trash_retention: Duration::from_secs(3600),
+            min_free_bytes: 0,
             ..StorageConfig::default()
         }
     }
@@ -1345,7 +1482,6 @@ mod tests {
             "s3grp".to_string(),
             "pfx".to_string(),
             mem,
-            Arc::clone(mgr.s3_locks()),
             Arc::clone(mgr.cache()),
             1024 * 1024,
             10 * 1024 * 1024,

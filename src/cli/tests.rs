@@ -399,6 +399,7 @@ impl CopyTestServer {
             base_path,
             pack_target_size: 1024 * 1024,
             group_commit_window: Duration::ZERO,
+            min_free_bytes: 0,
             ..StorageConfig::default()
         };
         let storage = Arc::new(StorageManager::open(storage_cfg, CancellationToken::new()).unwrap());

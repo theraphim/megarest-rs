@@ -1,11 +1,11 @@
-//! S3-compatible per-group backend powered by `object_store` (`aws` feature) and local
-//! `$MEGAREST_BASE_PATH/.s3-locks.redb` lock storage.
+//! S3-compatible per-group backend powered by `object_store` (`aws` feature) with
+//! S3-native lock objects (`{prefix}/{repo}/locks/{64hex}`).
 //!
 //! Preserves native restic S3 layout (`{prefix}/{repo}/config` and
 //! `{prefix}/{repo}/{kind}/{sha256}`), atomic non-overwrite checks (`PutMode::Create`),
 //! streaming multipart uploads that `abort()` on SHA-256 mismatch, fail-closed list error
-//! propagation, `S3FifoCache` caching of `<= 256 KiB` metadata/range slices, and bounded
-//! background repo stats warming.
+//! propagation, `S3FifoCache` caching of `<= 256 KiB` metadata/range slices (bypassed for
+//! `locks`), and bounded background repo stats warming.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -22,8 +22,7 @@ use object_store::path::Path as ObjectPath;
 use object_store::{
     Certificate, ClientOptions, GetOptions, GetRange, ObjectStore, PutMode, PutOptions, PutPayload,
 };
-use parking_lot::{Mutex, RwLock};
-use redb::{Database, Durability, ReadableTable, TableDefinition};
+use parking_lot::RwLock;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{Semaphore, mpsc};
@@ -38,7 +37,6 @@ use super::{
     VerifyReport, parse_hex_sha256, unix_now_secs, validate_repo_or_group_name,
 };
 
-const S3_LOCKS_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("s3_locks");
 const IO_BUF_BYTES: usize = 256 * 1024;
 const MULTIPART_PART_BYTES: usize = 8 * 1024 * 1024;
 
@@ -112,311 +110,6 @@ impl S3OpCounters {
     }
 }
 
-/// Shared local `redb` store for S3 repository locks (`$MEGAREST_BASE_PATH/.s3-locks.redb`),
-/// keyed by `[group]\0[repo]\0[sha256: 32B]`.
-pub struct S3LocksStore {
-    db: Database,
-    write_mu: Mutex<()>,
-}
-
-impl S3LocksStore {
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        let path = path.as_ref();
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        let db = Database::create(path).map_err(|e| StorageError::Db(e.to_string()))?;
-        {
-            let mut txn = db
-                .begin_write()
-                .map_err(|e| StorageError::Db(e.to_string()))?;
-            txn.set_durability(Durability::Immediate);
-            let _ = txn
-                .open_table(S3_LOCKS_TABLE)
-                .map_err(|e| StorageError::Db(e.to_string()))?;
-            txn.commit().map_err(|e| StorageError::Db(e.to_string()))?;
-        }
-        Ok(Self {
-            db,
-            write_mu: Mutex::new(()),
-        })
-    }
-
-    fn lock_key(group: &str, repo: &str, digest: &[u8; 32]) -> Vec<u8> {
-        let mut key = Vec::with_capacity(group.len() + repo.len() + 34);
-        key.extend_from_slice(group.as_bytes());
-        key.push(0);
-        key.extend_from_slice(repo.as_bytes());
-        key.push(0);
-        key.extend_from_slice(digest);
-        key
-    }
-
-    fn repo_prefix_bounds(group: &str, repo: &str) -> (Vec<u8>, Vec<u8>) {
-        let mut start = Vec::with_capacity(group.len() + repo.len() + 2);
-        start.extend_from_slice(group.as_bytes());
-        start.push(0);
-        start.extend_from_slice(repo.as_bytes());
-        start.push(0);
-
-        let mut end = start.clone();
-        if let Some(last) = end.last_mut() {
-            *last = 1;
-        }
-        (start, end)
-    }
-
-    pub fn put_lock_sync(
-        &self,
-        group: &str,
-        repo: &str,
-        digest: [u8; 32],
-        data: &[u8],
-    ) -> Result<(), StorageError> {
-        let _wg = self.write_mu.lock();
-        let key = Self::lock_key(group, repo, &digest);
-        let mut txn = self
-            .db
-            .begin_write()
-            .map_err(|e| StorageError::Db(e.to_string()))?;
-        txn.set_durability(Durability::Immediate);
-        {
-            let mut tbl = txn
-                .open_table(S3_LOCKS_TABLE)
-                .map_err(|e| StorageError::Db(e.to_string()))?;
-            if tbl
-                .get(key.as_slice())
-                .map_err(|e| StorageError::Db(e.to_string()))?
-                .is_some()
-            {
-                return Err(StorageError::AlreadyExists(format!(
-                    "lock {}",
-                    hex::encode(digest)
-                )));
-            }
-            tbl.insert(key.as_slice(), data)
-                .map_err(|e| StorageError::Db(e.to_string()))?;
-        }
-        txn.commit().map_err(|e| StorageError::Db(e.to_string()))?;
-        Ok(())
-    }
-
-    pub fn get_lock_sync(
-        &self,
-        group: &str,
-        repo: &str,
-        digest: [u8; 32],
-    ) -> Result<Option<Vec<u8>>, StorageError> {
-        let key = Self::lock_key(group, repo, &digest);
-        let txn = self
-            .db
-            .begin_read()
-            .map_err(|e| StorageError::Db(e.to_string()))?;
-        let tbl = txn
-            .open_table(S3_LOCKS_TABLE)
-            .map_err(|e| StorageError::Db(e.to_string()))?;
-        let val = tbl
-            .get(key.as_slice())
-            .map_err(|e| StorageError::Db(e.to_string()))?
-            .map(|g| g.value().to_vec());
-        Ok(val)
-    }
-
-    pub fn head_lock_sync(
-        &self,
-        group: &str,
-        repo: &str,
-        digest: [u8; 32],
-    ) -> Result<Option<u64>, StorageError> {
-        let key = Self::lock_key(group, repo, &digest);
-        let txn = self
-            .db
-            .begin_read()
-            .map_err(|e| StorageError::Db(e.to_string()))?;
-        let tbl = txn
-            .open_table(S3_LOCKS_TABLE)
-            .map_err(|e| StorageError::Db(e.to_string()))?;
-        let val = tbl
-            .get(key.as_slice())
-            .map_err(|e| StorageError::Db(e.to_string()))?
-            .map(|g| g.value().len() as u64);
-        Ok(val)
-    }
-
-    pub fn list_locks_sync(&self, group: &str, repo: &str) -> Result<Vec<BlobEntry>, StorageError> {
-        let (start, end) = Self::repo_prefix_bounds(group, repo);
-        let prefix_len = start.len();
-        let txn = self
-            .db
-            .begin_read()
-            .map_err(|e| StorageError::Db(e.to_string()))?;
-        let tbl = txn
-            .open_table(S3_LOCKS_TABLE)
-            .map_err(|e| StorageError::Db(e.to_string()))?;
-        let mut out = Vec::new();
-        for item in tbl
-            .range(start.as_slice()..end.as_slice())
-            .map_err(|e| StorageError::Db(e.to_string()))?
-        {
-            let (k, v) = item.map_err(|e| StorageError::Db(e.to_string()))?;
-            let kb = k.value();
-            if kb.len() == prefix_len + 32 && kb.starts_with(&start) {
-                out.push(BlobEntry {
-                    name: hex::encode(&kb[prefix_len..]),
-                    size: v.value().len() as u64,
-                });
-            }
-        }
-        Ok(out)
-    }
-
-    pub fn list_locks_raw_sync(
-        &self,
-        group: &str,
-        repo: &str,
-    ) -> Result<Vec<([u8; 32], Vec<u8>)>, StorageError> {
-        let (start, end) = Self::repo_prefix_bounds(group, repo);
-        let prefix_len = start.len();
-        let txn = self
-            .db
-            .begin_read()
-            .map_err(|e| StorageError::Db(e.to_string()))?;
-        let tbl = txn
-            .open_table(S3_LOCKS_TABLE)
-            .map_err(|e| StorageError::Db(e.to_string()))?;
-        let mut out = Vec::new();
-        for item in tbl
-            .range(start.as_slice()..end.as_slice())
-            .map_err(|e| StorageError::Db(e.to_string()))?
-        {
-            let (k, v) = item.map_err(|e| StorageError::Db(e.to_string()))?;
-            let kb = k.value();
-            if kb.len() == prefix_len + 32 && kb.starts_with(&start) {
-                let mut d = [0u8; 32];
-                d.copy_from_slice(&kb[prefix_len..]);
-                out.push((d, v.value().to_vec()));
-            }
-        }
-        Ok(out)
-    }
-
-    pub fn delete_lock_sync(
-        &self,
-        group: &str,
-        repo: &str,
-        digest: [u8; 32],
-    ) -> Result<(), StorageError> {
-        let _wg = self.write_mu.lock();
-        let key = Self::lock_key(group, repo, &digest);
-        let mut txn = self
-            .db
-            .begin_write()
-            .map_err(|e| StorageError::Db(e.to_string()))?;
-        txn.set_durability(Durability::Immediate);
-        {
-            let mut tbl = txn
-                .open_table(S3_LOCKS_TABLE)
-                .map_err(|e| StorageError::Db(e.to_string()))?;
-            let removed = tbl
-                .remove(key.as_slice())
-                .map_err(|e| StorageError::Db(e.to_string()))?;
-            if removed.is_none() {
-                return Err(StorageError::NotFound(format!(
-                    "lock {}",
-                    hex::encode(digest)
-                )));
-            }
-        }
-        txn.commit().map_err(|e| StorageError::Db(e.to_string()))?;
-        Ok(())
-    }
-
-    pub async fn put_lock(
-        self: &Arc<Self>,
-        group: &str,
-        repo: &str,
-        digest: [u8; 32],
-        data: Vec<u8>,
-    ) -> Result<(), StorageError> {
-        let me = Arc::clone(self);
-        let g = group.to_string();
-        let r = repo.to_string();
-        tokio::task::spawn_blocking(move || me.put_lock_sync(&g, &r, digest, &data))
-            .await
-            .map_err(|e| StorageError::Other(format!("s3 lock put panicked: {e}")))?
-    }
-
-    pub async fn get_lock(
-        self: &Arc<Self>,
-        group: &str,
-        repo: &str,
-        digest: [u8; 32],
-    ) -> Result<Option<Vec<u8>>, StorageError> {
-        let me = Arc::clone(self);
-        let g = group.to_string();
-        let r = repo.to_string();
-        tokio::task::spawn_blocking(move || me.get_lock_sync(&g, &r, digest))
-            .await
-            .map_err(|e| StorageError::Other(format!("s3 lock get panicked: {e}")))?
-    }
-
-    pub async fn head_lock(
-        self: &Arc<Self>,
-        group: &str,
-        repo: &str,
-        digest: [u8; 32],
-    ) -> Result<Option<u64>, StorageError> {
-        let me = Arc::clone(self);
-        let g = group.to_string();
-        let r = repo.to_string();
-        tokio::task::spawn_blocking(move || me.head_lock_sync(&g, &r, digest))
-            .await
-            .map_err(|e| StorageError::Other(format!("s3 lock head panicked: {e}")))?
-    }
-
-    pub async fn list_locks(
-        self: &Arc<Self>,
-        group: &str,
-        repo: &str,
-    ) -> Result<Vec<BlobEntry>, StorageError> {
-        let me = Arc::clone(self);
-        let g = group.to_string();
-        let r = repo.to_string();
-        tokio::task::spawn_blocking(move || me.list_locks_sync(&g, &r))
-            .await
-            .map_err(|e| StorageError::Other(format!("s3 lock list panicked: {e}")))?
-    }
-
-    pub async fn list_locks_raw(
-        self: &Arc<Self>,
-        group: &str,
-        repo: &str,
-    ) -> Result<Vec<([u8; 32], Vec<u8>)>, StorageError> {
-        let me = Arc::clone(self);
-        let g = group.to_string();
-        let r = repo.to_string();
-        tokio::task::spawn_blocking(move || me.list_locks_raw_sync(&g, &r))
-            .await
-            .map_err(|e| StorageError::Other(format!("s3 lock list panicked: {e}")))?
-    }
-
-    pub async fn delete_lock(
-        self: &Arc<Self>,
-        group: &str,
-        repo: &str,
-        digest: [u8; 32],
-    ) -> Result<(), StorageError> {
-        let me = Arc::clone(self);
-        let g = group.to_string();
-        let r = repo.to_string();
-        tokio::task::spawn_blocking(move || me.delete_lock_sync(&g, &r, digest))
-            .await
-            .map_err(|e| StorageError::Other(format!("s3 lock delete panicked: {e}")))?
-    }
-}
-
 /// Streaming response from an S3 object or range read.
 pub struct S3GetStream {
     pub total_size: u64,
@@ -437,7 +130,6 @@ pub struct S3GroupClient {
     group: String,
     prefix: String,
     store: Arc<dyn ObjectStore>,
-    locks: Arc<S3LocksStore>,
     cache: Arc<S3FifoCache>,
     stage_mem_limit: u64,
     max_upload_size: u64,
@@ -449,7 +141,6 @@ impl S3GroupClient {
     pub fn from_config(
         group: String,
         cfg: &EffectiveS3Config,
-        locks: Arc<S3LocksStore>,
         cache: Arc<S3FifoCache>,
         storage_cfg: &StorageConfig,
     ) -> Result<Self, StorageError> {
@@ -498,7 +189,6 @@ impl S3GroupClient {
             group,
             cfg.prefix.clone(),
             Arc::new(s3),
-            locks,
             cache,
             storage_cfg.stage_mem_limit,
             storage_cfg.max_upload_size,
@@ -509,7 +199,6 @@ impl S3GroupClient {
         group: String,
         prefix: String,
         store: Arc<dyn ObjectStore>,
-        locks: Arc<S3LocksStore>,
         cache: Arc<S3FifoCache>,
         stage_mem_limit: u64,
         max_upload_size: u64,
@@ -518,7 +207,6 @@ impl S3GroupClient {
             group,
             prefix: prefix.trim_matches('/').to_string(),
             store,
-            locks,
             cache,
             stage_mem_limit: stage_mem_limit.max(IO_BUF_BYTES as u64),
             max_upload_size,
@@ -556,11 +244,6 @@ impl S3GroupClient {
         let base = self.repo_prefix_str(repo);
         let raw = match id.kind {
             ObjectKind::Config => format!("{base}/config"),
-            ObjectKind::Locks => {
-                return Err(StorageError::InvalidInput(
-                    "locks do not map to S3 paths".to_string(),
-                ));
-            }
             kind => {
                 let digest = id.id.ok_or_else(|| {
                     StorageError::InvalidInput(format!("{kind:?} missing SHA-256 id"))
@@ -581,17 +264,6 @@ impl S3GroupClient {
     }
 
     pub async fn head_blob(&self, repo: &str, id: &ObjectId) -> Result<u64, StorageError> {
-        if id.kind == ObjectKind::Locks {
-            let digest = id
-                .id
-                .ok_or_else(|| StorageError::InvalidInput("lock missing SHA-256 id".to_string()))?;
-            return self
-                .locks
-                .head_lock(&self.group, repo, digest)
-                .await?
-                .ok_or_else(|| StorageError::NotFound(format!("lock {}", hex::encode(digest))));
-        }
-
         let path = self.object_path(repo, id)?;
         match self.store.head(&path).await {
             Ok(meta) => {
@@ -611,48 +283,14 @@ impl S3GroupClient {
 
     /// Opens an object or byte range (`start..end`), serving bounded `<= 256 KiB` slices
     /// (and un-ranged small objects `<= 256 KiB`) from `S3FifoCache` while streaming larger
-    /// downloads directly from `object_store`.
+    /// downloads directly from `object_store`. Always bypasses cache for `ObjectKind::Locks`.
     pub async fn open_get(
         &self,
         repo: &str,
         id: &ObjectId,
         range: Option<Range<u64>>,
     ) -> Result<S3GetStream, StorageError> {
-        if id.kind == ObjectKind::Locks {
-            let digest = id
-                .id
-                .ok_or_else(|| StorageError::InvalidInput("lock missing SHA-256 id".to_string()))?;
-            let data = self
-                .locks
-                .get_lock(&self.group, repo, digest)
-                .await?
-                .ok_or_else(|| StorageError::NotFound(format!("lock {}", hex::encode(digest))))?;
-            let total_size = data.len() as u64;
-            let (start, end) = match range {
-                Some(r) => {
-                    if r.start > r.end || r.end > total_size {
-                        return Err(StorageError::InvalidInput(
-                            "lock range out of bounds".to_string(),
-                        ));
-                    }
-                    (r.start, r.end)
-                }
-                None => (0, total_size),
-            };
-            let len = end - start;
-            let (tx, rx) = mpsc::channel(2);
-            if len > 0 {
-                let slice = Bytes::copy_from_slice(&data[start as usize..end as usize]);
-                let _ = tx.send(Ok(slice)).await;
-            }
-            return Ok(S3GetStream {
-                total_size,
-                start,
-                len,
-                rx,
-            });
-        }
-
+        let cacheable = self.cache.enabled() && id.kind != ObjectKind::Locks;
         let rk = Arc::new(self.repo_key(repo));
         let sha_or_zero = id.id.unwrap_or([0u8; 32]);
 
@@ -660,7 +298,7 @@ impl S3GroupClient {
             None => {
                 let full_key =
                     CacheKey::s3_slice(Arc::clone(&rk), id.kind, sha_or_zero, 0, u32::MAX);
-                if self.cache.enabled()
+                if cacheable
                     && let Some((cached, _)) = self.cache.get(&full_key)
                 {
                     let total_size = cached.len() as u64;
@@ -680,7 +318,7 @@ impl S3GroupClient {
                 let res = self.get_opts_raw(&path, None).await?;
                 let total_size = res.meta.size;
 
-                if self.cache.enabled() && total_size <= CACHE_MAX_RANGE_BYTES {
+                if cacheable && total_size <= CACHE_MAX_RANGE_BYTES {
                     let bytes = res
                         .bytes()
                         .await
@@ -727,7 +365,7 @@ impl S3GroupClient {
                     });
                 }
 
-                let slice_key = if self.cache.enabled() && len <= CACHE_MAX_RANGE_BYTES {
+                let slice_key = if cacheable && len <= CACHE_MAX_RANGE_BYTES {
                     Some(CacheKey::s3_slice(
                         Arc::clone(&rk),
                         id.kind,
@@ -858,31 +496,6 @@ impl S3GroupClient {
             && len > self.max_upload_size
         {
             return Err(StorageError::PayloadTooLarge(len));
-        }
-
-        if id.kind == ObjectKind::Locks {
-            let digest = id
-                .id
-                .ok_or_else(|| StorageError::InvalidInput("lock missing SHA-256 id".to_string()))?;
-            if self.locks.head_lock(&self.group, repo, digest).await?.is_some() {
-                return Err(StorageError::AlreadyExists(format!(
-                    "lock {}",
-                    hex::encode(digest)
-                )));
-            }
-            let (data, total_len, actual_sha) =
-                read_bounded_and_hash(&mut reader, self.max_upload_size).await?;
-            if actual_sha != digest {
-                return Err(StorageError::ChecksumMismatch);
-            }
-            if let Some(len) = expected_len
-                && total_len != len
-            {
-                return Err(StorageError::InvalidInput(format!(
-                    "Content-Length {len} does not match read body length {total_len}"
-                )));
-            }
-            return self.locks.put_lock(&self.group, repo, digest, data).await;
         }
 
         let path = self.object_path(repo, &id)?;
@@ -1087,9 +700,6 @@ impl S3GroupClient {
                 "config does not support listing".to_string(),
             ));
         }
-        if kind == ObjectKind::Locks {
-            return self.locks.list_locks(&self.group, repo).await;
-        }
 
         let expected_prefix = format!("{}/{}/", self.repo_prefix_str(repo), kind.as_str());
         let list_prefix = ObjectPath::parse(format!("{}/{}", self.repo_prefix_str(repo), kind.as_str()))
@@ -1121,13 +731,6 @@ impl S3GroupClient {
 
     pub async fn delete_blob(&self, repo: &str, id: &ObjectId) -> Result<u64, StorageError> {
         validate_repo_or_group_name(repo).map_err(StorageError::InvalidInput)?;
-        if id.kind == ObjectKind::Locks {
-            let digest = id
-                .id
-                .ok_or_else(|| StorageError::InvalidInput("lock missing SHA-256 id".to_string()))?;
-            self.locks.delete_lock(&self.group, repo, digest).await?;
-            return Ok(0);
-        }
 
         let path = self.object_path(repo, id)?;
         let size = match self.store.head(&path).await {
@@ -1168,8 +771,8 @@ impl S3GroupClient {
         Ok(size)
     }
 
-    /// Streams every object in an S3 repository directly from S3 (bypassing `S3FifoCache`)
-    /// and verifies SHA-256 digests against their object IDs, plus local locks in `.s3-locks.redb`.
+    /// Streams every object (including `locks`) in an S3 repository directly from S3
+    /// (bypassing `S3FifoCache`) and verifies SHA-256 digests against their object IDs.
     pub async fn verify_repo(
         &self,
         repo: &str,
@@ -1191,6 +794,7 @@ impl S3GroupClient {
 
         for kind in [
             ObjectKind::Keys,
+            ObjectKind::Locks,
             ObjectKind::Snapshots,
             ObjectKind::Index,
             ObjectKind::Data,
@@ -1207,8 +811,7 @@ impl S3GroupClient {
             }
         }
 
-        let locks = self.locks.list_locks_raw(&self.group, repo).await?;
-        let objects_total = (to_check.len() + locks.len()) as u64;
+        let objects_total = to_check.len() as u64;
         let mut done = 0u64;
 
         for (id, expected_size) in to_check {
@@ -1241,33 +844,12 @@ impl S3GroupClient {
                     hex::encode(actual_sha)
                 ));
             } else {
-                report.blobs_verified += 1;
+                if id.kind == ObjectKind::Locks {
+                    report.locks_verified += 1;
+                } else {
+                    report.blobs_verified += 1;
+                }
                 report.bytes_verified += actual_len;
-            }
-            done += 1;
-            if let Some(cb) = progress.as_mut() {
-                cb(VerifyProgress {
-                    objects_done: done,
-                    objects_total,
-                    bytes_verified: report.bytes_verified,
-                    corrupt_count: report.corrupt_items.len() as u64,
-                });
-            }
-        }
-
-        for (digest, data) in locks {
-            if cancel.is_cancelled() {
-                return Err(StorageError::Cancelled);
-            }
-            let actual_sha: [u8; 32] = Sha256::digest(&data).into();
-            if actual_sha != digest {
-                report.corrupt_items.push(format!(
-                    "locks/{}: SHA-256 mismatch",
-                    hex::encode(digest)
-                ));
-            } else {
-                report.locks_verified += 1;
-                report.bytes_verified += data.len() as u64;
             }
             done += 1;
             if let Some(cb) = progress.as_mut() {
@@ -1297,7 +879,7 @@ impl S3GroupClient {
     }
 
     pub async fn lock_count(&self, repo: &str) -> Result<usize, StorageError> {
-        Ok(self.locks.list_locks(&self.group, repo).await?.len())
+        Ok(self.list_blobs(repo, ObjectKind::Locks).await?.len())
     }
 
     pub fn needs_rescan(&self, repo: &str, max_age: Duration) -> bool {
@@ -1314,6 +896,9 @@ impl S3GroupClient {
     }
 
     fn record_put_stats(&self, rk: ObjectRepo, kind: ObjectKind, size: u64) {
+        if kind == ObjectKind::Locks {
+            return;
+        }
         let now = unix_now_secs();
         let mut g = self.stats.write();
         let entry = g.entry(rk).or_default();
@@ -1330,6 +915,9 @@ impl S3GroupClient {
     }
 
     fn record_delete_stats(&self, rk: ObjectRepo, kind: ObjectKind, size: u64) {
+        if kind == ObjectKind::Locks {
+            return;
+        }
         let now = unix_now_secs();
         let mut g = self.stats.write();
         if let Some(entry) = g.get_mut(&rk) {
@@ -1543,32 +1131,6 @@ fn stream_get_result(
     rx
 }
 
-async fn read_bounded_and_hash<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    max_len: u64,
-) -> Result<(Vec<u8>, u64, [u8; 32]), StorageError> {
-    let mut out = Vec::new();
-    let mut buf = vec![0u8; IO_BUF_BYTES.min(64 * 1024)];
-    let mut hasher = Sha256::new();
-    loop {
-        let n = reader.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        let next = (out.len() as u64)
-            .checked_add(n as u64)
-            .ok_or_else(|| StorageError::PayloadTooLarge(u64::MAX))?;
-        if next > max_len {
-            return Err(StorageError::PayloadTooLarge(next));
-        }
-        let slice = &buf[..n];
-        hasher.update(slice);
-        out.extend_from_slice(slice);
-    }
-    let len = out.len() as u64;
-    Ok((out, len, hasher.finalize().into()))
-}
-
 fn parse_pem_certificates(pem_bytes: &[u8], path: &Path) -> Result<Vec<Certificate>, StorageError> {
     let text = std::str::from_utf8(pem_bytes).map_err(|_| {
         StorageError::InvalidInput(format!("s3_ca_file {} is not valid UTF-8 PEM", path.display()))
@@ -1616,71 +1178,100 @@ mod tests {
     fn make_test_client(
         store: Arc<dyn ObjectStore>,
         stage_mem_limit: u64,
-    ) -> (tempfile::TempDir, Arc<S3FifoCache>, S3GroupClient) {
-        let dir = tempfile::tempdir().unwrap();
-        let locks = Arc::new(S3LocksStore::open(dir.path().join(".s3-locks.redb")).unwrap());
+    ) -> (Arc<S3FifoCache>, S3GroupClient) {
         let cache = Arc::new(S3FifoCache::new(4 * 1024 * 1024));
         let client = S3GroupClient::from_store(
             "s3grp".to_string(),
             "/archive/prod/".to_string(),
             store,
-            locks,
             Arc::clone(&cache),
             stage_mem_limit,
             100 * 1024 * 1024,
         );
-        (dir, cache, client)
+        (cache, client)
     }
 
     #[tokio::test]
-    async fn s3_locks_store_crud_and_persistence() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join(".s3-locks.redb");
+    async fn s3_native_locks_shared_across_frontends_bypass_cache_and_stats() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let (cache_a, frontend_a) = make_test_client(Arc::clone(&store), 1024 * 1024);
+        let (cache_b, frontend_b) = make_test_client(Arc::clone(&store), 1024 * 1024);
+
         let payload = b"lock payload";
         let digest: [u8; 32] = Sha256::digest(payload).into();
+        let lock_id = ObjectId::with_digest(ObjectKind::Locks, digest).unwrap();
 
-        {
-            let store = Arc::new(S3LocksStore::open(&db_path).unwrap());
-            store
-                .put_lock("grp", "repo1", digest, payload.to_vec())
-                .await
-                .unwrap();
-            store
-                .put_lock("grp", "repo1-extra", digest, b"other".to_vec())
-                .await
-                .unwrap();
-            assert!(matches!(
-                store
-                    .put_lock("grp", "repo1", digest, payload.to_vec())
-                    .await,
-                Err(StorageError::AlreadyExists(_))
-            ));
-            assert_eq!(
-                store.head_lock("grp", "repo1", digest).await.unwrap(),
-                Some(payload.len() as u64)
-            );
-            assert_eq!(
-                store
-                    .get_lock("grp", "repo1", digest)
-                    .await
-                    .unwrap()
-                    .as_deref(),
-                Some(&payload[..])
-            );
-            let list = store.list_locks("grp", "repo1").await.unwrap();
-            assert_eq!(list.len(), 1);
-            assert_eq!(list[0].name, hex::encode(digest));
-        }
+        frontend_a
+            .put_blob_bytes("repo1", lock_id, payload)
+            .await
+            .unwrap();
+        let other_payload = b"other lock";
+        let other_digest: [u8; 32] = Sha256::digest(other_payload).into();
+        let other_lock_id = ObjectId::with_digest(ObjectKind::Locks, other_digest).unwrap();
+        frontend_a
+            .put_blob_bytes("repo1-extra", other_lock_id, other_payload)
+            .await
+            .unwrap();
 
-        // Reopen persists and delete returns NotFound if deleted twice.
-        let reopened = Arc::new(S3LocksStore::open(&db_path).unwrap());
-        assert_eq!(
-            reopened.list_locks("grp", "repo1").await.unwrap().len(),
-            1
-        );
-        reopened.delete_lock("grp", "repo1", digest).await.unwrap();
+        // Second frontend sees the lock immediately and collides with PutMode::Create -> AlreadyExists.
         assert!(matches!(
-            reopened.delete_lock("grp", "repo1", digest).await,
+            frontend_b.put_blob_bytes("repo1", lock_id, payload).await,
+            Err(StorageError::AlreadyExists(_))
+        ));
+        assert_eq!(
+            frontend_b.head_blob("repo1", &lock_id).await.unwrap(),
+            payload.len() as u64
+        );
+        assert_eq!(
+            frontend_b
+                .read_blob_range("repo1", &lock_id, None)
+                .await
+                .unwrap()
+                .as_ref(),
+            payload
+        );
+        // Reads of locks MUST bypass S3FifoCache so stale locks never linger across frontends.
+        assert_eq!(cache_a.detailed_stats().small_bytes, 0);
+        assert_eq!(cache_b.detailed_stats().small_bytes, 0);
+
+        let list = frontend_b.list_blobs("repo1", ObjectKind::Locks).await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, hex::encode(digest));
+        assert_eq!(frontend_b.lock_count("repo1").await.unwrap(), 1);
+
+        // Locks must not inflate logical_bytes.
+        frontend_b
+            .warm_group_stats(CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            frontend_b
+                .get_cached_stats("repo1")
+                .is_none_or(|s| s.logical_bytes == 0)
+        );
+        assert!(
+            frontend_a
+                .get_cached_stats("repo1")
+                .is_none_or(|s| s.logical_bytes == 0)
+        );
+
+        // Verify counts locks_verified cleanly.
+        let rep = frontend_b
+            .verify_repo("repo1", CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(rep.locks_verified, 1);
+        assert_eq!(rep.blobs_verified, 0);
+        assert_eq!(rep.corrupt_count(), 0);
+
+        // Delete from frontend_b -> frontend_a immediately observes NotFound on second delete.
+        frontend_b.delete_blob("repo1", &lock_id).await.unwrap();
+        assert!(matches!(
+            frontend_a.delete_blob("repo1", &lock_id).await,
+            Err(StorageError::NotFound(_))
+        ));
+        assert!(matches!(
+            frontend_a.head_blob("repo1", &lock_id).await,
             Err(StorageError::NotFound(_))
         ));
     }
@@ -1688,7 +1279,7 @@ mod tests {
     #[tokio::test]
     async fn s3_inmemory_crud_range_cache_and_stats() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let (_dir, cache, client) = make_test_client(store, 1024 * 1024);
+        let (cache, client) = make_test_client(store, 1024 * 1024);
 
         client.create_repo("host01").unwrap();
         assert_eq!(
@@ -1983,7 +1574,7 @@ mod tests {
             multipart_aborted: Arc::clone(&aborted),
         });
         // Small stage_mem_limit so 600 KiB upload hits multipart path in fast unit test!
-        let (_dir, _cache, client) = make_test_client(mock.clone(), 256 * 1024);
+        let (_cache, client) = make_test_client(mock.clone(), 256 * 1024);
 
         let payload = vec![0x33u8; 600 * 1024];
         let real_sha: [u8; 32] = Sha256::digest(&payload).into();

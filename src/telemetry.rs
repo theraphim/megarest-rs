@@ -3,7 +3,7 @@
 //! `render_metrics()` strictly reads atomic counters and cached in-memory `RepoStats`
 //! snapshots — zero S3 network listings and zero filesystem walks ever execute on `/metrics`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -79,7 +79,27 @@ fn describe_all_metrics() {
         "megarest_auth_cache_total",
         "Credential cache outcomes by result"
     );
+    metrics::describe_counter!(
+        "megarest_auth_token_requests_total",
+        "Capability token authentication attempts by result"
+    );
     metrics::describe_counter!("megarest_ui_logins_total", "Admin UI login attempts by result");
+    metrics::describe_gauge!(
+        "megarest_group_quota_bytes",
+        "Configured logical quota ceiling per group in bytes (0 if unlimited)"
+    );
+    metrics::describe_gauge!(
+        "megarest_group_logical_bytes",
+        "Total logical live blob bytes per group across repositories"
+    );
+    metrics::describe_gauge!(
+        "megarest_fs_free_bytes",
+        "Cached local storage filesystem available bytes"
+    );
+    metrics::describe_counter!(
+        "megarest_quota_rejections_total",
+        "Upload quota and free-space rejections by reason"
+    );
 
     metrics::describe_gauge!(
         "megarest_repo_disk_bytes",
@@ -216,10 +236,15 @@ pub fn render_metrics() -> String {
 pub fn refresh_storage_metrics(storage: &StorageManager, auth: &AuthStore) {
     let _ = init_prometheus();
     let d = deltas();
+    let mut group_logical: BTreeMap<String, u64> = BTreeMap::new();
 
     for (rk, st, _is_s3) in storage.all_repo_stats() {
         let g = rk.group;
         let r = rk.repo;
+        if !r.starts_with('.') {
+            let entry = group_logical.entry(g.clone()).or_insert(0);
+            *entry = entry.saturating_add(st.logical_bytes);
+        }
         metrics::gauge!("megarest_repo_disk_bytes", "group" => g.clone(), "repo" => r.clone())
             .set(st.allocated_bytes as f64);
         metrics::gauge!("megarest_repo_apparent_bytes", "group" => g.clone(), "repo" => r.clone())
@@ -255,6 +280,20 @@ pub fn refresh_storage_metrics(storage: &StorageManager, auth: &AuthStore) {
         )
         .set(if st.compaction_in_progress { 1.0 } else { 0.0 });
     }
+
+    let auth_snap = auth.snapshot();
+    for (gname, gcfg) in &auth_snap.groups {
+        let logical = group_logical.remove(gname).unwrap_or(0);
+        metrics::gauge!("megarest_group_quota_bytes", "group" => gname.clone())
+            .set(gcfg.quota_bytes.unwrap_or(0) as f64);
+        metrics::gauge!("megarest_group_logical_bytes", "group" => gname.clone())
+            .set(logical as f64);
+    }
+    for (gname, logical) in group_logical {
+        metrics::gauge!("megarest_group_quota_bytes", "group" => gname.clone()).set(0.0);
+        metrics::gauge!("megarest_group_logical_bytes", "group" => gname).set(logical as f64);
+    }
+    metrics::gauge!("megarest_fs_free_bytes").set(storage.cached_free_bytes() as f64);
 
     let cstats = storage.cache().detailed_stats();
     metrics::gauge!("megarest_cache_bytes", "queue" => "small").set(cstats.small_bytes as f64);
@@ -381,4 +420,14 @@ pub fn record_compaction_reclaimed(bytes: u64) {
 pub fn record_reindex(trigger: &'static str) {
     let _ = init_prometheus();
     metrics::counter!("megarest_reindex_total", "trigger" => trigger).increment(1);
+}
+
+pub fn record_auth_token_request(result: &'static str) {
+    let _ = init_prometheus();
+    metrics::counter!("megarest_auth_token_requests_total", "result" => result).increment(1);
+}
+
+pub fn record_quota_rejection(reason: &'static str) {
+    let _ = init_prometheus();
+    metrics::counter!("megarest_quota_rejections_total", "reason" => reason).increment(1);
 }

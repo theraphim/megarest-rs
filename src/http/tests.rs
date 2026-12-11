@@ -37,65 +37,74 @@ struct TestServer {
     health_shut_tx: watch::Sender<bool>,
     conn_shut_tx: watch::Sender<bool>,
     storage: Arc<StorageManager>,
+    http_tel: Arc<HttpTelemetry>,
     _dir: tempfile::TempDir,
 }
 
 impl TestServer {
     async fn start() -> Self {
+        let admin_hash = bcrypt::hash("admin-pass", 4).unwrap();
+        let writer_hash = bcrypt::hash("write-pass", 4).unwrap();
+        let toml_text = format!(
+            "[[users]]\nname = \"admin\"\npassword_hash = \"{admin_hash}\"\ncan_delete = true\ncan_delete_repo = true\n\n\
+             [[users]]\nname = \"writer\"\npassword_hash = \"{writer_hash}\"\ncan_delete = false\ncan_delete_repo = false\n\n\
+             [groups.localgrp]\nbackend = \"local\"\n\n\
+             [groups.s3grp]\nbackend = \"local\"\n"
+        );
+        Self::start_with_config(&toml_text, 0, Some("s3grp")).await
+    }
+
+    async fn start_with_config(
+        toml_text: &str,
+        min_free_bytes: u64,
+        s3_flip_group: Option<&str>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let base_path = dir.path().join("data");
         std::fs::create_dir_all(&base_path).unwrap();
         let cfg_path = dir.path().join("config.toml");
-
-        let admin_hash = bcrypt::hash("admin-pass", 4).unwrap();
-        let writer_hash = bcrypt::hash("write-pass", 4).unwrap();
-        std::fs::write(
-            &cfg_path,
-            format!(
-                "[[users]]\nname = \"admin\"\npassword_hash = \"{admin_hash}\"\ncan_delete = true\ncan_delete_repo = true\n\n\
-                 [[users]]\nname = \"writer\"\npassword_hash = \"{writer_hash}\"\ncan_delete = false\ncan_delete_repo = false\n\n\
-                 [groups.localgrp]\nbackend = \"local\"\n\n\
-                 [groups.s3grp]\nbackend = \"local\"\n"
-            ),
-        )
-        .unwrap();
+        std::fs::write(&cfg_path, toml_text).unwrap();
 
         let doc = AuthConfigFile::load(&cfg_path).unwrap();
         let mut compiled = CompiledAuth::from_file_doc(&doc, &base_path, 1024 * 1024).unwrap();
-        // Flip s3grp in-memory backend to S3 so handler routes to our InMemory S3GroupClient!
-        compiled.groups.get_mut("s3grp").unwrap().backend =
-            crate::auth::EffectiveBackend::S3(crate::auth::EffectiveS3Config {
-                endpoint: "http://127.0.0.1:9000".to_string(),
-                bucket: "test".to_string(),
-                prefix: "pfx".to_string(),
-                access_key: "ak".to_string(),
-                secret_key: "sk".to_string(),
-                region: "us-east-1".to_string(),
-                use_ssl: false,
-                path_style: true,
-                ca_file: None,
-            });
+        if let Some(s3_name) = s3_flip_group {
+            // Flip group in-memory backend to S3 so handler routes to our InMemory S3GroupClient!
+            compiled.groups.get_mut(s3_name).unwrap().backend =
+                crate::auth::EffectiveBackend::S3(crate::auth::EffectiveS3Config {
+                    endpoint: "http://127.0.0.1:9000".to_string(),
+                    bucket: "test".to_string(),
+                    prefix: "pfx".to_string(),
+                    access_key: "ak".to_string(),
+                    secret_key: "sk".to_string(),
+                    region: "us-east-1".to_string(),
+                    use_ssl: false,
+                    path_style: true,
+                    ca_file: None,
+                });
+        }
 
         let auth = Arc::new(AuthStore::new(compiled, Duration::from_secs(60)));
         let storage_cfg = StorageConfig {
             base_path: base_path.clone(),
             pack_target_size: 1024 * 1024,
             group_commit_window: Duration::ZERO,
+            min_free_bytes,
             ..StorageConfig::default()
         };
         let storage = Arc::new(StorageManager::open(storage_cfg, CancellationToken::new()).unwrap());
 
-        let mem: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let s3_client = Arc::new(S3GroupClient::from_store(
-            "s3grp".to_string(),
-            "pfx".to_string(),
-            mem,
-            Arc::clone(storage.s3_locks()),
-            Arc::clone(storage.cache()),
-            1024 * 1024,
-            32 * 1024 * 1024,
-        ));
-        storage.insert_s3_group(s3_client);
+        if let Some(s3_name) = s3_flip_group {
+            let mem: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let s3_client = Arc::new(S3GroupClient::from_store(
+                s3_name.to_string(),
+                "pfx".to_string(),
+                mem,
+                Arc::clone(storage.cache()),
+                1024 * 1024,
+                32 * 1024 * 1024,
+            ));
+            storage.insert_s3_group(s3_client);
+        }
 
         let reloader = Arc::new(Reloader::new(
             Arc::clone(&auth),
@@ -112,7 +121,7 @@ impl TestServer {
             Arc::clone(&storage),
             auth,
             reloader,
-            http_tel,
+            Arc::clone(&http_tel),
             Arc::new(UiConfig::default()),
             Vec::new(),
             health_shut_rx,
@@ -143,6 +152,7 @@ impl TestServer {
             health_shut_tx,
             conn_shut_tx,
             storage,
+            http_tel,
             _dir: dir,
         }
     }
@@ -687,6 +697,7 @@ async fn tls_listener_accepts_https_h2_or_http1() {
         StorageManager::open(
             StorageConfig {
                 base_path: base,
+                min_free_bytes: 0,
                 ..StorageConfig::default()
             },
             CancellationToken::new(),
@@ -757,4 +768,464 @@ async fn tls_listener_accepts_https_h2_or_http1() {
 
     let _ = shut_tx.send(true);
     storage.shutdown().await;
+}
+
+#[tokio::test]
+async fn capability_urls_hardened_basic_auth_and_redaction() {
+    let alice_hash = bcrypt::hash("alice-pw", 4).unwrap();
+    let bob_hash = bcrypt::hash("bob-pw", 4).unwrap();
+    let append_tok = "mr1_alice_append_only_secret";
+    let append_hash = hex::encode(Sha256::digest(append_tok.as_bytes()));
+    let expired_tok = "mr1_alice_expired_secret";
+    let expired_hash = hex::encode(Sha256::digest(expired_tok.as_bytes()));
+
+    let toml_text = format!(
+        r#"
+[groups.alice]
+backend = "local"
+
+[[groups.alice.users]]
+name = "alice"
+password_hash = "{alice_hash}"
+can_delete = false
+
+[[groups.alice.tokens]]
+id = "laptop-append"
+token_hash = "{append_hash}"
+can_delete = false
+can_delete_repo = false
+repos = ["laptop"]
+
+[[groups.alice.tokens]]
+id = "expired"
+token_hash = "{expired_hash}"
+expires_unix = 10
+
+[groups.bob]
+backend = "local"
+
+[[groups.bob.users]]
+name = "bob"
+password_hash = "{bob_hash}"
+can_delete = true
+"#
+    );
+
+    let srv = TestServer::start_with_config(&toml_text, 0, None).await;
+
+    // 1. ui_only listener rejects /t/* with 404 before auth.
+    let (st, hdr, _) = send_http(
+        srv.ui_addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri(format!("/t/{append_tok}/laptop/config"))
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert!(hdr.get("www-authenticate").is_none());
+
+    // 2. Full restic CRUD lifecycle via /t/<token>/{repo}/ (create, config, data, locks).
+    let (st, _, _) = send_http(
+        srv.addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/t/{append_tok}/laptop/?create=true"))
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let cfg_body = Bytes::from_static(b"{\"version\":2}");
+    let (st, _, _) = send_http(
+        srv.addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/t/{append_tok}/laptop/config"))
+            .body(Full::new(cfg_body.clone()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, got_cfg) = send_http(
+        srv.addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri(format!("/t/{append_tok}/laptop/config"))
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(got_cfg, cfg_body);
+
+    let data_bytes = Bytes::from(vec![0x55u8; 256]);
+    let data_hex = hex::encode(Sha256::digest(&data_bytes));
+    let (st, _, _) = send_http(
+        srv.addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/t/{append_tok}/laptop/data/{data_hex}"))
+            .body(Full::new(data_bytes.clone()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let lock_bytes = Bytes::from_static(b"lock-payload");
+    let lock_hex = hex::encode(Sha256::digest(&lock_bytes));
+    let (st, _, _) = send_http(
+        srv.addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/t/{append_tok}/laptop/locks/{lock_hex}"))
+            .body(Full::new(lock_bytes))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Locks delete allowed even when can_delete = false; data delete returns 403.
+    let (st, _, _) = send_http(
+        srv.addr,
+        Request::builder()
+            .method(Method::DELETE)
+            .uri(format!("/t/{append_tok}/laptop/locks/{lock_hex}"))
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, _) = send_http(
+        srv.addr,
+        Request::builder()
+            .method(Method::DELETE)
+            .uri(format!("/t/{append_tok}/laptop/data/{data_hex}"))
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 3. Unlisted repo, expired token, unknown token -> 404 with NO WWW-Authenticate header.
+    let (st, hdr, _) = send_http(
+        srv.addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/t/{append_tok}/desktop/?create=true"))
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "unlisted repo create");
+    assert!(hdr.get("www-authenticate").is_none());
+
+    for bad_uri in [
+        format!("/t/{append_tok}/desktop/config"),
+        format!("/t/{expired_tok}/nas/config"),
+        "/t/mr1_completely_unknown/laptop/config".to_string(),
+        "/t/mr1_missing_repo/".to_string(),
+    ] {
+        let (st, hdr, _) = send_http(
+            srv.addr,
+            Request::builder()
+                .method(Method::GET)
+                .uri(&bad_uri)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "uri={bad_uri}");
+        assert!(hdr.get("www-authenticate").is_none(), "uri={bad_uri}");
+    }
+
+    // 4. Hardened Basic Auth cross-group 404 & scanner 403 defense.
+    for probe_group in ["bob", "nonexistent"] {
+        let (st, _, _) = send_http(
+            srv.addr,
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/backup/{probe_group}/r1/config"))
+                .header("authorization", basic_auth("alice", "alice-pw"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "probe_group={probe_group}");
+    }
+    for (group, user, pass) in [
+        ("alice", "alice", "wrong"),
+        ("bob", "alice", "wrong"),
+        ("nonexistent", "alice", "wrong"),
+        ("alice", "scanner", "guess"),
+        ("nonexistent", "scanner", "guess"),
+    ] {
+        let (st, _, _) = send_http(
+            srv.addr,
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/backup/{group}/r1/config"))
+                .header("authorization", basic_auth(user, pass))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "({group}, {user})");
+    }
+
+    // 5. Telemetry snapshot never leaks raw capability tokens.
+    let tel_json = serde_json::to_string(&srv.http_tel.snapshot(None)).unwrap();
+    assert!(!tel_json.contains(append_tok));
+    assert!(!tel_json.contains(expired_tok));
+    assert!(tel_json.contains("/t/[redacted]/laptop/config"));
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn group_quotas_min_free_bytes_and_prometheus_metrics() {
+    let alice_hash = bcrypt::hash("alice-pw", 4).unwrap();
+    let prune_tok = "mr1_alice_prune_secret";
+    let prune_hash = hex::encode(Sha256::digest(prune_tok.as_bytes()));
+
+    let quota_toml = format!(
+        r#"
+[groups.quota_local]
+backend = "local"
+quota = "1KiB"
+
+[[groups.quota_local.users]]
+name = "alice"
+password_hash = "{alice_hash}"
+can_delete = true
+
+[[groups.quota_local.tokens]]
+id = "alice-prune"
+token_hash = "{prune_hash}"
+can_delete = true
+
+[groups.quota_s3]
+backend = "local"
+quota = "1KiB"
+
+[[groups.quota_s3.users]]
+name = "alice"
+password_hash = "{alice_hash}"
+can_delete = true
+"#
+    );
+
+    let srv = TestServer::start_with_config(&quota_toml, 0, Some("quota_s3")).await;
+    let auth_hdr = basic_auth("alice", "alice-pw");
+
+    // Local quota enforcement: 700 B succeeds, +600 B rejects with 507.
+    let (st, _, _) = send_http(
+        srv.addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/t/{prune_tok}/r1/?create=true"))
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let d1 = Bytes::from(vec![0x11u8; 700]);
+    let d1_hex = hex::encode(Sha256::digest(&d1));
+    let (st, _, _) = send_http(
+        srv.addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/t/{prune_tok}/r1/data/{d1_hex}"))
+            .body(Full::new(d1))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let d2 = Bytes::from(vec![0x22u8; 600]);
+    let d2_hex = hex::encode(Sha256::digest(&d2));
+    let (st, _, _) = send_http(
+        srv.addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/t/{prune_tok}/r1/data/{d2_hex}"))
+            .body(Full::new(d2.clone()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::INSUFFICIENT_STORAGE);
+
+    // Locks and small snapshots (within 64 MiB prune headroom) still succeed while at/over quota.
+    let lock_bytes = Bytes::from_static(b"prune-lock");
+    let lock_hex = hex::encode(Sha256::digest(&lock_bytes));
+    let (st, _, _) = send_http(
+        srv.addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/t/{prune_tok}/r1/locks/{lock_hex}"))
+            .body(Full::new(lock_bytes))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let snap_bytes = Bytes::from(vec![0x33u8; 400]);
+    let snap_hex = hex::encode(Sha256::digest(&snap_bytes));
+    let (st, _, _) = send_http(
+        srv.addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/t/{prune_tok}/r1/snapshots/{snap_hex}"))
+            .body(Full::new(snap_bytes))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Deleting data + snapshot restores quota headroom so d2 upload now succeeds.
+    for path in [format!("data/{d1_hex}"), format!("snapshots/{snap_hex}")] {
+        let (st, _, _) = send_http(
+            srv.addr,
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/t/{prune_tok}/r1/{path}"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    let (st, _, _) = send_http(
+        srv.addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/t/{prune_tok}/r1/data/{d2_hex}"))
+            .body(Full::new(d2.clone()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // S3 quota enforcement also returns 507 on data while allowing locks.
+    let (st, _, _) = send_http(
+        srv.addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/backup/quota_s3/rs3/?create=true")
+            .header("authorization", &auth_hdr)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let big_s3 = Bytes::from(vec![0x44u8; 1500]);
+    let big_s3_hex = hex::encode(Sha256::digest(&big_s3));
+    let (st, _, _) = send_http(
+        srv.addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/backup/quota_s3/rs3/data/{big_s3_hex}"))
+            .header("authorization", &auth_hdr)
+            .body(Full::new(big_s3))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::INSUFFICIENT_STORAGE);
+
+    // Scrape /metrics and verify Phase 7 Prometheus metrics exist with expected labels/values.
+    let (st, _, metrics_body) = send_http(
+        srv.addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/metrics")
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let metrics_text = std::str::from_utf8(&metrics_body).unwrap();
+    for expected in [
+        "megarest_auth_token_requests_total",
+        "megarest_group_quota_bytes{group=\"quota_local\"} 1024",
+        "megarest_group_logical_bytes{group=\"quota_local\"} 600",
+        "megarest_fs_free_bytes ",
+        "megarest_quota_rejections_total{reason=\"group_quota\"}",
+    ] {
+        assert!(
+            metrics_text.contains(expected),
+            "missing metric line `{expected}` in:\n{metrics_text}"
+        );
+    }
+
+    srv.shutdown().await;
+
+    // MEGAREST_MIN_FREE_BYTES floor: min_free_bytes = u64::MAX rejects data with 507 while allowing locks.
+    let free_toml = format!(
+        r#"
+[groups.diskgrp]
+backend = "local"
+
+[[groups.diskgrp.users]]
+name = "alice"
+password_hash = "{alice_hash}"
+"#
+    );
+    let srv_full = TestServer::start_with_config(&free_toml, u64::MAX, None).await;
+    let (st, _, _) = send_http(
+        srv_full.addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/backup/diskgrp/rfree/?create=true")
+            .header("authorization", &auth_hdr)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, _) = send_http(
+        srv_full.addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/backup/diskgrp/rfree/data/{d2_hex}"))
+            .header("authorization", &auth_hdr)
+            .body(Full::new(d2))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::INSUFFICIENT_STORAGE);
+
+    let lock2 = Bytes::from_static(b"disk-floor-lock");
+    let lock2_hex = hex::encode(Sha256::digest(&lock2));
+    let (st, _, _) = send_http(
+        srv_full.addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/backup/diskgrp/rfree/locks/{lock2_hex}"))
+            .header("authorization", &auth_hdr)
+            .body(Full::new(lock2))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, m2) = send_http(
+        srv_full.addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/metrics")
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let m2_text = std::str::from_utf8(&m2).unwrap();
+    assert!(m2_text.contains("megarest_quota_rejections_total{reason=\"min_free\"}"));
+
+    srv_full.shutdown().await;
 }

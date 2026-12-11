@@ -92,6 +92,7 @@ impl UiHarness {
             base_path: base_path.clone(),
             pack_target_size: 4096,
             group_commit_window: Duration::ZERO,
+            min_free_bytes: 0,
             ..StorageConfig::default()
         };
         let storage = Arc::new(StorageManager::open(storage_cfg, CancellationToken::new()).unwrap());
@@ -120,7 +121,6 @@ impl UiHarness {
             "s3grp".to_string(),
             "pfx".to_string(),
             mem,
-            Arc::clone(storage.s3_locks()),
             Arc::clone(storage.cache()),
             1024 * 1024,
             10 * 1024 * 1024,

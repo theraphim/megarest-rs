@@ -122,6 +122,10 @@ pub fn migrate_go_config(go_toml: &str) -> Result<MigrationReport, String> {
         Some(DefaultConfig {
             backend: convert_backend(&d.backend)?,
             pack_target_size: None,
+            replicate: None,
+            quota: None,
+            snapshot_schedule: None,
+            snapshot_retention: None,
             s3_endpoint: non_empty(&d.s3_endpoint),
             s3_bucket: non_empty(&d.s3_bucket),
             s3_access_key: non_empty(&d.s3_access_key),
@@ -159,6 +163,10 @@ pub fn migrate_go_config(go_toml: &str) -> Result<MigrationReport, String> {
             GroupConfig {
                 backend,
                 pack_target_size: None,
+                replicate: None,
+                quota: None,
+                snapshot_schedule: None,
+                snapshot_retention: None,
                 s3_endpoint: endpoint,
                 s3_bucket: non_empty(&g.s3_bucket),
                 s3_prefix: non_empty(&g.s3_prefix),
@@ -170,12 +178,14 @@ pub fn migrate_go_config(go_toml: &str) -> Result<MigrationReport, String> {
                 s3_path_style: None,
                 s3_ca_file: None,
                 users: converted_users,
+                tokens: Vec::new(),
             },
         );
     }
 
     Ok(MigrationReport {
         config: AuthConfigFile {
+            meta: None,
             users,
             default,
             groups,

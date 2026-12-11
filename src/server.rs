@@ -25,6 +25,7 @@ use crate::http::{
 use crate::reload::{ReloadTrigger, Reloader};
 use crate::storage::fd_cache::statvfs;
 use crate::storage::multi_repo::StorageManager;
+use crate::storage::peer_state::PeerStateStore;
 use crate::telemetry;
 
 pub struct UiSetupBundle {
@@ -316,6 +317,8 @@ pub async fn serve(
         "loaded auth and group configuration"
     );
 
+    let _peer_state = open_peer_state_if_enabled(&cfg)?;
+
     let root_cancel = CancellationToken::new();
     let storage = Arc::new(StorageManager::open(
         cfg.storage.clone(),
@@ -568,9 +571,44 @@ pub async fn serve(
     Ok(())
 }
 
+fn open_peer_state_if_enabled(cfg: &Config) -> Result<Option<Arc<PeerStateStore>>, String> {
+    if !cfg.peer_enabled {
+        return Ok(None);
+    }
+    let store = PeerStateStore::open_existing(&cfg.storage.base_path)
+        .map_err(|e| format!("failed to open cluster peer state: {e}"))?;
+    Ok(Some(Arc::new(store)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::peer_state::PEER_STATE_FILENAME;
+
+    #[test]
+    fn open_peer_state_if_enabled_respects_single_node_and_mount_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.storage.base_path = dir.path().to_path_buf();
+
+        // Single-node default never opens or creates .peer-state.redb.
+        cfg.peer_enabled = false;
+        assert!(open_peer_state_if_enabled(&cfg).unwrap().is_none());
+        assert!(!dir.path().join(PEER_STATE_FILENAME).exists());
+
+        // Peer enabled on uninitialized directory fails fast without creating a DB.
+        cfg.peer_enabled = true;
+        let err = open_peer_state_if_enabled(&cfg)
+            .err()
+            .expect("peer_enabled=true without .peer-state.redb must fail startup");
+        assert!(err.contains("peer init"), "unexpected error: {err}");
+        assert!(!dir.path().join(PEER_STATE_FILENAME).exists());
+
+        // After explicit initialization, startup succeeds and returns the store.
+        let init = PeerStateStore::init_on_base_path(dir.path()).unwrap();
+        drop(init);
+        assert!(open_peer_state_if_enabled(&cfg).unwrap().is_some());
+    }
 
     #[test]
     fn compute_main_ui_policy_truth_table() {

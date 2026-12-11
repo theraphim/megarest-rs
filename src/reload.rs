@@ -429,6 +429,7 @@ mod tests {
         let auth = Arc::new(AuthStore::new(compiled, Duration::from_secs(60)));
         let storage_cfg = StorageConfig {
             base_path: base_path.clone(),
+            min_free_bytes: 0,
             ..StorageConfig::default()
         };
         let storage = Arc::new(StorageManager::open(storage_cfg, CancellationToken::new()).unwrap());

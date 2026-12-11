@@ -3,7 +3,7 @@
 
 pub mod migrate;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -15,26 +15,52 @@ use hmac::{Hmac, Mac};
 use parking_lot::Mutex;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::config::{parse_bytes, read_secret_file, validate_pack_target_size};
-use crate::storage::validate_repo_or_group_name;
+use crate::config::{parse_bytes, parse_duration, read_secret_file, validate_pack_target_size};
+use crate::storage::{parse_hex_sha256, unix_now_secs, validate_repo_or_group_name};
+use crate::telemetry;
 
 type HmacSha256 = Hmac<Sha256>;
 
 const AUTH_CACHE_MAX_ENTRIES: usize = 4096;
 
-static DUMMY_BCRYPT_HASH: OnceLock<String> = OnceLock::new();
+static DUMMY_HASH_COST_4: OnceLock<String> = OnceLock::new();
+static DUMMY_HASH_COST_10: OnceLock<String> = OnceLock::new();
+static DUMMY_HASH_COST_12: OnceLock<String> = OnceLock::new();
 
-fn dummy_bcrypt_hash() -> &'static str {
-    DUMMY_BCRYPT_HASH
-        .get_or_init(|| {
-            let cost = if cfg!(test) { 4 } else { 12 };
-            bcrypt::hash("megarest-constant-time-dummy-password", cost)
-                .expect("precompute dummy bcrypt hash")
-        })
-        .as_str()
+fn dummy_bcrypt_for_cost(cost: u32) -> &'static str {
+    if cost <= 6 {
+        DUMMY_HASH_COST_4
+            .get_or_init(|| {
+                bcrypt::hash("megarest-constant-time-dummy-password", 4)
+                    .expect("precompute cost-4 dummy bcrypt hash")
+            })
+            .as_str()
+    } else if cost <= 10 {
+        DUMMY_HASH_COST_10
+            .get_or_init(|| {
+                bcrypt::hash("megarest-constant-time-dummy-password", 10)
+                    .expect("precompute cost-10 dummy bcrypt hash")
+            })
+            .as_str()
+    } else {
+        DUMMY_HASH_COST_12
+            .get_or_init(|| {
+                bcrypt::hash("megarest-constant-time-dummy-password", 12)
+                    .expect("precompute cost-12 dummy bcrypt hash")
+            })
+            .as_str()
+    }
+}
+
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    std::hint::black_box(diff) == 0
 }
 
 /// Validates canonical `$2a$` / `$2b$` / `$2y$` bcrypt hash formatting (rejects legacy SHA-1).
@@ -102,11 +128,45 @@ pub struct UserConfig {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ConfigMeta {
+    #[serde(default)]
+    pub version: u64,
+    #[serde(default)]
+    pub updated_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_node: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilityTokenConfig {
+    pub id: String,
+    pub token_hash: String,
+    #[serde(default)]
+    pub can_delete: bool,
+    #[serde(default)]
+    pub can_delete_repo: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repos: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_unix: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DefaultConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<BackendKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pack_target_size: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replicate: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_schedule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_retention: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub s3_endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -135,6 +195,14 @@ pub struct GroupConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pack_target_size: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replicate: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_schedule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_retention: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub s3_endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub s3_bucket: Option<String>,
@@ -156,11 +224,15 @@ pub struct GroupConfig {
     pub s3_ca_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub users: Vec<UserConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tokens: Vec<CapabilityTokenConfig>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthConfigFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<ConfigMeta>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub users: Vec<UserConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -208,17 +280,49 @@ pub enum EffectiveBackend {
     S3(EffectiveS3Config),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledToken {
+    pub id: String,
+    pub group: String,
+    pub token_hash: [u8; 32],
+    pub can_delete: bool,
+    pub can_delete_repo: bool,
+    pub repos: Option<HashSet<String>>,
+    pub expires_unix: Option<u64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct CompiledGroup {
     pub name: String,
     pub backend: EffectiveBackend,
+    pub replicate: bool,
+    pub quota_bytes: Option<u64>,
+    pub snapshot_schedule: Option<Duration>,
+    pub snapshot_retention: Option<String>,
     pub users: HashMap<String, CompiledUser>,
+    pub tokens: Vec<CompiledToken>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct CompiledAuth {
+    pub meta: Option<ConfigMeta>,
     pub global_users: HashMap<String, CompiledUser>,
     pub groups: BTreeMap<String, CompiledGroup>,
+    pub tokens_by_hash: HashMap<[u8; 32], CompiledToken>,
+    pub dummy_bcrypt_hash: String,
+}
+
+impl Default for CompiledAuth {
+    fn default() -> Self {
+        let default_cost = if cfg!(test) { 4 } else { 10 };
+        Self {
+            meta: None,
+            global_users: HashMap::new(),
+            groups: BTreeMap::new(),
+            tokens_by_hash: HashMap::new(),
+            dummy_bcrypt_hash: dummy_bcrypt_for_cost(default_cost).to_string(),
+        }
+    }
 }
 
 /// Checks whether `$BASE_PATH/{group}` already contains any local repo (`packs/` or legacy `volumes/`).
@@ -324,6 +428,95 @@ fn resolve_pack_target_size(
     }
 }
 
+fn parse_quota_override(scope: &str, raw: Option<&str>) -> Result<Option<Option<u64>>, String> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "{scope}: quota must not be empty (use \"none\" to disable)"
+        ));
+    }
+    if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("off") {
+        return Ok(Some(None));
+    }
+    let bytes = parse_bytes(trimmed).map_err(|e| format!("{scope} quota: {e}"))?;
+    if bytes == 0 {
+        return Err(format!(
+            "{scope}: quota must be > 0 (use \"none\" to disable)"
+        ));
+    }
+    Ok(Some(Some(bytes)))
+}
+
+fn parse_snapshot_schedule_override(
+    scope: &str,
+    raw: Option<&str>,
+) -> Result<Option<Option<Duration>>, String> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "{scope}: snapshot_schedule must not be empty (use \"off\" to disable)"
+        ));
+    }
+    if trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
+        return Ok(Some(None));
+    }
+    let dur = parse_duration(trimmed).map_err(|e| format!("{scope} snapshot_schedule: {e}"))?;
+    if dur.is_zero() {
+        return Err(format!(
+            "{scope}: snapshot_schedule must be > 0 (use \"off\" to disable)"
+        ));
+    }
+    Ok(Some(Some(dur)))
+}
+
+fn parse_snapshot_retention_override(
+    scope: &str,
+    raw: Option<&str>,
+) -> Result<Option<Option<String>>, String> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "{scope}: snapshot_retention must not be empty (use \"off\" to disable)"
+        ));
+    }
+    if trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
+        return Ok(Some(None));
+    }
+    for rule in trimmed.split(',') {
+        let rule = rule.trim();
+        let Some((window, keep)) = rule.split_once(':') else {
+            return Err(format!(
+                "{scope} snapshot_retention: invalid rule {rule:?} (expected <duration>:<count>)"
+            ));
+        };
+        let dur = parse_duration(window.trim())
+            .map_err(|e| format!("{scope} snapshot_retention window: {e}"))?;
+        if dur.is_zero() {
+            return Err(format!(
+                "{scope} snapshot_retention: window {window:?} must be > 0"
+            ));
+        }
+        let count: u64 = keep.trim().parse().map_err(|e| {
+            format!("{scope} snapshot_retention count {keep:?}: {e}")
+        })?;
+        if count == 0 {
+            return Err(format!(
+                "{scope} snapshot_retention: keep count must be > 0"
+            ));
+        }
+    }
+    Ok(Some(Some(trimmed.to_string())))
+}
+
 impl CompiledAuth {
     pub fn from_file_doc(
         doc: &AuthConfigFile,
@@ -331,6 +524,10 @@ impl CompiledAuth {
         default_pack_target_size: u64,
     ) -> Result<Self, String> {
         let global_users = compile_user_map("global", &doc.users)?;
+
+        let mut def_quota = None;
+        let mut def_snap_sched = None;
+        let mut def_snap_ret = None;
 
         if let Some(def) = doc.default.as_ref() {
             // Validate mutually exclusive default S3 secret fields and optional default pack_target_size.
@@ -343,12 +540,26 @@ impl CompiledAuth {
                 let sz = parse_bytes(pts).map_err(|e| format!("[default] pack_target_size: {e}"))?;
                 validate_pack_target_size(sz).map_err(|e| format!("[default]: {e}"))?;
             }
+            if let Some(q) = parse_quota_override("[default]", def.quota.as_deref())? {
+                def_quota = q;
+            }
+            if let Some(sched) =
+                parse_snapshot_schedule_override("[default]", def.snapshot_schedule.as_deref())?
+            {
+                def_snap_sched = sched;
+            }
+            if let Some(ret) =
+                parse_snapshot_retention_override("[default]", def.snapshot_retention.as_deref())?
+            {
+                def_snap_ret = ret;
+            }
         }
 
         let def = doc.default.as_ref();
         let def_backend = def.and_then(|d| d.backend).unwrap_or(BackendKind::Local);
 
         let mut groups = BTreeMap::new();
+        let mut tokens_by_hash = HashMap::new();
         for (group_name, gcfg) in &doc.groups {
             validate_repo_or_group_name(group_name)
                 .map_err(|e| format!("invalid group name {group_name:?}: {e}"))?;
@@ -489,19 +700,101 @@ impl CompiledAuth {
                 }
             };
 
+            let replicate = match eff_kind {
+                BackendKind::S3 => {
+                    if gcfg.replicate == Some(true) {
+                        return Err(format!(
+                            "{scope}: replicate = true is not supported on backend = \"s3\""
+                        ));
+                    }
+                    false
+                }
+                BackendKind::Local => gcfg
+                    .replicate
+                    .or(def.and_then(|d| d.replicate))
+                    .unwrap_or(true),
+            };
+
+            let quota_bytes = parse_quota_override(&scope, gcfg.quota.as_deref())?
+                .unwrap_or(def_quota);
+            let snapshot_schedule =
+                parse_snapshot_schedule_override(&scope, gcfg.snapshot_schedule.as_deref())?
+                    .unwrap_or(def_snap_sched);
+            let snapshot_retention =
+                parse_snapshot_retention_override(&scope, gcfg.snapshot_retention.as_deref())?
+                    .unwrap_or_else(|| def_snap_ret.clone());
+
+            let mut seen_token_ids = HashSet::new();
+            let mut compiled_tokens = Vec::with_capacity(gcfg.tokens.len());
+            for tok in &gcfg.tokens {
+                let id = tok.id.trim();
+                if id.is_empty() {
+                    return Err(format!("{scope}: capability token id must not be empty"));
+                }
+                if !seen_token_ids.insert(id.to_string()) {
+                    return Err(format!("{scope}: duplicate capability token id {id:?}"));
+                }
+                let token_hash = parse_hex_sha256(tok.token_hash.trim())
+                    .map_err(|e| format!("{scope} token {id:?}: invalid token_hash: {e}"))?;
+                let repos = if tok.repos.is_empty() {
+                    None
+                } else {
+                    let mut set = HashSet::with_capacity(tok.repos.len());
+                    for r in &tok.repos {
+                        validate_repo_or_group_name(r)
+                            .map_err(|e| format!("{scope} token {id:?} repo {r:?}: {e}"))?;
+                        set.insert(r.clone());
+                    }
+                    Some(set)
+                };
+                if tokens_by_hash.contains_key(&token_hash) {
+                    return Err(format!(
+                        "{scope} token {id:?}: duplicate capability token_hash across configuration"
+                    ));
+                }
+                let ct = CompiledToken {
+                    id: id.to_string(),
+                    group: group_name.clone(),
+                    token_hash,
+                    can_delete: tok.can_delete,
+                    can_delete_repo: tok.can_delete_repo,
+                    repos,
+                    expires_unix: tok.expires_unix,
+                };
+                tokens_by_hash.insert(token_hash, ct.clone());
+                compiled_tokens.push(ct);
+            }
+
             groups.insert(
                 group_name.clone(),
                 CompiledGroup {
                     name: group_name.clone(),
                     backend,
+                    replicate,
+                    quota_bytes,
+                    snapshot_schedule,
+                    snapshot_retention,
                     users,
+                    tokens: compiled_tokens,
                 },
             );
         }
 
+        let max_cost = global_users
+            .values()
+            .chain(groups.values().flat_map(|g| g.users.values()))
+            .filter_map(|u| u.password_hash.parse::<bcrypt::HashParts>().ok())
+            .map(|p| p.get_cost())
+            .max()
+            .unwrap_or(if cfg!(test) { 4 } else { 10 });
+        let dummy_bcrypt_hash = dummy_bcrypt_for_cost(max_cost).to_string();
+
         Ok(Self {
+            meta: doc.meta.clone(),
             global_users,
             groups,
+            tokens_by_hash,
+            dummy_bcrypt_hash,
         })
     }
 }
@@ -529,6 +822,14 @@ pub enum AuthError {
     Forbidden,
     #[error("password verification failed: {0}")]
     Internal(String),
+}
+
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+pub enum TokenAuthError {
+    #[error("capability token not found, expired, or out of scope")]
+    NotFound,
+    #[error("capability token lacks required permission")]
+    Forbidden,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -668,9 +969,54 @@ impl AuthStore {
         let current_gen = self.auth_gen.load(Ordering::Acquire);
         let auth = self.compiled.load();
 
-        let Some(grp) = auth.groups.get(group) else {
-            return Err(AuthError::GroupNotFound(group.to_string()));
-        };
+        let grp_opt = auth.groups.get(group);
+        let global_cand = auth.global_users.get(username).cloned();
+        let group_cand = grp_opt.and_then(|g| g.users.get(username)).cloned();
+
+        // Cross-group invisibility & constant-time external scanner defense:
+        // When the target group is missing OR the user does not belong to this group
+        // (and is not a global user), check whether the user has valid credentials in
+        // another context; if valid, return 404 GroupNotFound (hiding other groups),
+        // otherwise burn dummy bcrypt time and return 403 Forbidden.
+        if grp_opt.is_none() || (global_cand.is_none() && group_cand.is_none()) {
+            let mut other_hashes: Vec<String> = Vec::new();
+            if grp_opt.is_none()
+                && let Some(g) = global_cand.as_ref()
+            {
+                other_hashes.push(g.password_hash.clone());
+            }
+            for other_grp in auth.groups.values() {
+                if other_grp.name == group {
+                    continue;
+                }
+                if let Some(u) = other_grp.users.get(username)
+                    && !other_hashes.iter().any(|h| h == &u.password_hash)
+                {
+                    other_hashes.push(u.password_hash.clone());
+                }
+            }
+
+            let pw_owned = password.to_string();
+            let dummy_hash = auth.dummy_bcrypt_hash.clone();
+            let matched_other = tokio::task::spawn_blocking(move || -> bool {
+                if other_hashes.is_empty() {
+                    let _ = bcrypt::verify(&pw_owned, &dummy_hash);
+                    false
+                } else {
+                    other_hashes
+                        .iter()
+                        .any(|h| bcrypt::verify(&pw_owned, h).unwrap_or(false))
+                }
+            })
+            .await
+            .map_err(|e| AuthError::Internal(format!("bcrypt task panicked: {e}")))?;
+
+            return if matched_other {
+                Err(AuthError::GroupNotFound(group.to_string()))
+            } else {
+                Err(AuthError::Forbidden)
+            };
+        }
 
         let cache_key = if !self.cache_ttl.is_zero() {
             let key = CacheKey {
@@ -690,16 +1036,10 @@ impl AuthStore {
             None
         };
 
-        let global_cand = auth.global_users.get(username).cloned();
-        let group_cand = grp.users.get(username).cloned();
         let pw_owned = password.to_string();
 
         let verified = tokio::task::spawn_blocking(move || -> Option<(bool, bool)> {
             match (global_cand, group_cand) {
-                (None, None) => {
-                    let _ = bcrypt::verify(&pw_owned, dummy_bcrypt_hash());
-                    None
-                }
                 (Some(g), None) => {
                     if bcrypt::verify(&pw_owned, &g.password_hash).unwrap_or(false) {
                         Some((g.can_delete, g.can_delete_repo))
@@ -730,6 +1070,7 @@ impl AuthStore {
                         None
                     }
                 }
+                (None, None) => None,
             }
         })
         .await
@@ -753,6 +1094,58 @@ impl AuthStore {
         }
 
         check_perm(username, group, can_delete, can_delete_repo, perm)
+    }
+
+    pub fn verify_token_request(
+        &self,
+        raw_token: &str,
+        repo: &str,
+        perm: RequiredPerm,
+    ) -> Result<AuthPrincipal, TokenAuthError> {
+        if raw_token.is_empty() {
+            telemetry::record_auth_token_request("not_found");
+            return Err(TokenAuthError::NotFound);
+        }
+
+        let digest: [u8; 32] = Sha256::digest(raw_token.as_bytes()).into();
+        let auth = self.compiled.load();
+        let Some(tok) = auth.tokens_by_hash.get(&digest) else {
+            telemetry::record_auth_token_request("not_found");
+            return Err(TokenAuthError::NotFound);
+        };
+
+        if !ct_eq_32(&digest, &tok.token_hash) {
+            telemetry::record_auth_token_request("not_found");
+            return Err(TokenAuthError::NotFound);
+        }
+
+        if tok.expires_unix.is_some_and(|exp| unix_now_secs() >= exp) {
+            telemetry::record_auth_token_request("expired");
+            return Err(TokenAuthError::NotFound);
+        }
+
+        if tok.repos.as_ref().is_some_and(|allowed| !allowed.contains(repo)) {
+            telemetry::record_auth_token_request("scope_denied");
+            return Err(TokenAuthError::NotFound);
+        }
+
+        let allowed = match perm {
+            RequiredPerm::ReadWrite => true,
+            RequiredPerm::DeleteBlob => tok.can_delete,
+            RequiredPerm::DeleteRepo => tok.can_delete_repo,
+        };
+        if !allowed {
+            telemetry::record_auth_token_request("scope_denied");
+            return Err(TokenAuthError::Forbidden);
+        }
+
+        telemetry::record_auth_token_request("ok");
+        Ok(AuthPrincipal {
+            username: format!("token:{}", tok.id),
+            group: tok.group.clone(),
+            can_delete: tok.can_delete,
+            can_delete_repo: tok.can_delete_repo,
+        })
     }
 }
 
@@ -1022,5 +1415,177 @@ can_delete = true
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn extended_config_fields_group_hidden_basic_auth_and_capability_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let alice_hash = hash4("alice-pw");
+        let bob_hash = hash4("bob-pw");
+        let raw_tok1 = "mr1_test_device_token_1";
+        let tok1_hash = hex::encode(Sha256::digest(raw_tok1.as_bytes()));
+        let raw_tok2 = "mr1_test_expired_token_2";
+        let tok2_hash = hex::encode(Sha256::digest(raw_tok2.as_bytes()));
+
+        let toml_ok = format!(
+            r#"
+[meta]
+version = 5
+updated_unix = 1796694000
+origin_node = "node-a"
+
+[default]
+backend = "local"
+replicate = true
+quota = "1TiB"
+snapshot_schedule = "6h"
+snapshot_retention = "7d:28,30d:12"
+
+[groups.alice]
+quota = "250GiB"
+
+[[groups.alice.users]]
+name = "alice"
+password_hash = "{alice_hash}"
+can_delete = false
+
+[[groups.alice.tokens]]
+id = "alice-laptop"
+token_hash = "{tok1_hash}"
+can_delete = false
+can_delete_repo = false
+repos = ["laptop"]
+
+[groups.bob]
+quota = "none"
+replicate = false
+snapshot_schedule = "off"
+snapshot_retention = "off"
+
+[[groups.bob.users]]
+name = "bob"
+password_hash = "{bob_hash}"
+can_delete = true
+
+[[groups.bob.tokens]]
+id = "bob-expired"
+token_hash = "{tok2_hash}"
+can_delete = true
+expires_unix = 100
+"#
+        );
+
+        let doc = AuthConfigFile::parse(&toml_ok).unwrap();
+        let compiled = CompiledAuth::from_file_doc(&doc, dir.path(), DEFAULT_PACK_TARGET_SIZE).unwrap();
+        assert_eq!(compiled.meta.as_ref().unwrap().version, 5);
+        assert!(compiled.groups["alice"].replicate);
+        assert_eq!(compiled.groups["alice"].quota_bytes, Some(250 * 1024 * 1024 * 1024));
+        assert_eq!(
+            compiled.groups["alice"].snapshot_schedule,
+            Some(Duration::from_secs(6 * 3600))
+        );
+        assert_eq!(
+            compiled.groups["alice"].snapshot_retention.as_deref(),
+            Some("7d:28,30d:12")
+        );
+        assert!(!compiled.groups["bob"].replicate);
+        assert_eq!(compiled.groups["bob"].quota_bytes, None);
+        assert_eq!(compiled.groups["bob"].snapshot_schedule, None);
+        assert_eq!(compiled.groups["bob"].snapshot_retention, None);
+
+        let store = AuthStore::new(compiled, Duration::from_secs(60));
+
+        // Cross-group Basic Auth invisibility: valid Alice hitting existing `bob` or bogus `nope`
+        // returns identical GroupNotFound (404).
+        assert_eq!(
+            store
+                .verify_request("bob", "alice", "alice-pw", RequiredPerm::ReadWrite)
+                .await,
+            Err(AuthError::GroupNotFound("bob".to_string()))
+        );
+        assert_eq!(
+            store
+                .verify_request("nope", "alice", "alice-pw", RequiredPerm::ReadWrite)
+                .await,
+            Err(AuthError::GroupNotFound("nope".to_string()))
+        );
+        // Invalid credentials return uniform Forbidden (403) on both existing and non-existent groups.
+        assert_eq!(
+            store
+                .verify_request("alice", "alice", "wrong", RequiredPerm::ReadWrite)
+                .await,
+            Err(AuthError::Forbidden)
+        );
+        assert_eq!(
+            store
+                .verify_request("nope", "alice", "wrong", RequiredPerm::ReadWrite)
+                .await,
+            Err(AuthError::Forbidden)
+        );
+        assert_eq!(
+            store
+                .verify_request("alice", "scanner", "pw", RequiredPerm::ReadWrite)
+                .await,
+            Err(AuthError::Forbidden)
+        );
+        assert_eq!(
+            store
+                .verify_request("nope", "scanner", "pw", RequiredPerm::ReadWrite)
+                .await,
+            Err(AuthError::Forbidden)
+        );
+
+        // Capability token checks: ok on scoped repo, 403 on delete, 404 on unlisted repo/expired/unknown.
+        let p = store
+            .verify_token_request(raw_tok1, "laptop", RequiredPerm::ReadWrite)
+            .unwrap();
+        assert_eq!(p.group, "alice");
+        assert_eq!(p.username, "token:alice-laptop");
+        assert_eq!(
+            store.verify_token_request(raw_tok1, "laptop", RequiredPerm::DeleteBlob),
+            Err(TokenAuthError::Forbidden)
+        );
+        assert_eq!(
+            store.verify_token_request(raw_tok1, "desktop", RequiredPerm::ReadWrite),
+            Err(TokenAuthError::NotFound)
+        );
+        assert_eq!(
+            store.verify_token_request(raw_tok2, "nas", RequiredPerm::ReadWrite),
+            Err(TokenAuthError::NotFound)
+        );
+        assert_eq!(
+            store.verify_token_request("mr1_unknown", "laptop", RequiredPerm::ReadWrite),
+            Err(TokenAuthError::NotFound)
+        );
+
+        // Reject replicate = true on S3 backend.
+        let bad_s3_rep = r#"
+[groups.cloud]
+backend = "s3"
+replicate = true
+s3_endpoint = "https://s3.local"
+s3_bucket = "b"
+s3_access_key = "a"
+s3_secret_key = "s"
+"#;
+        let doc_bad = AuthConfigFile::parse(bad_s3_rep).unwrap();
+        assert!(CompiledAuth::from_file_doc(&doc_bad, dir.path(), DEFAULT_PACK_TARGET_SIZE).is_err());
+
+        // Reject duplicate token_hash across groups.
+        let dup_tok = format!(
+            r#"
+[groups.g1]
+[[groups.g1.tokens]]
+id = "t1"
+token_hash = "{tok1_hash}"
+
+[groups.g2]
+[[groups.g2.tokens]]
+id = "t2"
+token_hash = "{tok1_hash}"
+"#
+        );
+        let doc_dup = AuthConfigFile::parse(&dup_tok).unwrap();
+        assert!(CompiledAuth::from_file_doc(&doc_dup, dir.path(), DEFAULT_PACK_TARGET_SIZE).is_err());
     }
 }

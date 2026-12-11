@@ -403,7 +403,11 @@ impl HttpTelemetry {
     ) -> InFlightGuard<'_> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let path = sanitize_telemetry_path(raw_path);
-        let is_storage = !policy.ui_only && (path == "/backup" || path.starts_with("/backup/"));
+        let is_storage = !policy.ui_only
+            && (path == "/backup"
+                || path.starts_with("/backup/")
+                || path == "/t"
+                || path.starts_with("/t/"));
         let client_ip = peer.client_ip_label();
         let started_at_ns = now_unix_ns();
         let entry = InFlightRequest {
@@ -664,9 +668,27 @@ impl Drop for SseStreamGuard {
     }
 }
 
+fn scrub_token_after_prefix(path: &str, prefix: &str) -> Option<String> {
+    let rest = path.strip_prefix(prefix)?;
+    if rest.is_empty() {
+        return Some(path.to_string());
+    }
+    match rest.split_once('/') {
+        Some((_tok, tail)) => Some(format!("{prefix}[redacted]/{tail}")),
+        None => Some(format!("{prefix}[redacted]")),
+    }
+}
+
 #[inline]
 pub fn sanitize_telemetry_path(raw: &str) -> String {
-    raw.split(['?', '#']).next().unwrap_or("").to_string()
+    let stripped = raw.split(['?', '#']).next().unwrap_or("");
+    if let Some(redacted) = scrub_token_after_prefix(stripped, "/t/") {
+        return redacted;
+    }
+    if let Some(redacted) = scrub_token_after_prefix(stripped, "/portal/invite/") {
+        return redacted;
+    }
+    stripped.to_string()
 }
 
 fn push_bounded<T>(q: &Mutex<VecDeque<T>>, cap: usize, item: T) {
@@ -752,5 +774,57 @@ mod tests {
         assert_eq!(snap.recent[0].path, "/backup/hosts/web01/data/abcd");
         assert_eq!(snap.recent_errors.len(), 1);
         assert_eq!(snap.recent_slow.len(), 1);
+    }
+
+    #[test]
+    fn telemetry_redacts_capability_tokens_and_portal_invites() {
+        assert_eq!(
+            sanitize_telemetry_path("/t/mr1_secret_token/laptop/data/abcd?create=true"),
+            "/t/[redacted]/laptop/data/abcd"
+        );
+        assert_eq!(
+            sanitize_telemetry_path("/t/mr1_secret_token"),
+            "/t/[redacted]"
+        );
+        assert_eq!(
+            sanitize_telemetry_path("/t/mr1_secret_token/"),
+            "/t/[redacted]/"
+        );
+        assert_eq!(sanitize_telemetry_path("/t/"), "/t/");
+        assert_eq!(
+            sanitize_telemetry_path("/portal/invite/mri1_super_secret?foo=bar"),
+            "/portal/invite/[redacted]"
+        );
+        assert_eq!(
+            sanitize_telemetry_path("/portal/invite/mri1_super_secret/accept#frag"),
+            "/portal/invite/[redacted]/accept"
+        );
+
+        let tel = Arc::new(HttpTelemetry::new(Duration::from_millis(5)));
+        let peer = PeerInfo::default();
+        let policy = ListenerPolicy::main_storage(ListenerKind::Https, false);
+        let g = tel.begin_request(
+            "POST",
+            "/t/mr1_never_leak_this_token/laptop/snapshots/1234",
+            peer,
+            policy,
+            "req_tok",
+        );
+        assert_eq!(tel.active_counts(), (1, 1, 0));
+        let in_flight = tel.in_flight_requests();
+        assert_eq!(in_flight[0].path, "/t/[redacted]/laptop/snapshots/1234");
+        assert!(!in_flight[0].path.contains("mr1_never_leak_this_token"));
+        g.finish(
+            403,
+            HttpOp::PutBlob,
+            "alice",
+            "laptop",
+            0,
+            0,
+            Some("forbidden".into()),
+        );
+        let snap = tel.snapshot(None);
+        let json = serde_json::to_string(&snap).unwrap();
+        assert!(!json.contains("mr1_never_leak_this_token"));
     }
 }

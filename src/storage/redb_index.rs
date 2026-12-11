@@ -1,5 +1,6 @@
-//! Disposable per-repo `index.redb` with `< 1 ms` watermark catch-up and automatic
-//! full TOC-based rebuild from `.mrpk` packs and `deletes.log`.
+//! Disposable per-repo `index.redb` (schema v2) with `< 1 ms` watermark catch-up,
+//! ordered `seq_index` replication delta feed, and automatic full TOC-based rebuild
+//! from `.mrpk` packs and `deletes.log`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -18,12 +19,13 @@ use super::pack_format::{
 };
 use super::{unix_now_secs, BlobEntry, ObjectId, ObjectKind, PackSummary, RepoStats, StorageError};
 
-pub const INDEX_SCHEMA_VERSION: u32 = 1;
+pub const INDEX_SCHEMA_VERSION: u32 = 2;
 
 const BLOBS_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("blobs");
 const PACKS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("packs");
 const LOCKS_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("locks");
 const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+const SEQ_INDEX_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("seq_index");
 
 pub(crate) const META_SCHEMA_VERSION: &str = "schema_version";
 pub(crate) const META_WATERMARK: &str = "watermark";
@@ -33,6 +35,72 @@ pub const BLOB_LOC_LEN: usize = 32;
 pub const PACK_REC_LEN: usize = 80;
 pub const WATERMARK_LEN: usize = 40;
 pub const STATS_LEN: usize = 72;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WriteOrigin {
+    Local = 0,
+    Replicated = 1,
+}
+
+impl WriteOrigin {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Local),
+            1 => Some(Self::Replicated),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeqEntry {
+    pub seq: u64,
+    pub origin: WriteOrigin,
+    pub kind: ObjectKind,
+    pub sha256: Option<[u8; 32]>,
+    pub payload_len: u64,
+}
+
+pub fn encode_seq_value(origin: WriteOrigin, kind: ObjectKind, sha256: Option<[u8; 32]>) -> Vec<u8> {
+    match (kind, sha256) {
+        (ObjectKind::Config, _) | (_, None) => vec![origin as u8, kind as u8, 0],
+        (_, Some(d)) => {
+            let mut out = Vec::with_capacity(35);
+            out.push(origin as u8);
+            out.push(kind as u8);
+            out.push(32);
+            out.extend_from_slice(&d);
+            out
+        }
+    }
+}
+
+pub fn decode_seq_value(b: &[u8]) -> Result<(WriteOrigin, ObjectKind, Option<[u8; 32]>), StorageError> {
+    if b.len() < 3 {
+        return Err(StorageError::Db(format!(
+            "corrupt seq_index entry length {}",
+            b.len()
+        )));
+    }
+    let origin = WriteOrigin::from_u8(b[0])
+        .ok_or_else(|| StorageError::Db(format!("unknown seq_index origin {}", b[0])))?;
+    let kind = ObjectKind::from_u8(b[1])
+        .ok_or_else(|| StorageError::Db(format!("unknown seq_index kind {}", b[1])))?;
+    let id_len = b[2];
+    match (kind, id_len) {
+        (ObjectKind::Config, 0) if b.len() == 3 => Ok((origin, kind, None)),
+        (k, 32) if k != ObjectKind::Config && b.len() == 35 => {
+            let mut d = [0u8; 32];
+            d.copy_from_slice(&b[3..35]);
+            Ok((origin, kind, Some(d)))
+        }
+        _ => Err(StorageError::Db(format!(
+            "invalid seq_index entry (kind={kind:?}, id_len={id_len}, len={})",
+            b.len()
+        ))),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlobLocation {
@@ -425,6 +493,7 @@ impl RedbIndex {
         {
             let mut blobs_tbl = wtx.open_table(BLOBS_TABLE).map_err(db_err)?;
             let mut packs_tbl = wtx.open_table(PACKS_TABLE).map_err(db_err)?;
+            let mut seq_tbl = wtx.open_table(SEQ_INDEX_TABLE).map_err(db_err)?;
 
             let tail_vols: Vec<u64> = disk_packs
                 .keys()
@@ -569,6 +638,14 @@ impl RedbIndex {
                             blobs_tbl
                                 .insert(key.as_slice(), loc.encode().as_slice())
                                 .map_err(db_err)?;
+                            seq_tbl.remove(prev.seq).map_err(db_err)?;
+                            let seq_sha = (id_len == 32).then_some(sha256);
+                            seq_tbl
+                                .insert(
+                                    seq,
+                                    encode_seq_value(WriteOrigin::Local, kind, seq_sha).as_slice(),
+                                )
+                                .map_err(db_err)?;
                             prec.live_blobs += 1;
                             prec.live_bytes += payload_len;
                             stats.last_modified_unix = stats.last_modified_unix.max(unix_now_secs());
@@ -584,6 +661,13 @@ impl RedbIndex {
                         };
                         blobs_tbl
                             .insert(key.as_slice(), loc.encode().as_slice())
+                            .map_err(db_err)?;
+                        let seq_sha = (id_len == 32).then_some(sha256);
+                        seq_tbl
+                            .insert(
+                                seq,
+                                encode_seq_value(WriteOrigin::Local, kind, seq_sha).as_slice(),
+                            )
                             .map_err(db_err)?;
                         prec.live_blobs += 1;
                         prec.live_bytes += payload_len;
@@ -628,6 +712,7 @@ impl RedbIndex {
                     && loc.needle_offset == needle_off
                 {
                     blobs_tbl.remove(key.as_slice()).map_err(db_err)?;
+                    seq_tbl.remove(loc.seq).map_err(db_err)?;
                     if let Some(prec) = packs_map.get_mut(&vid) {
                         prec.live_blobs = prec.live_blobs.saturating_sub(1);
                         prec.live_bytes = prec.live_bytes.saturating_sub(loc.payload_len);
@@ -655,6 +740,7 @@ impl RedbIndex {
                     .insert(vid, prec.encode().as_slice())
                     .map_err(db_err)?;
             }
+            drop(seq_tbl);
             drop(blobs_tbl);
             drop(packs_tbl);
 
@@ -972,6 +1058,71 @@ impl RedbIndex {
         })
     }
 
+    /// Returns the highest sequence number currently allocated in the repository (`next_seq - 1`).
+    pub fn max_seq(&self) -> Result<u64, StorageError> {
+        Ok(self.get_watermark()?.next_seq.saturating_sub(1))
+    }
+
+    /// Lists ordered sequence entries strictly after `after_seq`, skipping `Replicated` writes
+    /// when `local_only` is true (to prevent replication echo loops).
+    pub fn list_seq_since(
+        &self,
+        after_seq: u64,
+        limit: usize,
+        local_only: bool,
+    ) -> Result<(u64, Vec<SeqEntry>), StorageError> {
+        self.with_read_db(|db| {
+            let rtx = db.begin_read().map_err(db_err)?;
+            let meta_tbl = rtx.open_table(META_TABLE).map_err(db_err)?;
+            let wm_guard = meta_tbl
+                .get(META_WATERMARK)
+                .map_err(db_err)?
+                .ok_or_else(|| StorageError::Db("missing watermark in index.redb".to_string()))?;
+            let wm = Watermark::decode(wm_guard.value())?;
+            let max_seq = wm.next_seq.saturating_sub(1);
+
+            if limit == 0 || after_seq == u64::MAX {
+                return Ok((max_seq, Vec::new()));
+            }
+
+            let seq_tbl = rtx.open_table(SEQ_INDEX_TABLE).map_err(db_err)?;
+            let blobs_tbl = rtx.open_table(BLOBS_TABLE).map_err(db_err)?;
+            let start = after_seq.saturating_add(1);
+            let mut out = Vec::new();
+            for item in seq_tbl.range(start..).map_err(db_err)? {
+                let (seq_k, val_g) = item.map_err(db_err)?;
+                let seq = seq_k.value();
+                let (origin, kind, sha256) = decode_seq_value(val_g.value())?;
+                if local_only && origin != WriteOrigin::Local {
+                    continue;
+                }
+                let blob_key = make_blob_key(
+                    kind,
+                    if sha256.is_some() { 32 } else { 0 },
+                    &sha256.unwrap_or([0u8; 32]),
+                );
+                let Some(loc_g) = blobs_tbl.get(blob_key.as_slice()).map_err(db_err)? else {
+                    continue;
+                };
+                let loc = BlobLocation::decode(loc_g.value())?;
+                if loc.seq != seq {
+                    continue;
+                }
+                out.push(SeqEntry {
+                    seq,
+                    origin,
+                    kind,
+                    sha256,
+                    payload_len: loc.payload_len,
+                });
+                if out.len() >= limit {
+                    break;
+                }
+            }
+            Ok((max_seq, out))
+        })
+    }
+
     pub fn flush_durable(&self) -> Result<(), StorageError> {
         self.with_write_db(|db| {
             let mut wtx = db.begin_write().map_err(db_err)?;
@@ -990,6 +1141,7 @@ impl RedbIndex {
             &mut redb::Table<u64, &[u8]>,
             &mut redb::Table<&[u8], &[u8]>,
             &mut redb::Table<&str, &[u8]>,
+            &mut redb::Table<u64, &[u8]>,
         ) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
         self.with_write_db(|db| {
@@ -1004,7 +1156,8 @@ impl RedbIndex {
                 let mut packs = wtx.open_table(PACKS_TABLE).map_err(db_err)?;
                 let mut locks = wtx.open_table(LOCKS_TABLE).map_err(db_err)?;
                 let mut meta = wtx.open_table(META_TABLE).map_err(db_err)?;
-                f(&mut blobs, &mut packs, &mut locks, &mut meta)?
+                let mut seq_idx = wtx.open_table(SEQ_INDEX_TABLE).map_err(db_err)?;
+                f(&mut blobs, &mut packs, &mut locks, &mut meta, &mut seq_idx)?
             };
             wtx.commit().map_err(db_err)?;
             Ok(res)
@@ -1270,6 +1423,7 @@ fn rebuild_db_files(
         wtx.set_durability(Durability::Immediate);
         {
             let mut blobs_tbl = wtx.open_table(BLOBS_TABLE).map_err(db_err)?;
+            let mut seq_tbl = wtx.open_table(SEQ_INDEX_TABLE).map_err(db_err)?;
             for (key, cand) in &live_winners {
                 let loc = BlobLocation {
                     vol_id: cand.vol_id,
@@ -1279,6 +1433,19 @@ fn rebuild_db_files(
                 };
                 blobs_tbl
                     .insert(key.as_slice(), loc.encode().as_slice())
+                    .map_err(db_err)?;
+                let sha256 = if key.len() == 33 {
+                    let mut d = [0u8; 32];
+                    d.copy_from_slice(&key[1..]);
+                    Some(d)
+                } else {
+                    None
+                };
+                seq_tbl
+                    .insert(
+                        cand.seq,
+                        encode_seq_value(WriteOrigin::Local, cand.kind, sha256).as_slice(),
+                    )
                     .map_err(db_err)?;
             }
 

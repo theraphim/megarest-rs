@@ -4,6 +4,7 @@ pub mod fd_cache;
 pub mod local_repo;
 pub mod multi_repo;
 pub mod pack_format;
+pub mod peer_state;
 pub mod redb_index;
 pub mod s3_repo;
 pub mod verify;
@@ -129,7 +130,7 @@ impl ObjectId {
 
 /// Validates `{group}` and `{repo}` segments against `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`.
 ///
-/// Disallowing leading `.` prevents collisions with `.trash-*`, `.purging-*`, and `.s3-locks.redb`.
+/// Disallowing leading `.` prevents collisions with `.trash-*`, `.purging-*`, `.snapshots`, and `.peer-state.redb`.
 pub fn validate_repo_or_group_name(name: &str) -> Result<(), String> {
     if name.is_empty() || name.len() > 128 {
         return Err(format!("invalid name length for {name:?} (expected 1..=128)"));
@@ -211,6 +212,8 @@ pub enum StorageError {
     InvalidInput(String),
     #[error("payload too large ({0} bytes)")]
     PayloadTooLarge(u64),
+    #[error("insufficient storage: {0}")]
+    InsufficientStorage(String),
     #[error("unsupported: {0}")]
     Unsupported(String),
     #[error("operation cancelled")]
