@@ -1,12 +1,20 @@
-# MegaRest authentication and per-group storage configuration.
-# Reloaded live on SIGHUP (`systemctl reload megarest`) or via the Admin UI Tools tab.
-# Add users/groups safely with: `megarest config user add ...` or `megarest hash`.
+# MegaRest authentication, per-group storage, replication, bcachefs snapshot,
+# and Tenant Self-Service User Portal (`/portal/`) configuration.
+#
+# Reloaded live on SIGHUP (`systemctl reload megarest`) or via the Admin UI `/tools` tab.
+# Prefer editing via CLI (`megarest config ...`) or the Admin UI, which automatically
+# sync edits over QUIC in 2-node mode or `If-Match` CAS in stateless S3 mode.
 
 [default]
 backend = "local"
 pack_target_size = "1GiB"
+# Optional group defaults (inherited unless overridden per group):
+# replicate = true
+# quota = "500GiB"
+# snapshot_schedule = "6h"
+# snapshot_retention = "7d:14,30d:6"
 
-# Global backup user example (can access all groups):
+# Global backup operator (Basic Auth across all groups; optional):
 # [[users]]
 # name = "backup"
 # password_hash = "$2b$12$..." # generate with: megarest hash
@@ -16,13 +24,97 @@ pack_target_size = "1GiB"
 [groups.default]
 backend = "local"
 
-# Example S3 group:
+# -----------------------------------------------------------------------------
+# Friend / Multi-Tenant Group Example (bcachefs subvolume, quota, tokens & replication)
+# -----------------------------------------------------------------------------
+# Note: Convert an existing plain group directory to a bcachefs subvolume with:
+#   megarest snapshot init-group alice
+#
+# [groups.alice]
+# backend = "local"
+# replicate = true
+# quota = "500GiB"
+# snapshot_schedule = "6h"
+# snapshot_retention = "7d:14,30d:6"
+#
+# # Group-scoped Basic Auth user (`/backup/alice/{repo}/`, optional):
+# [[groups.alice.users]]
+# name = "alice"
+# password_hash = "$2b$12$..." # generate with: megarest hash
+# can_delete = true
+# can_delete_repo = false
+#
+# # Scoped capability URL token (`/t/<mr1_secret>/{repo}/`):
+# # Generate & print one-time secret via CLI or User Portal:
+# #   megarest config group token add --group=alice laptop --repos=laptop,workstation --can-delete
+# [[groups.alice.tokens]]
+# id = "laptop"
+# token_hash = "<64-hex sha256 of mr1_...>"
+# can_delete = true
+# can_delete_repo = false
+# repos = ["laptop"]
+# # expires_unix = 1800000000
+
+# -----------------------------------------------------------------------------
+# S3-Backed Group Example (shares MEGAREST_CONFIG_S3_* defaults when omitted)
+# -----------------------------------------------------------------------------
 # [groups.offsite]
 # backend = "s3"
-# s3_endpoint = "https://s3.example.internal"
-# s3_bucket = "restic-backups"
-# s3_prefix = "offsite"
-# s3_region = "us-east-1"
-# s3_access_key = "ACCESS_KEY"
-# s3_secret_key_file = "/etc/megarest/offsite-s3.secret"
-# s3_path_style = true
+# s3_prefix = "offsite" # isolates keys inside the bucket cleanly
+# quota = "2TiB"
+# # Optional overrides when using a separate bucket/endpoint from MEGAREST_CONFIG_S3_*:
+# # s3_endpoint = "https://s3.example.internal"
+# # s3_bucket = "restic-backups"
+# # s3_region = "us-east-1"
+# # s3_access_key = "ACCESS_KEY"
+# # s3_secret_key_file = "/etc/megarest/offsite-s3.secret"
+# # s3_path_style = true
+
+# -----------------------------------------------------------------------------
+# Tenant Self-Service User Portal (`/portal/`)
+# -----------------------------------------------------------------------------
+# Enable `/portal/` via MEGAREST_PORTAL_ENABLED=true and/or megarest-portal.socket.
+# Set MEGAREST_PORTAL_PUBLIC_URL="https://backup.example.com" so OAuth2 callbacks
+# use `<public_url>/portal/auth/<provider_id>/callback`.
+#
+# # Google OIDC SSO (requires verified email matching `[[portal_users]].identities`,
+# # default-deny for unknown Google accounts; auto-pins `google:sub:<sub>` on first login):
+# [[portal_providers]]
+# id = "google"
+# kind = "google"
+# display_name = "Google"
+# client_id = "1234567890-abc.apps.googleusercontent.com"
+# client_secret_file = "/etc/megarest/google-oauth.secret"
+#
+# # GitHub OAuth2 SSO (uses `/user` + verified `/user/emails`, default-deny for
+# # unknown GitHub accounts; auto-pins immutable `github:id:<numeric_id>` on first login):
+# [[portal_providers]]
+# id = "github"
+# kind = "github"
+# display_name = "GitHub"
+# client_id = "Ov23liExampleClientId"
+# client_secret_env = "MEGAREST_PORTAL_GITHUB_SECRET"
+#
+# # Private OIDC Provider (Authentik, Keycloak, Pocket ID, etc.) with optional claim mapping:
+# [[portal_providers]]
+# id = "sso"
+# kind = "oidc"
+# display_name = "Homelab SSO"
+# issuer = "https://auth.example.com/application/o/megarest/"
+# client_id = "megarest-portal"
+# client_secret_file = "/etc/megarest/oidc.secret"
+# groups_claim = "groups"
+# group_prefix = "megarest:"
+#
+# # Portal human user accounts (never valid for `/backup/` or `/t/` API endpoints):
+# [[portal_users]]
+# username = "alice"
+# # password_hash = "$2b$12$..." # optional if SSO-only; set via invite or `megarest hash`
+# groups = ["alice"]
+# identities = ["google:alice@gmail.com", "github:alice-gh"]
+# # Populated automatically on first Google/GitHub login or invite acceptance:
+# # pinned_identities = ["google:sub:10987654321", "github:id:123456"]
+#
+# # Invite friends safely without manually editing secrets here:
+# #   megarest config portal-invite create alice --group alice --ttl 72h
+# # One-time invites are stored in `[[portal_invites]]` using only their SHA-256 hash.

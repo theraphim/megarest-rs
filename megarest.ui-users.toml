@@ -1,6 +1,8 @@
 # MegaRest Admin UI operator credentials (bcrypt only; empty fails closed until populated).
 # Reloaded live on SIGHUP (`systemctl reload megarest`) or POST /tools/reload.
-# Generate a bcrypt password hash with: megarest hash
+# Manage safely across local files, QUIC peers, and S3 ConfigStore with:
+#   megarest ui-user add admin
+#   megarest hash
 
 # [[users]]
 # username = "admin"

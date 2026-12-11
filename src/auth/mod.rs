@@ -2446,4 +2446,17 @@ expires_unix = 1900000000
             "expires_unix must be greater than zero",
         );
     }
+
+    #[test]
+    fn packaged_sample_configs_parse_and_compile_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw_cfg = include_str!("../../megarest.config.toml");
+        let doc = AuthConfigFile::parse(raw_cfg).unwrap();
+        let compiled = CompiledAuth::from_file_doc(&doc, dir.path(), 1024 * 1024).unwrap();
+        assert!(compiled.groups.contains_key("default"));
+
+        let raw_ui = include_str!("../../megarest.ui-users.toml");
+        let ui_tbl = crate::ui::users::UiUsersTable::parse(raw_ui).unwrap();
+        assert!(ui_tbl.is_empty());
+    }
 }
