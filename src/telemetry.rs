@@ -144,6 +144,18 @@ fn describe_all_metrics() {
         "megarest_peer_sync_ops_total",
         "Synchronous peer-first coordination operations by op and result"
     );
+    metrics::describe_gauge!(
+        "megarest_peer_config_version",
+        "Current replicated config.toml [meta].version tracked on this node"
+    );
+    metrics::describe_gauge!(
+        "megarest_peer_config_conflict",
+        "Whether a concurrent-edit conflict is pending on config.toml or ui-users.toml (1 or 0)"
+    );
+    metrics::describe_counter!(
+        "megarest_config_store_sync_total",
+        "ConfigStore write and poll sync operations by backend and result"
+    );
 
     metrics::describe_gauge!(
         "megarest_repo_disk_bytes",
@@ -496,6 +508,14 @@ pub fn refresh_peer_metrics(status: &crate::peer::PeerLinkStatus) {
     metrics::gauge!("megarest_peer_standalone_mode")
         .set(if status.standalone_mode { 1.0 } else { 0.0 });
     metrics::gauge!("megarest_peer_needs_rebootstrap").set(needs_rebootstrap);
+    metrics::gauge!("megarest_peer_config_version").set(status.config_version as f64);
+    metrics::gauge!("megarest_peer_config_conflict").set(
+        if status.config_conflict || status.ui_users_conflict {
+            1.0
+        } else {
+            0.0
+        },
+    );
 }
 
 /// Synchronizes memory-only per-repo replication gauges from a cached [`crate::peer::ReplicationMetricsSnapshot`].
@@ -535,4 +555,14 @@ pub fn record_peer_healed_blob() {
 pub fn record_peer_sync_op(op: &'static str, result: &'static str) {
     let _ = init_prometheus();
     metrics::counter!("megarest_peer_sync_ops_total", "op" => op, "result" => result).increment(1);
+}
+
+pub fn record_config_store_sync(backend: &'static str, result: &'static str) {
+    let _ = init_prometheus();
+    metrics::counter!(
+        "megarest_config_store_sync_total",
+        "backend" => backend,
+        "result" => result
+    )
+    .increment(1);
 }

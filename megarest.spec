@@ -66,9 +66,9 @@ install -d -m 0750 %{buildroot}%{_sharedstatedir}/%{name}
 %{_unitdir}/megarest-peer@.socket
 %{_sysusersdir}/%{name}.conf
 %attr(0640,root,megarest) %config(noreplace) %{_sysconfdir}/sysconfig/megarest
-%dir %attr(0755,root,root) %{_sysconfdir}/%{name}
-%attr(0640,root,megarest) %config(noreplace) %{_sysconfdir}/%{name}/config.toml
-%attr(0640,root,megarest) %config(noreplace) %{_sysconfdir}/%{name}/ui-users.toml
+%dir %attr(0750,megarest,megarest) %{_sysconfdir}/%{name}
+%attr(0640,megarest,megarest) %config(noreplace) %{_sysconfdir}/%{name}/config.toml
+%attr(0640,megarest,megarest) %config(noreplace) %{_sysconfdir}/%{name}/ui-users.toml
 %dir %attr(0750,megarest,megarest) %{_sharedstatedir}/%{name}
 
 %changelog

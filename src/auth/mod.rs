@@ -523,6 +523,15 @@ impl CompiledAuth {
         base_path: &Path,
         default_pack_target_size: u64,
     ) -> Result<Self, String> {
+        Self::from_file_doc_with_s3_defaults(doc, base_path, default_pack_target_size, None)
+    }
+
+    pub fn from_file_doc_with_s3_defaults(
+        doc: &AuthConfigFile,
+        base_path: &Path,
+        default_pack_target_size: u64,
+        config_s3: Option<&crate::config::ConfigS3Config>,
+    ) -> Result<Self, String> {
         let global_users = compile_user_map("global", &doc.users)?;
 
         let mut def_quota = None;
@@ -595,16 +604,20 @@ impl CompiledAuth {
                     EffectiveBackend::Local { pack_target_size }
                 }
                 BackendKind::S3 => {
-                    let endpoint = gcfg
+                    let group_endpoint = gcfg
                         .s3_endpoint
                         .as_deref()
                         .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| {
-                            def.and_then(|d| d.s3_endpoint.as_deref())
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                        })
+                        .filter(|s| !s.is_empty());
+                    let default_endpoint = def
+                        .and_then(|d| d.s3_endpoint.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let endpoint_overridden = group_endpoint.is_some() || default_endpoint.is_some();
+
+                    let endpoint = group_endpoint
+                        .or(default_endpoint)
+                        .or_else(|| config_s3.map(|s| s.endpoint.as_str()))
                         .ok_or_else(|| format!("{scope}: missing s3_endpoint"))?
                         .to_string();
 
@@ -618,6 +631,7 @@ impl CompiledAuth {
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
                         })
+                        .or_else(|| config_s3.map(|s| s.bucket.as_str()))
                         .ok_or_else(|| format!("{scope}: missing s3_bucket"))?
                         .to_string();
 
@@ -631,6 +645,7 @@ impl CompiledAuth {
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
                         })
+                        .or_else(|| config_s3.map(|s| s.access_key.as_str()))
                         .ok_or_else(|| format!("{scope}: missing s3_access_key"))?
                         .to_string();
 
@@ -645,7 +660,10 @@ impl CompiledAuth {
                     };
                     let secret_key = group_secret
                         .or(default_secret)
-                        .ok_or_else(|| format!("{scope}: missing s3_secret_key or s3_secret_key_file"))?;
+                        .or_else(|| config_s3.map(|s| s.secret_key.clone()))
+                        .ok_or_else(|| {
+                            format!("{scope}: missing s3_secret_key or s3_secret_key_file")
+                        })?;
 
                     let prefix = gcfg
                         .s3_prefix
@@ -665,6 +683,7 @@ impl CompiledAuth {
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
                         })
+                        .or_else(|| config_s3.map(|s| s.region.as_str()))
                         .unwrap_or("us-east-1")
                         .to_string();
 
@@ -672,19 +691,25 @@ impl CompiledAuth {
                         .s3_use_ssl
                         .or_else(|| def.and_then(|d| d.s3_use_ssl))
                         .unwrap_or_else(|| {
-                            endpoint.len() >= 8
-                                && endpoint[..8].eq_ignore_ascii_case("https://")
+                            if !endpoint_overridden && let Some(s3) = config_s3 {
+                                s3.use_ssl
+                            } else {
+                                endpoint.len() >= 8
+                                    && endpoint[..8].eq_ignore_ascii_case("https://")
+                            }
                         });
 
                     let path_style = gcfg
                         .s3_path_style
                         .or_else(|| def.and_then(|d| d.s3_path_style))
+                        .or_else(|| config_s3.map(|s| s.path_style))
                         .unwrap_or(true);
 
                     let ca_file = gcfg
                         .s3_ca_file
                         .clone()
-                        .or_else(|| def.and_then(|d| d.s3_ca_file.clone()));
+                        .or_else(|| def.and_then(|d| d.s3_ca_file.clone()))
+                        .or_else(|| config_s3.and_then(|s| s.ca_file.clone()));
 
                     EffectiveBackend::S3(EffectiveS3Config {
                         endpoint,
@@ -796,6 +821,12 @@ impl CompiledAuth {
             tokens_by_hash,
             dummy_bcrypt_hash,
         })
+    }
+
+    pub fn is_all_s3(&self) -> bool {
+        self.groups
+            .values()
+            .all(|g| matches!(g.backend, EffectiveBackend::S3(_)))
     }
 }
 
@@ -1587,5 +1618,83 @@ token_hash = "{tok1_hash}"
         );
         let doc_dup = AuthConfigFile::parse(&dup_tok).unwrap();
         assert!(CompiledAuth::from_file_doc(&doc_dup, dir.path(), DEFAULT_PACK_TARGET_SIZE).is_err());
+    }
+
+    #[test]
+    fn compiled_auth_inherits_s3_config_defaults_without_prefix_leakage() {
+        let dir = tempfile::tempdir().unwrap();
+        let s3_defaults = crate::config::ConfigS3Config {
+            endpoint: "http://127.0.0.1:9000".to_string(),
+            bucket: "shared-bkt".to_string(),
+            prefix: "_megarest".to_string(),
+            access_key: "ak-global".to_string(),
+            secret_key: "sk-global".to_string(),
+            region: "eu-central-1".to_string(),
+            use_ssl: false,
+            path_style: false,
+            ca_file: Some(PathBuf::from("/etc/ssl/custom-ca.pem")),
+            poll_interval: Duration::from_secs(15),
+        };
+
+        let toml_text = r#"
+[default]
+backend = "s3"
+
+[groups.alice]
+
+[groups.bob]
+s3_bucket = "bob-dedicated"
+s3_prefix = "bob-custom"
+s3_path_style = true
+"#;
+        let doc = AuthConfigFile::parse(toml_text).unwrap();
+        let compiled = CompiledAuth::from_file_doc_with_s3_defaults(
+            &doc,
+            dir.path(),
+            DEFAULT_PACK_TARGET_SIZE,
+            Some(&s3_defaults),
+        )
+        .unwrap();
+        assert!(compiled.is_all_s3());
+
+        let alice = match &compiled.groups["alice"].backend {
+            EffectiveBackend::S3(c) => c,
+            _ => panic!("expected alice to inherit s3"),
+        };
+        assert_eq!(alice.endpoint, "http://127.0.0.1:9000");
+        assert_eq!(alice.bucket, "shared-bkt");
+        assert_eq!(alice.prefix, "alice");
+        assert_eq!(alice.access_key, "ak-global");
+        assert_eq!(alice.secret_key, "sk-global");
+        assert_eq!(alice.region, "eu-central-1");
+        assert!(!alice.use_ssl);
+        assert!(!alice.path_style);
+        assert_eq!(alice.ca_file.as_deref(), Some(Path::new("/etc/ssl/custom-ca.pem")));
+
+        let bob = match &compiled.groups["bob"].backend {
+            EffectiveBackend::S3(c) => c,
+            _ => panic!("expected bob to use s3"),
+        };
+        assert_eq!(bob.bucket, "bob-dedicated");
+        assert_eq!(bob.prefix, "bob-custom");
+        assert!(bob.path_style);
+        assert_eq!(bob.access_key, "ak-global");
+
+        // Adding a local group flips is_all_s3() to false.
+        let mixed_toml = r#"
+[groups.cloud]
+backend = "s3"
+[groups.localdisk]
+backend = "local"
+"#;
+        let doc_mixed = AuthConfigFile::parse(mixed_toml).unwrap();
+        let compiled_mixed = CompiledAuth::from_file_doc_with_s3_defaults(
+            &doc_mixed,
+            dir.path(),
+            DEFAULT_PACK_TARGET_SIZE,
+            Some(&s3_defaults),
+        )
+        .unwrap();
+        assert!(!compiled_mixed.is_all_s3());
     }
 }

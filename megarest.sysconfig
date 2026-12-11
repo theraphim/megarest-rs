@@ -2,6 +2,22 @@
 MEGAREST_BASE_PATH="/var/lib/megarest"
 MEGAREST_AUTH_CONFIG_FILE="/etc/megarest/config.toml"
 
+# Stateless S3 ConfigStore (mutually exclusive with MEGAREST_PEER_ENABLED=true)
+# Setting MEGAREST_CONFIG_S3_BUCKET stores config.toml, ui-users.toml, and shared ui-session.secret
+# in S3, provides default S3 credentials for [default]/S3 groups, and requires zero local disk when
+# all groups use backend = "s3".
+#MEGAREST_CONFIG_S3_ENDPOINT=""
+#MEGAREST_CONFIG_S3_BUCKET=""
+#MEGAREST_CONFIG_S3_PREFIX="_megarest"
+#MEGAREST_CONFIG_S3_ACCESS_KEY=""
+#MEGAREST_CONFIG_S3_SECRET_KEY=""
+#MEGAREST_CONFIG_S3_SECRET_KEY_FILE=""
+#MEGAREST_CONFIG_S3_REGION="us-east-1"
+#MEGAREST_CONFIG_S3_USE_SSL=""
+#MEGAREST_CONFIG_S3_PATH_STYLE="true"
+#MEGAREST_CONFIG_S3_CA_FILE=""
+#MEGAREST_CONFIG_S3_POLL_INTERVAL="15s"
+
 # Listeners (beyond systemd socket activation; if none, binds 127.0.0.1:18183)
 #MEGAREST_LISTEN_HTTP="127.0.0.1:18183"
 #MEGAREST_LISTEN_HTTPS=""

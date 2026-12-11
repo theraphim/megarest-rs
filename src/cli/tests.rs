@@ -754,6 +754,12 @@ fn peer_cli_keygen_init_and_prometheus_metrics() {
         rtt_ms: Some(12.5),
         remote_free_bytes: Some(1024),
         last_error: None,
+        config_version: 7,
+        config_conflict: true,
+        ui_users_version: 2,
+        ui_users_conflict: false,
+        peer_config_meta: None,
+        peer_ui_users_meta: None,
     });
     let metrics_text = telemetry::render_metrics();
     for line in [
@@ -762,6 +768,8 @@ fn peer_cli_keygen_init_and_prometheus_metrics() {
         "megarest_peer_cluster_epoch 3",
         "megarest_peer_standalone_mode 1",
         "megarest_peer_needs_rebootstrap 0",
+        "megarest_peer_config_version 7",
+        "megarest_peer_config_conflict 1",
     ] {
         assert!(
             metrics_text.contains(line),

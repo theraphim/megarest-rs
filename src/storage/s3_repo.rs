@@ -137,6 +137,60 @@ pub struct S3GroupClient {
     counters: Arc<S3OpCounters>,
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_s3_object_store(
+    endpoint: &str,
+    bucket: &str,
+    access_key: &str,
+    secret_key: &str,
+    region: &str,
+    use_ssl: bool,
+    path_style: bool,
+    ca_file: Option<&Path>,
+) -> Result<Arc<dyn ObjectStore>, StorageError> {
+    let resolved_endpoint = if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
+        endpoint.to_string()
+    } else if use_ssl {
+        format!("https://{endpoint}")
+    } else {
+        format!("http://{endpoint}")
+    };
+    let allow_http = resolved_endpoint.starts_with("http://") || !use_ssl;
+
+    let mut client_opts = ClientOptions::new()
+        .with_allow_http(allow_http)
+        .with_pool_max_idle_per_host(32)
+        .with_pool_idle_timeout(Duration::from_secs(90))
+        .with_connect_timeout(Duration::from_secs(10))
+        .with_timeout(Duration::from_secs(300));
+
+    if let Some(ca_path) = ca_file {
+        let pem_bytes = fs::read(ca_path).map_err(|e| {
+            StorageError::InvalidInput(format!(
+                "failed to read s3_ca_file {}: {e}",
+                ca_path.display()
+            ))
+        })?;
+        for cert in parse_pem_certificates(&pem_bytes, ca_path)? {
+            client_opts = client_opts.with_root_certificate(cert);
+        }
+    }
+
+    let s3 = AmazonS3Builder::new()
+        .with_endpoint(resolved_endpoint)
+        .with_bucket_name(bucket)
+        .with_access_key_id(access_key)
+        .with_secret_access_key(secret_key)
+        .with_region(region)
+        .with_allow_http(allow_http)
+        .with_virtual_hosted_style_request(!path_style)
+        .with_client_options(client_opts)
+        .build()
+        .map_err(|e| StorageError::Other(format!("failed to build S3 client: {e}")))?;
+
+    Ok(Arc::new(s3))
+}
+
 impl S3GroupClient {
     pub fn from_config(
         group: String,
@@ -144,51 +198,21 @@ impl S3GroupClient {
         cache: Arc<S3FifoCache>,
         storage_cfg: &StorageConfig,
     ) -> Result<Self, StorageError> {
-        let endpoint =
-            if cfg.endpoint.starts_with("http://") || cfg.endpoint.starts_with("https://") {
-                cfg.endpoint.clone()
-            } else if cfg.use_ssl {
-                format!("https://{}", cfg.endpoint)
-            } else {
-                format!("http://{}", cfg.endpoint)
-            };
-        let allow_http = endpoint.starts_with("http://") || !cfg.use_ssl;
-
-        let mut client_opts = ClientOptions::new()
-            .with_allow_http(allow_http)
-            .with_pool_max_idle_per_host(32)
-            .with_pool_idle_timeout(Duration::from_secs(90))
-            .with_connect_timeout(Duration::from_secs(10))
-            .with_timeout(Duration::from_secs(300));
-
-        if let Some(ca_path) = &cfg.ca_file {
-            let pem_bytes = fs::read(ca_path).map_err(|e| {
-                StorageError::InvalidInput(format!(
-                    "failed to read s3_ca_file {}: {e}",
-                    ca_path.display()
-                ))
-            })?;
-            for cert in parse_pem_certificates(&pem_bytes, ca_path)? {
-                client_opts = client_opts.with_root_certificate(cert);
-            }
-        }
-
-        let s3 = AmazonS3Builder::new()
-            .with_endpoint(endpoint)
-            .with_bucket_name(&cfg.bucket)
-            .with_access_key_id(&cfg.access_key)
-            .with_secret_access_key(&cfg.secret_key)
-            .with_region(&cfg.region)
-            .with_allow_http(allow_http)
-            .with_virtual_hosted_style_request(!cfg.path_style)
-            .with_client_options(client_opts)
-            .build()
-            .map_err(|e| StorageError::Other(format!("failed to build S3 client: {e}")))?;
+        let store = build_s3_object_store(
+            &cfg.endpoint,
+            &cfg.bucket,
+            &cfg.access_key,
+            &cfg.secret_key,
+            &cfg.region,
+            cfg.use_ssl,
+            cfg.path_style,
+            cfg.ca_file.as_deref(),
+        )?;
 
         Ok(Self::from_store(
             group,
             cfg.prefix.clone(),
-            Arc::new(s3),
+            store,
             cache,
             storage_cfg.stage_mem_limit,
             storage_cfg.max_upload_size,

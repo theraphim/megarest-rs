@@ -31,11 +31,15 @@ pub struct ClusterMeta {
     pub config_updated_unix: u64,
     pub config_origin_node: [u8; 16],
     pub config_sha256: [u8; 32],
+    #[serde(default)]
+    pub config_synced_sha256: [u8; 32],
     pub config_conflict: bool,
     pub ui_users_version: u64,
     pub ui_users_updated_unix: u64,
     pub ui_users_origin_node: [u8; 16],
     pub ui_users_sha256: [u8; 32],
+    #[serde(default)]
+    pub ui_users_synced_sha256: [u8; 32],
     pub ui_users_conflict: bool,
 }
 
@@ -50,11 +54,13 @@ impl ClusterMeta {
             config_updated_unix: 0,
             config_origin_node: [0; 16],
             config_sha256: [0; 32],
+            config_synced_sha256: [0; 32],
             config_conflict: false,
             ui_users_version: 0,
             ui_users_updated_unix: 0,
             ui_users_origin_node: [0; 16],
             ui_users_sha256: [0; 32],
+            ui_users_synced_sha256: [0; 32],
             ui_users_conflict: false,
         }
     }
@@ -224,6 +230,18 @@ impl PeerStateStore {
         self.update_meta(|meta| {
             meta.cluster_epoch = meta.cluster_epoch.saturating_add(1);
             meta.standalone_mode = true;
+            Ok(())
+        })
+    }
+
+    /// Clears the persisted concurrent-edit conflict flag for `config.toml` or `ui-users.toml`.
+    pub fn clear_config_conflict(&self, is_ui_users: bool) -> Result<ClusterMeta, StorageError> {
+        self.update_meta(|meta| {
+            if is_ui_users {
+                meta.ui_users_conflict = false;
+            } else {
+                meta.config_conflict = false;
+            }
             Ok(())
         })
     }

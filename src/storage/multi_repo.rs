@@ -847,6 +847,7 @@ pub struct StorageManager {
     local: Arc<MultiRepo>,
     s3_groups: ArcSwap<HashMap<String, Arc<S3GroupClient>>>,
     storage_cfg: StorageConfig,
+    stateless_s3: bool,
     cancel: CancellationToken,
     fs_free_cache: SyncMutex<(Option<Instant>, u64)>,
     fs_free_bytes_atomic: AtomicU64,
@@ -860,10 +861,31 @@ impl StorageManager {
         storage_cfg: StorageConfig,
         cancel: CancellationToken,
     ) -> Result<Self, StorageError> {
-        fs::create_dir_all(&storage_cfg.base_path)?;
-        let initial_free = statvfs(&storage_cfg.base_path)
-            .map(|d| d.available_bytes)
-            .unwrap_or(0);
+        Self::open_internal(storage_cfg, cancel, false)
+    }
+
+    /// Opens `StorageManager` in zero-local-disk stateless S3 mode without creating or probing
+    /// `$MEGAREST_BASE_PATH`.
+    pub fn open_stateless_s3(
+        storage_cfg: StorageConfig,
+        cancel: CancellationToken,
+    ) -> Result<Self, StorageError> {
+        Self::open_internal(storage_cfg, cancel, true)
+    }
+
+    fn open_internal(
+        storage_cfg: StorageConfig,
+        cancel: CancellationToken,
+        stateless_s3: bool,
+    ) -> Result<Self, StorageError> {
+        let initial_free = if stateless_s3 {
+            0
+        } else {
+            fs::create_dir_all(&storage_cfg.base_path)?;
+            statvfs(&storage_cfg.base_path)
+                .map(|d| d.available_bytes)
+                .unwrap_or(0)
+        };
         let local = Arc::new(MultiRepo::new(
             storage_cfg.base_path.clone(),
             storage_cfg.clone(),
@@ -873,6 +895,7 @@ impl StorageManager {
             local,
             s3_groups: ArcSwap::from_pointee(HashMap::new()),
             storage_cfg,
+            stateless_s3,
             cancel,
             fs_free_cache: SyncMutex::new((Some(Instant::now()), initial_free)),
             fs_free_bytes_atomic: AtomicU64::new(initial_free),
@@ -880,6 +903,11 @@ impl StorageManager {
             warm_handles: Mutex::new(Vec::new()),
             bg_handles: Mutex::new(Vec::new()),
         })
+    }
+
+    #[inline]
+    pub fn is_stateless_s3(&self) -> bool {
+        self.stateless_s3
     }
 
     #[inline]
@@ -950,6 +978,13 @@ impl StorageManager {
             }
         }
 
+        if self.stateless_s3 && !local_groups.is_empty() {
+            return Err(StorageError::InvalidInput(format!(
+                "stateless S3 mode (zero local disk) cannot enable local storage groups: {:?}",
+                local_groups
+            )));
+        }
+
         let s3_clients: Vec<Arc<S3GroupClient>> = new_s3.values().cloned().collect();
         self.s3_groups.store(Arc::new(new_s3));
 
@@ -1009,23 +1044,25 @@ impl StorageManager {
     }
 
     pub async fn spawn_background_tasks(self: &Arc<Self>) {
-        self.local.spawn_background_tasks().await;
-
         let mut bg = self.bg_handles.lock().await;
 
-        let mgr_fs = Arc::clone(self);
-        bg.push(tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(10));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tokio::select! {
-                    _ = mgr_fs.cancel.cancelled() => break,
-                    _ = interval.tick() => {
-                        let _ = mgr_fs.refresh_free_bytes_async(true).await;
+        if !self.stateless_s3 {
+            self.local.spawn_background_tasks().await;
+
+            let mgr_fs = Arc::clone(self);
+            bg.push(tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(10));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = mgr_fs.cancel.cancelled() => break,
+                        _ = interval.tick() => {
+                            let _ = mgr_fs.refresh_free_bytes_async(true).await;
+                        }
                     }
                 }
-            }
-        }));
+            }));
+        }
 
         let s3_interval = self.storage_cfg.s3_stats_refresh_interval;
         if !s3_interval.is_zero() {
@@ -1057,6 +1094,9 @@ impl StorageManager {
     }
 
     pub async fn refresh_free_bytes_async(&self, force: bool) -> Option<u64> {
+        if self.stateless_s3 {
+            return None;
+        }
         if !force {
             let g = self.fs_free_cache.lock();
             if let (Some(ts), cached) = *g

@@ -39,6 +39,14 @@ pub enum PeerConnectionState {
     NeedsRebootstrap,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub struct PeerTargetMeta {
+    pub version: u64,
+    pub updated_unix: u64,
+    pub origin_node: [u8; 16],
+    pub sha256: [u8; 32],
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PeerLinkStatus {
     pub state: PeerConnectionState,
@@ -58,6 +66,12 @@ pub struct PeerLinkStatus {
     pub rtt_ms: Option<f64>,
     pub remote_free_bytes: Option<u64>,
     pub last_error: Option<String>,
+    pub config_version: u64,
+    pub config_conflict: bool,
+    pub ui_users_version: u64,
+    pub ui_users_conflict: bool,
+    pub peer_config_meta: Option<PeerTargetMeta>,
+    pub peer_ui_users_meta: Option<PeerTargetMeta>,
 }
 
 #[derive(Debug, Error)]
@@ -253,6 +267,12 @@ impl PeerTransport {
             rtt_ms: None,
             remote_free_bytes: None,
             last_error: None,
+            config_version: meta.config_version,
+            config_conflict: meta.config_conflict,
+            ui_users_version: meta.ui_users_version,
+            ui_users_conflict: meta.ui_users_conflict,
+            peer_config_meta: None,
+            peer_ui_users_meta: None,
         };
 
         let (conn_events_tx, _) = watch::channel((0u64, PeerConnectionState::Disconnected));
@@ -302,7 +322,38 @@ impl PeerTransport {
         let mut st = self.status.read().clone();
         st.cluster_epoch = meta.cluster_epoch;
         st.standalone_mode = meta.standalone_mode;
+        st.config_version = meta.config_version;
+        st.config_conflict = meta.config_conflict;
+        st.ui_users_version = meta.ui_users_version;
+        st.ui_users_conflict = meta.ui_users_conflict;
         st
+    }
+
+    pub fn peer_target_meta(&self, is_ui_users: bool) -> Option<PeerTargetMeta> {
+        let st = self.status.read();
+        if is_ui_users {
+            st.peer_ui_users_meta
+        } else {
+            st.peer_config_meta
+        }
+    }
+
+    pub fn peer_node_id(&self) -> Option<[u8; 16]> {
+        let st = self.status.read();
+        let hex_str = st.peer_node_id_hex.as_deref()?;
+        let bytes = hex::decode(hex_str).ok()?;
+        bytes.try_into().ok()
+    }
+
+    pub fn update_peer_target_meta(&self, is_ui_users: bool, meta: PeerTargetMeta) {
+        let mut st = self.status.write();
+        if st.state == PeerConnectionState::Connected {
+            if is_ui_users {
+                st.peer_ui_users_meta = Some(meta);
+            } else {
+                st.peer_config_meta = Some(meta);
+            }
+        }
     }
 
     pub fn is_connected(&self) -> bool {
@@ -341,6 +392,8 @@ impl PeerTransport {
             st.connected_since_unix = None;
             st.rtt_ms = None;
             st.peer_cluster_epoch = None;
+            st.peer_config_meta = None;
+            st.peer_ui_users_meta = None;
             st.last_error = Some("local cluster epoch bumped".to_string());
         }
         let conn_gen = self.conn_event_gen.load(Ordering::Relaxed);
@@ -366,6 +419,8 @@ impl PeerTransport {
             st.connected_since_unix = None;
             st.rtt_ms = None;
             st.peer_cluster_epoch = None;
+            st.peer_config_meta = None;
+            st.peer_ui_users_meta = None;
             st.last_error = None;
         }
         let conn_gen = self.conn_event_gen.load(Ordering::Relaxed);
@@ -675,12 +730,27 @@ impl PeerTransport {
             return Err(PeerError::Handshake(msg));
         }
 
+        let peer_config_meta = PeerTargetMeta {
+            version: ack.config_version,
+            updated_unix: ack.config_updated_unix,
+            origin_node: ack.config_origin_node,
+            sha256: ack.config_sha256,
+        };
+        let peer_ui_users_meta = PeerTargetMeta {
+            version: ack.ui_users_version,
+            updated_unix: ack.ui_users_updated_unix,
+            origin_node: ack.ui_users_origin_node,
+            sha256: ack.ui_users_sha256,
+        };
+
         self.install_connection(
             conn,
             ConnDirection::Outbound,
             ack.node_id,
             ack.cluster_epoch,
             ack.standalone_mode,
+            peer_config_meta,
+            peer_ui_users_meta,
         )
         .await;
         Ok(())
@@ -725,12 +795,27 @@ impl PeerTransport {
         write_frame_header(&mut send, PeerOp::Hello, &ack).await?;
         send.finish().map_err(|_| PeerError::NotConnected)?;
 
+        let peer_config_meta = PeerTargetMeta {
+            version: req.config_version,
+            updated_unix: req.config_updated_unix,
+            origin_node: req.config_origin_node,
+            sha256: req.config_sha256,
+        };
+        let peer_ui_users_meta = PeerTargetMeta {
+            version: req.ui_users_version,
+            updated_unix: req.ui_users_updated_unix,
+            origin_node: req.ui_users_origin_node,
+            sha256: req.ui_users_sha256,
+        };
+
         self.install_connection(
             conn,
             ConnDirection::Inbound,
             req.node_id,
             req.cluster_epoch,
             req.standalone_mode,
+            peer_config_meta,
+            peer_ui_users_meta,
         )
         .await;
         Ok(())
@@ -741,6 +826,8 @@ impl PeerTransport {
             let mut st = self.status.write();
             st.state = PeerConnectionState::NeedsRebootstrap;
             st.peer_cluster_epoch = Some(peer_epoch);
+            st.peer_config_meta = None;
+            st.peer_ui_users_meta = None;
             st.last_error = Some(reason);
         }
         let conn_gen = self.conn_event_gen.load(Ordering::Relaxed);
@@ -750,6 +837,7 @@ impl PeerTransport {
         self.conn_notify.notify_waiters();
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn install_connection(
         self: &Arc<Self>,
         conn: quinn::Connection,
@@ -757,6 +845,8 @@ impl PeerTransport {
         peer_node_id: [u8; 16],
         peer_cluster_epoch: u64,
         peer_standalone_mode: bool,
+        peer_config_meta: PeerTargetMeta,
+        peer_ui_users_meta: PeerTargetMeta,
     ) {
         let local_node_id = self.peer_state.meta().node_id;
         let peer_cert = extract_peer_cert_info(&conn);
@@ -807,6 +897,8 @@ impl PeerTransport {
             st.peer_cluster_epoch = Some(peer_cluster_epoch);
             st.peer_standalone_mode = Some(peer_standalone_mode);
             st.peer_cert = peer_cert;
+            st.peer_config_meta = Some(peer_config_meta);
+            st.peer_ui_users_meta = Some(peer_ui_users_meta);
             st.connected_since_unix = Some(unix_now_secs());
             st.last_error = None;
         }
@@ -855,6 +947,8 @@ impl PeerTransport {
                 st.remote_addr = None;
                 st.connected_since_unix = None;
                 st.rtt_ms = None;
+                st.peer_config_meta = None;
+                st.peer_ui_users_meta = None;
             }
             let conn_gen = self.conn_event_gen.load(Ordering::Relaxed);
             let _ = self

@@ -1,8 +1,10 @@
 //! Server bootstrap, systemd socket activation, listener policies, SIGHUP reload, and shutdown.
 
+use std::future::Future;
 use std::os::fd::FromRawFd;
 use std::os::unix::io::OwnedFd;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,8 +15,11 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::auth::{AuthConfigFile, AuthStore, CompiledAuth};
+use crate::auth::AuthStore;
 use crate::config::{Config, UiConfig};
+use crate::config_store::{
+    ConfigStore, ConfigStoreError, ConfigTarget, ConfigValidator, S3PollState,
+};
 use crate::http::handlers::{AppState, UiRouter};
 use crate::http::telemetry::{HttpTelemetry, ListenerDescription, ListenerKind, ListenerPolicy};
 use crate::http::{
@@ -23,7 +28,7 @@ use crate::http::{
     spawn_unix_listener_with_policy,
 };
 use crate::peer::{PeerReplicationEngine, PeerRpcHandler, PeerTransport};
-use crate::reload::{ReloadTrigger, Reloader};
+use crate::reload::{AsyncReloadHookFn, ReloadTrigger, Reloader};
 use crate::storage::fd_cache::statvfs;
 use crate::storage::multi_repo::StorageManager;
 use crate::storage::peer_state::PeerStateStore;
@@ -32,10 +37,11 @@ use crate::telemetry;
 pub struct UiSetupBundle {
     pub router: Arc<dyn UiRouter>,
     pub hook_name: &'static str,
-    pub reload_hook: crate::reload::ReloadHookFn,
+    pub reload_hook: AsyncReloadHookFn,
 }
 
-pub type UiSetupFn = fn(&Config) -> Result<UiSetupBundle, String>;
+pub type UiSetupFuture = Pin<Box<dyn Future<Output = Result<UiSetupBundle, String>> + Send>>;
+pub type UiSetupFn = fn(&Config, &Arc<ConfigStore>) -> UiSetupFuture;
 
 struct CollectedListeners {
     plain_tcp: Vec<TcpListener>,
@@ -343,32 +349,119 @@ pub async fn serve(
         NotifyState::Status("Loading configuration and opening storage..."),
     ]);
 
-    let doc = AuthConfigFile::load(&cfg.auth_config_file)?;
-    let compiled_auth = CompiledAuth::from_file_doc(
-        &doc,
-        &cfg.storage.base_path,
+    let peer_state = open_peer_state_if_enabled(&cfg)?;
+    let validator = ConfigValidator::new(
+        cfg.storage.base_path.clone(),
         cfg.storage.pack_target_size,
-    )?;
+        cfg.config_s3.clone(),
+    );
+    let config_store = if let Some(ref s3_cfg) = cfg.config_s3 {
+        ConfigStore::s3_from_config(s3_cfg, validator)?
+    } else if let Some(ref ps) = peer_state {
+        ConfigStore::local_with_peer(
+            cfg.auth_config_file.clone(),
+            cfg.ui.users_file.clone(),
+            Arc::clone(ps),
+            validator,
+        )
+    } else {
+        ConfigStore::local(
+            cfg.auth_config_file.clone(),
+            cfg.ui.users_file.clone(),
+            validator,
+        )
+    };
+
+    let cfg_snap = config_store.load(ConfigTarget::Config).await?;
+    let compiled_auth = config_store.compile_auth_from_str(&cfg_snap.raw_toml)?;
+    let ui_snap_opt = match config_store.load(ConfigTarget::UiUsers).await {
+        Ok(s) => Some(s),
+        Err(ConfigStoreError::NotFound(_)) => None,
+        Err(err) => return Err(Box::new(err)),
+    };
+    if peer_state.is_some() {
+        config_store.sync_startup_peer_meta(ConfigTarget::Config, Some(&cfg_snap))?;
+        config_store.sync_startup_peer_meta(ConfigTarget::UiUsers, ui_snap_opt.as_ref())?;
+    }
+    let initial_s3_poll_state = S3PollState::from_initial(&cfg_snap, ui_snap_opt.as_ref());
+
     tracing::info!(
-        path = %cfg.auth_config_file.display(),
+        backend = config_store.backend_kind().as_str(),
+        source = %config_store.target_display(ConfigTarget::Config),
         groups = compiled_auth.groups.len(),
         global_users = compiled_auth.global_users.len(),
         "loaded auth and group configuration"
     );
 
-    let peer_state = open_peer_state_if_enabled(&cfg)?;
-
     let root_cancel = CancellationToken::new();
-    let storage = Arc::new(StorageManager::open(
-        cfg.storage.clone(),
-        root_cancel.clone(),
-    )?);
+    let stateless_s3 = cfg.config_s3.is_some() && !cfg.peer.enabled && compiled_auth.is_all_s3();
+    let storage = Arc::new(if stateless_s3 {
+        tracing::info!("stateless S3 mode active (zero local persistent disk required)");
+        StorageManager::open_stateless_s3(cfg.storage.clone(), root_cancel.clone())?
+    } else {
+        StorageManager::open(cfg.storage.clone(), root_cancel.clone())?
+    });
     let auth = Arc::new(AuthStore::new(compiled_auth, cfg.auth_cache_ttl));
 
     storage.sync_groups(&auth.snapshot(), true).await?;
     storage.spawn_background_tasks().await;
 
     let mut listeners = collect_listeners(&cfg)?;
+
+    let cert_resolver = if !listeners.tls_tcp.is_empty() {
+        let cert_p = cfg
+            .tls_cert_file
+            .as_deref()
+            .ok_or("TLS listener enabled but MEGAREST_TLS_CERT_FILE is not set")?;
+        let key_p = cfg
+            .tls_key_file
+            .as_deref()
+            .ok_or("TLS listener enabled but MEGAREST_TLS_KEY_FILE is not set")?;
+        Some(Arc::new(DynamicCertResolver::from_pem_files(cert_p, key_p)?))
+    } else {
+        None
+    };
+
+    let has_dedicated_ui = !listeners.ui_http.is_empty() || !listeners.ui_unix.is_empty();
+    let (allow_ui_plain, allow_ui_tls) = compute_main_ui_policy(&cfg.ui, has_dedicated_ui);
+    let listener_descriptions =
+        build_listener_descriptions(&listeners, allow_ui_plain, allow_ui_tls);
+
+    let tls_target = cert_resolver.as_ref().and_then(|r| {
+        Some((
+            Arc::clone(r),
+            cfg.tls_cert_file.clone()?,
+            cfg.tls_key_file.clone()?,
+        ))
+    });
+    let reloader = Arc::new(Reloader::with_config_store(
+        Arc::clone(&auth),
+        Arc::clone(&storage),
+        Arc::clone(&config_store),
+        tls_target,
+    ));
+    config_store.attach_reloader(&reloader);
+
+    let http_telemetry = Arc::new(HttpTelemetry::new(cfg.ui.slow_request_threshold));
+    let (shut_tx, shut_rx) = watch::channel(false);
+
+    let mut app_state = AppState::new(
+        Arc::clone(&storage),
+        Arc::clone(&auth),
+        Arc::clone(&reloader),
+        http_telemetry,
+        Arc::new(cfg.ui.clone()),
+        listener_descriptions,
+        shut_rx.clone(),
+        Some(Arc::new(cfg.redacted_summary())),
+    );
+
+    let ui_active = has_dedicated_ui || cfg.ui.enabled;
+    if ui_active && let Some(setup_fn) = ui_setup {
+        let bundle = setup_fn(&cfg, &config_store).await?;
+        reloader.register_async_hook(bundle.hook_name, bundle.reload_hook);
+        app_state = app_state.with_ui_router(bundle.router);
+    }
 
     let (peer_transport, peer_replicator) = if let Some(ref ps) = peer_state {
         let free_storage = Arc::clone(&storage);
@@ -390,6 +483,8 @@ pub async fn serve(
             cfg.peer.clone(),
             root_cancel.child_token(),
         );
+        repl.attach_config_sync(&config_store, &reloader);
+        config_store.attach_peer_replicator(&repl);
         let pt = PeerTransport::start(
             cfg.peer.clone(),
             Arc::clone(ps),
@@ -428,62 +523,16 @@ pub async fn serve(
     });
     telemetry::register_upkeep_hook(&upkeep_hook);
 
-    let cert_resolver = if !listeners.tls_tcp.is_empty() {
-        let cert_p = cfg
-            .tls_cert_file
-            .as_deref()
-            .ok_or("TLS listener enabled but MEGAREST_TLS_CERT_FILE is not set")?;
-        let key_p = cfg
-            .tls_key_file
-            .as_deref()
-            .ok_or("TLS listener enabled but MEGAREST_TLS_KEY_FILE is not set")?;
-        Some(Arc::new(DynamicCertResolver::from_pem_files(cert_p, key_p)?))
-    } else {
-        None
-    };
-
-    let has_dedicated_ui = !listeners.ui_http.is_empty() || !listeners.ui_unix.is_empty();
-    let (allow_ui_plain, allow_ui_tls) = compute_main_ui_policy(&cfg.ui, has_dedicated_ui);
-    let listener_descriptions =
-        build_listener_descriptions(&listeners, allow_ui_plain, allow_ui_tls);
-
-    let tls_target = cert_resolver.as_ref().and_then(|r| {
-        Some((
-            Arc::clone(r),
-            cfg.tls_cert_file.clone()?,
-            cfg.tls_key_file.clone()?,
-        ))
-    });
-    let reloader = Arc::new(Reloader::new(
-        Arc::clone(&auth),
-        Arc::clone(&storage),
-        cfg.auth_config_file.clone(),
-        cfg.storage.pack_target_size,
-        tls_target,
-    ));
-    let http_telemetry = Arc::new(HttpTelemetry::new(cfg.ui.slow_request_threshold));
-    let (shut_tx, shut_rx) = watch::channel(false);
-
-    let mut app_state = AppState::new(
-        Arc::clone(&storage),
-        Arc::clone(&auth),
-        Arc::clone(&reloader),
-        http_telemetry,
-        Arc::new(cfg.ui.clone()),
-        listener_descriptions,
-        shut_rx.clone(),
-        Some(Arc::new(cfg.redacted_summary())),
-    );
     if let Some(ref repl) = peer_replicator {
         app_state = app_state.with_peer_replicator(Arc::clone(repl));
     }
 
-    let ui_active = has_dedicated_ui || cfg.ui.enabled;
-    if ui_active && let Some(setup_fn) = ui_setup {
-        let bundle = setup_fn(&cfg)?;
-        reloader.register_hook(bundle.hook_name, bundle.reload_hook);
-        app_state = app_state.with_ui_router(bundle.router);
-    }
+    let s3_poll_cancel = root_cancel.child_token();
+    let s3_poll_handle = config_store.spawn_s3_poll_loop(
+        initial_s3_poll_state,
+        Arc::clone(&reloader),
+        s3_poll_cancel.clone(),
+    );
 
     let state = Arc::new(app_state);
     let mut listener_handles = Vec::new();
@@ -563,6 +612,7 @@ pub async fn serve(
     let mut wd_usec = 0u64;
     let wd_enabled = sd_notify::watchdog_enabled(true, &mut wd_usec);
     let wd_storage = Arc::clone(&storage);
+    let wd_config_store = Arc::clone(&config_store);
     let wd_base = cfg.storage.base_path.clone();
     let mut wd_shut = shut_rx.clone();
     let mut last_status = initial_status;
@@ -586,15 +636,24 @@ pub async fn serve(
             telemetry::run_metrics_upkeep();
             let cur_status = format_serving_status(&wd_storage);
             if wd_enabled {
-                let p = wd_base.clone();
-                let ok = tokio::task::spawn_blocking(move || statvfs(&p))
+                let ok = if wd_storage.is_stateless_s3() {
+                    tokio::time::timeout(
+                        Duration::from_secs(2),
+                        wd_config_store.health_probe(),
+                    )
                     .await
-                    .is_ok_and(|r| r.is_ok());
+                    .is_ok_and(|r| r.is_ok())
+                } else {
+                    let p = wd_base.clone();
+                    tokio::task::spawn_blocking(move || statvfs(&p))
+                        .await
+                        .is_ok_and(|r| r.is_ok())
+                };
                 if ok {
                     send_sd_status(&[NotifyState::Watchdog, NotifyState::Status(&cur_status)]);
                     last_status = cur_status;
                 } else {
-                    tracing::error!("storage statvfs probe failed during watchdog check");
+                    tracing::error!("storage probe failed during watchdog check");
                     send_sd_status(&[NotifyState::WatchdogTrigger]);
                 }
             } else if cur_status != last_status {
@@ -644,10 +703,14 @@ pub async fn serve(
         NotifyState::Status("Draining HTTP listeners..."),
     ]);
     let _ = shut_tx.send(true);
+    s3_poll_cancel.cancel();
     for h in listener_handles {
         let _ = h.await;
     }
     let _ = wd_task.await;
+    if let Some(h) = s3_poll_handle {
+        let _ = h.await;
+    }
 
     send_sd_status(&[
         NotifyState::Stopping,

@@ -1,7 +1,9 @@
 //! Unified configuration/certificate reload coordinator (`Startup`, `SIGHUP`, and UI).
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -9,7 +11,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use parking_lot::RwLock;
 use serde::Serialize;
 
-use crate::auth::{AuthConfigFile, AuthStore, CompiledAuth};
+use crate::auth::AuthStore;
+use crate::config_store::{ConfigBackendKind, ConfigStore, ConfigTarget, ConfigValidator};
 use crate::http::DynamicCertResolver;
 use crate::http::ranges::format_rfc3339_ns;
 use crate::storage::multi_repo::StorageManager;
@@ -18,6 +21,8 @@ use crate::x509::{self, TlsCertInfo};
 const MAX_RELOAD_HISTORY: usize = 64;
 
 pub type ReloadHookFn = Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
+pub type AsyncReloadHookFuture = Pin<Box<dyn Future<Output = Result<String, String>> + Send>>;
+pub type AsyncReloadHookFn = Arc<dyn Fn() -> AsyncReloadHookFuture + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,6 +30,8 @@ pub enum ReloadTrigger {
     Startup,
     Sighup,
     Ui,
+    Peer,
+    S3Poll,
 }
 
 impl ReloadTrigger {
@@ -33,6 +40,8 @@ impl ReloadTrigger {
             Self::Startup => "startup",
             Self::Sighup => "sighup",
             Self::Ui => "ui",
+            Self::Peer => "peer",
+            Self::S3Poll => "s3_poll",
         }
     }
 }
@@ -75,16 +84,21 @@ pub struct ReloadState {
     pub history: VecDeque<ReloadRecord>,
 }
 
+#[derive(Clone)]
+enum HookKind {
+    Sync(ReloadHookFn),
+    Async(AsyncReloadHookFn),
+}
+
 struct NamedHook {
     name: String,
-    hook: ReloadHookFn,
+    hook: HookKind,
 }
 
 pub struct Reloader {
     auth: Arc<AuthStore>,
     storage: Arc<StorageManager>,
-    auth_config_file: PathBuf,
-    default_pack_target_size: u64,
+    config_store: Arc<ConfigStore>,
     tls: Option<(Arc<DynamicCertResolver>, PathBuf, PathBuf)>,
     extra_hooks: parking_lot::Mutex<Vec<NamedHook>>,
     reload_lock: tokio::sync::Mutex<()>,
@@ -100,11 +114,30 @@ impl Reloader {
         default_pack_target_size: u64,
         tls: Option<(Arc<DynamicCertResolver>, PathBuf, PathBuf)>,
     ) -> Self {
+        let config_store = ConfigStore::local(
+            auth_config_file,
+            PathBuf::from("/etc/megarest/ui-users.toml"),
+            ConfigValidator::new(
+                storage.local().base_path().to_path_buf(),
+                default_pack_target_size,
+                None,
+            ),
+        );
+        Self::with_config_store(auth, storage, config_store, tls)
+    }
+
+    pub fn with_config_store(
+        auth: Arc<AuthStore>,
+        storage: Arc<StorageManager>,
+        config_store: Arc<ConfigStore>,
+        tls: Option<(Arc<DynamicCertResolver>, PathBuf, PathBuf)>,
+    ) -> Self {
         let now_ns = now_unix_ns();
         let now_rfc = format_rfc3339_ns(now_ns as i64);
         let snap = auth.snapshot();
         let groups_count = snap.groups.len();
         let global_users_count = snap.global_users.len();
+        let cfg_display = config_store.target_display(ConfigTarget::Config);
 
         let (tls_configured, tls_cert, tls_cert_error, tls_result) = match &tls {
             Some((resolver, _, _)) => {
@@ -158,8 +191,7 @@ impl Reloader {
         Self {
             auth,
             storage,
-            auth_config_file: auth_config_file.clone(),
-            default_pack_target_size,
+            config_store,
             tls,
             extra_hooks: parking_lot::Mutex::new(Vec::new()),
             reload_lock: tokio::sync::Mutex::new(()),
@@ -171,7 +203,7 @@ impl Reloader {
                 last_trigger: ReloadTrigger::Startup,
                 last_reload_ok: true,
                 last_reload_error: None,
-                auth_config_file: auth_config_file.display().to_string(),
+                auth_config_file: cfg_display,
                 groups_count,
                 global_users_count,
                 tls_configured,
@@ -183,11 +215,24 @@ impl Reloader {
         }
     }
 
-    /// Registers an additional reload callback (e.g. `ui-users.toml` in Phase 5).
+    #[inline]
+    pub fn config_store(&self) -> &Arc<ConfigStore> {
+        &self.config_store
+    }
+
+    /// Registers an additional synchronous reload callback.
     pub fn register_hook(&self, name: impl Into<String>, hook: ReloadHookFn) {
         self.extra_hooks.lock().push(NamedHook {
             name: name.into(),
-            hook,
+            hook: HookKind::Sync(hook),
+        });
+    }
+
+    /// Registers an additional asynchronous reload callback (e.g. `ConfigStore`-backed `ui-users.toml`).
+    pub fn register_async_hook(&self, name: impl Into<String>, hook: AsyncReloadHookFn) {
+        self.extra_hooks.lock().push(NamedHook {
+            name: name.into(),
+            hook: HookKind::Async(hook),
         });
     }
 
@@ -205,7 +250,7 @@ impl Reloader {
         let mut errors = Vec::new();
 
         let (groups_count, global_users_count, config_result) =
-            match self.reload_auth_and_groups().await {
+            match self.reload_auth_and_groups(trigger).await {
                 Ok((g_cnt, u_cnt)) => {
                     tracing::info!(
                         groups = g_cnt,
@@ -243,16 +288,24 @@ impl Reloader {
                 }
             };
 
-        let hooks: Vec<(String, ReloadHookFn)> = self
+        let hooks: Vec<(String, HookKind)> = self
             .extra_hooks
             .lock()
             .iter()
-            .map(|h| (h.name.clone(), Arc::clone(&h.hook)))
+            .map(|h| (h.name.clone(), h.hook.clone()))
             .collect();
         let mut extra_hooks_results = Vec::with_capacity(hooks.len());
+        let mut ui_users_hook_ok = false;
         for (name, hook) in hooks {
-            match hook() {
+            let hook_res = match hook {
+                HookKind::Sync(cb) => cb(),
+                HookKind::Async(cb) => cb().await,
+            };
+            match hook_res {
                 Ok(detail) => {
+                    if name == "ui_users" {
+                        ui_users_hook_ok = true;
+                    }
                     tracing::info!(
                         hook = %name,
                         trigger = trigger.as_str(),
@@ -280,6 +333,16 @@ impl Reloader {
                     });
                 }
             }
+        }
+
+        if ui_users_hook_ok
+            && matches!(trigger, ReloadTrigger::Sighup | ReloadTrigger::Ui)
+            && self.config_store.backend_kind() == ConfigBackendKind::Quic
+            && let Ok(ui_snap) = self.config_store.load(ConfigTarget::UiUsers).await
+        {
+            self.config_store
+                .record_manual_reload_and_push(ConfigTarget::UiUsers, &ui_snap)
+                .await;
         }
 
         let mut new_tls_cert: Option<Option<TlsCertInfo>> = None;
@@ -368,13 +431,17 @@ impl Reloader {
         record
     }
 
-    async fn reload_auth_and_groups(&self) -> Result<(usize, usize), String> {
-        let path = self.auth_config_file.clone();
-        let base_path = self.storage.local().base_path().to_path_buf();
-        let default_pack = self.default_pack_target_size;
-        let compiled = tokio::task::spawn_blocking(move || -> Result<CompiledAuth, String> {
-            let doc = AuthConfigFile::load(&path)?;
-            CompiledAuth::from_file_doc(&doc, &base_path, default_pack)
+    async fn reload_auth_and_groups(&self, trigger: ReloadTrigger) -> Result<(usize, usize), String> {
+        let snap = self
+            .config_store
+            .load(ConfigTarget::Config)
+            .await
+            .map_err(|e| e.to_string())?;
+        let cs = Arc::clone(&self.config_store);
+        let raw_toml = snap.raw_toml.clone();
+        let compiled = tokio::task::spawn_blocking(move || {
+            cs.compile_auth_from_str(&raw_toml)
+                .map_err(|e| e.to_string())
         })
         .await
         .map_err(|e| format!("reload config task panicked: {e}"))??;
@@ -386,6 +453,14 @@ impl Reloader {
             .await
             .map_err(|e| format!("sync storage groups failed: {e}"))?;
         let _new_gen = self.auth.reload(compiled);
+
+        if matches!(trigger, ReloadTrigger::Sighup | ReloadTrigger::Ui)
+            && self.config_store.backend_kind() == ConfigBackendKind::Quic
+        {
+            self.config_store
+                .record_manual_reload_and_push(ConfigTarget::Config, &snap)
+                .await;
+        }
         Ok((g_cnt, u_cnt))
     }
 }
@@ -405,7 +480,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use crate::auth::RequiredPerm;
+    use crate::auth::{AuthConfigFile, CompiledAuth, RequiredPerm};
     use crate::config::StorageConfig;
 
     #[tokio::test]

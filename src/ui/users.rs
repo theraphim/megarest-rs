@@ -6,7 +6,9 @@ use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwap;
 use base64::Engine as _;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+
+use crate::auth::ConfigMeta;
 
 static DUMMY_BCRYPT_HASH: OnceLock<String> = OnceLock::new();
 
@@ -19,18 +21,30 @@ fn dummy_bcrypt_hash() -> &'static str {
         .as_str()
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct UsersFileDoc {
-    #[serde(default)]
-    users: Vec<UserFileEntry>,
+pub struct UiUsersFileDoc {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<ConfigMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub users: Vec<UiUserFileEntry>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct UserFileEntry {
-    username: String,
-    password_hash: String,
+pub struct UiUserFileEntry {
+    pub username: String,
+    pub password_hash: String,
+}
+
+impl UiUsersFileDoc {
+    pub fn parse(toml_text: &str) -> Result<Self, String> {
+        toml::from_str(toml_text).map_err(|e| format!("ui-users file: {e}"))
+    }
+
+    pub fn to_toml_pretty(&self) -> Result<String, String> {
+        toml::to_string_pretty(self).map_err(|e| format!("serialize ui-users.toml: {e}"))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +56,7 @@ pub struct UiUserRecord {
 
 #[derive(Debug, Default, Clone)]
 pub struct UiUsersTable {
+    meta: Option<ConfigMeta>,
     by_canonical: HashMap<String, UiUserRecord>,
 }
 
@@ -94,11 +109,9 @@ fn validate_bcrypt_hash(hash: &str) -> Result<(), String> {
 }
 
 impl UiUsersTable {
-    pub fn parse(toml_text: &str) -> Result<Self, String> {
-        let doc: UsersFileDoc =
-            toml::from_str(toml_text).map_err(|e| format!("ui-users file: {e}"))?;
+    pub fn from_doc(doc: &UiUsersFileDoc) -> Result<Self, String> {
         let mut by_canonical = HashMap::with_capacity(doc.users.len());
-        for entry in doc.users {
+        for entry in &doc.users {
             let trimmed = entry.username.trim();
             if trimmed.is_empty() {
                 return Err("ui-users entry has empty username".to_string());
@@ -125,7 +138,19 @@ impl UiUsersTable {
                 },
             );
         }
-        Ok(Self { by_canonical })
+        Ok(Self {
+            meta: doc.meta.clone(),
+            by_canonical,
+        })
+    }
+
+    pub fn parse(toml_text: &str) -> Result<Self, String> {
+        let doc = UiUsersFileDoc::parse(toml_text)?;
+        Self::from_doc(&doc)
+    }
+
+    pub fn meta(&self) -> Option<&ConfigMeta> {
+        self.meta.as_ref()
     }
 
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -202,9 +227,18 @@ impl UiUsersStore {
 
     pub fn reload(&self, path: &Path) -> Result<usize, String> {
         let table = UiUsersTable::load(path)?;
+        Ok(self.replace(table))
+    }
+
+    pub fn reload_from_str(&self, toml_text: &str) -> Result<usize, String> {
+        let table = UiUsersTable::parse(toml_text)?;
+        Ok(self.replace(table))
+    }
+
+    pub fn replace(&self, table: UiUsersTable) -> usize {
         let count = table.len();
         self.inner.store(Arc::new(table));
-        Ok(count)
+        count
     }
 
     pub async fn verify(&self, username: &str, password: &str) -> Result<Option<String>, String> {
@@ -222,5 +256,31 @@ impl UiUsersStore {
         })
         .await
         .map_err(|e| format!("bcrypt verify task panicked: {e}"))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_users_parses_with_and_without_meta() {
+        let h = bcrypt::hash("pw", 4).unwrap();
+        let legacy = format!("[[users]]\nusername = \"Admin\"\npassword_hash = \"{h}\"\n");
+        let t1 = UiUsersTable::parse(&legacy).unwrap();
+        assert!(t1.meta().is_none());
+        assert!(t1.contains("admin"));
+
+        let versioned = format!(
+            "[meta]\nversion = 7\nupdated_unix = 1700000000\norigin_node = \"abcd\"\n\n[[users]]\nusername = \"Ops\"\npassword_hash = \"{h}\"\n"
+        );
+        let doc = UiUsersFileDoc::parse(&versioned).unwrap();
+        let t2 = UiUsersTable::from_doc(&doc).unwrap();
+        assert_eq!(t2.meta().unwrap().version, 7);
+        assert!(t2.contains("ops"));
+        let serialized = doc.to_toml_pretty().unwrap();
+        let reparsed = UiUsersTable::parse(&serialized).unwrap();
+        assert_eq!(reparsed.meta().unwrap().version, 7);
+        assert!(reparsed.contains("ops"));
     }
 }

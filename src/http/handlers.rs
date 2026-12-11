@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use crate::auth::{AuthError, AuthStore, EffectiveBackend, RequiredPerm, TokenAuthError};
 use crate::config::{RedactedConfigSummary, UiConfig};
+use crate::config_store::ConfigStore;
 use crate::peer::{PeerReplicationEngine, SyncOpError};
 use crate::reload::Reloader;
 use crate::storage::fd_cache::statvfs;
@@ -103,6 +104,11 @@ impl AppState {
     pub fn with_peer_replicator(mut self, replicator: Arc<PeerReplicationEngine>) -> Self {
         self.peer_replicator = Some(replicator);
         self
+    }
+
+    #[inline]
+    pub fn config_store(&self) -> &Arc<ConfigStore> {
+        self.reloader.config_store()
     }
 }
 
@@ -464,6 +470,28 @@ async fn handle_healthz(state: &Arc<AppState>, method: &Method) -> HandlerOutcom
             HttpOp::Probe,
             health_response(method == Method::HEAD, StatusCode::SERVICE_UNAVAILABLE, "shutting down\n"),
         );
+    }
+
+    if state.storage.is_stateless_s3() {
+        let probe = tokio::time::timeout(
+            Duration::from_secs(2),
+            state.config_store().health_probe(),
+        )
+        .await;
+        return match probe {
+            Ok(Ok(())) => HandlerOutcome::simple(
+                HttpOp::Probe,
+                health_response(method == Method::HEAD, StatusCode::OK, "ok\n"),
+            ),
+            _ => HandlerOutcome::simple(
+                HttpOp::Probe,
+                health_response(
+                    method == Method::HEAD,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "S3 config store probe failed\n",
+                ),
+            ),
+        };
     }
 
     let base_path = state.storage.local().base_path().to_path_buf();

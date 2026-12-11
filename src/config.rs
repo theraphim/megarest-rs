@@ -14,6 +14,9 @@ pub const MAX_PACK_TARGET_SIZE: u64 = 1024 * 1024 * 1024 * 1024; // 1 TiB
 pub const DEFAULT_PACK_TARGET_SIZE: u64 = 1024 * 1024 * 1024; // 1 GiB
 pub const DEFAULT_MIN_FREE_BYTES: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB
 pub const DEFAULT_S3_STATS_REFRESH_INTERVAL: Duration = Duration::from_secs(300); // 5m
+pub const DEFAULT_CONFIG_S3_PREFIX: &str = "_megarest";
+pub const DEFAULT_CONFIG_S3_REGION: &str = "us-east-1";
+pub const DEFAULT_CONFIG_S3_POLL_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DurabilityMode {
@@ -258,11 +261,26 @@ impl Default for PeerConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigS3Config {
+    pub endpoint: String,
+    pub bucket: String,
+    pub prefix: String,
+    pub access_key: String,
+    pub secret_key: String,
+    pub region: String,
+    pub use_ssl: bool,
+    pub path_style: bool,
+    pub ca_file: Option<PathBuf>,
+    pub poll_interval: Duration,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub storage: StorageConfig,
     pub auth_config_file: PathBuf,
     pub auth_cache_ttl: Duration,
+    pub config_s3: Option<ConfigS3Config>,
     pub listen_http: Vec<String>,
     pub listen_https: Vec<String>,
     pub listen_unix: Vec<PathBuf>,
@@ -280,6 +298,7 @@ impl Default for Config {
             storage: StorageConfig::default(),
             auth_config_file: PathBuf::from("/etc/megarest/config.toml"),
             auth_cache_ttl: Duration::from_secs(60),
+            config_s3: None,
             listen_http: Vec::new(),
             listen_https: Vec::new(),
             listen_unix: Vec::new(),
@@ -345,10 +364,24 @@ pub struct RedactedPeerConfig {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct RedactedConfigS3Config {
+    pub endpoint: String,
+    pub bucket: String,
+    pub prefix: String,
+    pub region: String,
+    pub use_ssl: bool,
+    pub path_style: bool,
+    pub ca_file: Option<String>,
+    pub poll_interval_secs: u64,
+    pub has_credentials: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct RedactedConfigSummary {
     pub storage: RedactedStorageConfig,
     pub auth_config_file: String,
     pub auth_cache_ttl_secs: u64,
+    pub config_s3: Option<RedactedConfigS3Config>,
     pub listen_http: Vec<String>,
     pub listen_https: Vec<String>,
     pub listen_unix: Vec<String>,
@@ -652,6 +685,84 @@ impl Config {
             );
         }
 
+        if let Some(bucket) = get("MEGAREST_CONFIG_S3_BUCKET") {
+            let endpoint = get("MEGAREST_CONFIG_S3_ENDPOINT")
+                .ok_or_else(|| {
+                    "MEGAREST_CONFIG_S3_BUCKET requires MEGAREST_CONFIG_S3_ENDPOINT to be set"
+                        .to_string()
+                })?
+                .to_string();
+            let access_key = get("MEGAREST_CONFIG_S3_ACCESS_KEY")
+                .ok_or_else(|| {
+                    "MEGAREST_CONFIG_S3_BUCKET requires MEGAREST_CONFIG_S3_ACCESS_KEY to be set"
+                        .to_string()
+                })?
+                .to_string();
+            let secret_key = match (
+                get("MEGAREST_CONFIG_S3_SECRET_KEY"),
+                get("MEGAREST_CONFIG_S3_SECRET_KEY_FILE"),
+            ) {
+                (Some(_), Some(_)) => {
+                    return Err(
+                        "MEGAREST_CONFIG_S3_SECRET_KEY and MEGAREST_CONFIG_S3_SECRET_KEY_FILE are mutually exclusive"
+                            .to_string(),
+                    );
+                }
+                (Some(s), None) => s.to_string(),
+                (None, Some(p)) => {
+                    let s = read_secret_file(p)?;
+                    if s.is_empty() {
+                        return Err(format!(
+                            "MEGAREST_CONFIG_S3_SECRET_KEY_FILE {p} is empty"
+                        ));
+                    }
+                    s
+                }
+                (None, None) => {
+                    return Err(
+                        "MEGAREST_CONFIG_S3_BUCKET requires MEGAREST_CONFIG_S3_SECRET_KEY or MEGAREST_CONFIG_S3_SECRET_KEY_FILE"
+                            .to_string(),
+                    );
+                }
+            };
+            let prefix = get("MEGAREST_CONFIG_S3_PREFIX")
+                .unwrap_or(DEFAULT_CONFIG_S3_PREFIX)
+                .trim_matches('/')
+                .to_string();
+            let region = get("MEGAREST_CONFIG_S3_REGION")
+                .unwrap_or(DEFAULT_CONFIG_S3_REGION)
+                .to_string();
+            let use_ssl = match get("MEGAREST_CONFIG_S3_USE_SSL") {
+                Some(raw) => parse_bool_opt(Some(raw), false)?,
+                None => endpoint.len() >= 8 && endpoint[..8].eq_ignore_ascii_case("https://"),
+            };
+            let path_style = parse_bool_opt(get("MEGAREST_CONFIG_S3_PATH_STYLE"), true)?;
+            let ca_file = get("MEGAREST_CONFIG_S3_CA_FILE").map(PathBuf::from);
+            let poll_interval = match get("MEGAREST_CONFIG_S3_POLL_INTERVAL") {
+                Some(v) => parse_duration(v)?,
+                None => DEFAULT_CONFIG_S3_POLL_INTERVAL,
+            };
+            cfg.config_s3 = Some(ConfigS3Config {
+                endpoint,
+                bucket: bucket.to_string(),
+                prefix,
+                access_key,
+                secret_key,
+                region,
+                use_ssl,
+                path_style,
+                ca_file,
+                poll_interval,
+            });
+        }
+
+        if cfg.peer.enabled && cfg.config_s3.is_some() {
+            return Err(
+                "MEGAREST_CONFIG_S3_BUCKET cannot be combined with MEGAREST_PEER_ENABLED=true"
+                    .to_string(),
+            );
+        }
+
         if let Some(v) = get("MEGAREST_LOG_LEVEL") {
             cfg.log_level = v.to_string();
         }
@@ -685,6 +796,17 @@ impl Config {
             },
             auth_config_file: self.auth_config_file.display().to_string(),
             auth_cache_ttl_secs: self.auth_cache_ttl.as_secs(),
+            config_s3: self.config_s3.as_ref().map(|s3| RedactedConfigS3Config {
+                endpoint: s3.endpoint.clone(),
+                bucket: s3.bucket.clone(),
+                prefix: s3.prefix.clone(),
+                region: s3.region.clone(),
+                use_ssl: s3.use_ssl,
+                path_style: s3.path_style,
+                ca_file: s3.ca_file.as_ref().map(|p| p.display().to_string()),
+                poll_interval_secs: s3.poll_interval.as_secs(),
+                has_credentials: true,
+            }),
             listen_http: self.listen_http.clone(),
             listen_https: self.listen_https.clone(),
             listen_unix: self
@@ -1051,5 +1173,69 @@ mod tests {
             Config::from_map(&bw).unwrap().peer.max_bandwidth_bytes_per_sec,
             50 * 1024 * 1024
         );
+    }
+
+    #[test]
+    fn config_s3_parses_defaults_secret_file_ssl_inference_and_rejections() {
+        let dir = tempfile::tempdir().unwrap();
+        let sec_file = dir.path().join("s3.secret");
+        std::fs::write(&sec_file, "top-secret-s3-key\n").unwrap();
+
+        let mut base = HashMap::new();
+        base.insert("MEGAREST_CONFIG_S3_ENDPOINT".into(), "https://s3.example.org".into());
+        base.insert("MEGAREST_CONFIG_S3_BUCKET".into(), "backup-cfg".into());
+        base.insert("MEGAREST_CONFIG_S3_ACCESS_KEY".into(), "AKIATEST".into());
+        base.insert("MEGAREST_CONFIG_S3_SECRET_KEY".into(), "inline-secret".into());
+
+        let cfg = Config::from_map(&base).unwrap();
+        let s3 = cfg.config_s3.as_ref().unwrap();
+        assert_eq!(s3.endpoint, "https://s3.example.org");
+        assert_eq!(s3.bucket, "backup-cfg");
+        assert_eq!(s3.prefix, "_megarest");
+        assert_eq!(s3.region, "us-east-1");
+        assert!(s3.use_ssl);
+        assert!(s3.path_style);
+        assert_eq!(s3.poll_interval, Duration::from_secs(15));
+
+        let summary = cfg.redacted_summary();
+        let json = serde_json::to_string(&summary).unwrap();
+        assert!(!json.contains("inline-secret"));
+        assert!(!json.contains("AKIATEST"));
+        assert!(summary.config_s3.unwrap().has_credentials);
+
+        let mut with_file = HashMap::new();
+        with_file.insert("MEGAREST_CONFIG_S3_ENDPOINT".into(), "http://127.0.0.1:9000".into());
+        with_file.insert("MEGAREST_CONFIG_S3_BUCKET".into(), "cfg-bkt".into());
+        with_file.insert("MEGAREST_CONFIG_S3_PREFIX".into(), "/prod/meta/".into());
+        with_file.insert("MEGAREST_CONFIG_S3_ACCESS_KEY".into(), "minio".into());
+        with_file.insert(
+            "MEGAREST_CONFIG_S3_SECRET_KEY_FILE".into(),
+            sec_file.display().to_string(),
+        );
+        with_file.insert("MEGAREST_CONFIG_S3_PATH_STYLE".into(), "false".into());
+        with_file.insert("MEGAREST_CONFIG_S3_POLL_INTERVAL".into(), "0s".into());
+        let cfg2 = Config::from_map(&with_file).unwrap();
+        let s3_2 = cfg2.config_s3.as_ref().unwrap();
+        assert_eq!(s3_2.prefix, "prod/meta");
+        assert_eq!(s3_2.secret_key, "top-secret-s3-key");
+        assert!(!s3_2.use_ssl);
+        assert!(!s3_2.path_style);
+        assert_eq!(s3_2.poll_interval, Duration::ZERO);
+
+        // Mutually exclusive inline secret + file
+        let mut both = with_file.clone();
+        both.insert("MEGAREST_CONFIG_S3_SECRET_KEY".into(), "dup".into());
+        assert!(Config::from_map(&both).is_err());
+
+        // Disallowed alongside PEER_ENABLED=true
+        let mut peer_combo = base.clone();
+        peer_combo.insert("MEGAREST_PEER_ENABLED".into(), "true".into());
+        peer_combo.insert("MEGAREST_PEER_TLS_CERT_FILE".into(), "/tmp/p.crt".into());
+        peer_combo.insert("MEGAREST_PEER_TLS_KEY_FILE".into(), "/tmp/p.key".into());
+        peer_combo.insert(
+            "MEGAREST_PEER_CERT_SHA256".into(),
+            "AABBCCDD00112233445566778899AABBCCDDEEFF00112233445566778899AABB".into(),
+        );
+        assert!(Config::from_map(&peer_combo).is_err());
     }
 }

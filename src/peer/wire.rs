@@ -8,6 +8,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const PROTOCOL_VERSION: u8 = 1;
 pub const MAX_HEADER_BYTES: usize = 16 * 1024 * 1024;
 pub const STREAM_CHUNK_BYTES: usize = 256 * 1024;
+pub const MAX_CONFIG_PUSH_TOML_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -359,6 +360,31 @@ pub struct PeerLockGetResponseHeader {
     pub not_found: bool,
     pub error: Option<String>,
     pub payload_len: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConfigPushRequest {
+    pub target: String,
+    pub version: u64,
+    pub updated_unix: u64,
+    pub origin_node: [u8; 16],
+    pub sender_node_id: [u8; 16],
+    pub prev_sha256: [u8; 32],
+    #[serde(default)]
+    pub base_sha256: [u8; 32],
+    pub payload_sha256: [u8; 32],
+    pub payload_toml: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConfigPushResponse {
+    pub ok: bool,
+    pub applied: bool,
+    pub conflict: bool,
+    pub code: Option<String>,
+    pub error: Option<String>,
+    pub current_version: u64,
+    pub current_sha256: [u8; 32],
 }
 
 pub async fn write_frame_header<T: Serialize>(

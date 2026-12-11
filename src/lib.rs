@@ -2,6 +2,7 @@ pub mod auth;
 pub mod cache;
 pub mod cli;
 pub mod config;
+pub mod config_store;
 pub mod http;
 pub mod peer;
 pub mod reload;

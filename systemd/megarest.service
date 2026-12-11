@@ -14,7 +14,7 @@ User=megarest
 Group=megarest
 StateDirectory=megarest
 ConfigurationDirectory=megarest
-ConfigurationDirectoryMode=0755
+ConfigurationDirectoryMode=0750
 EnvironmentFile=-/etc/sysconfig/megarest
 ExecStart=/usr/bin/megarest serve
 ExecReload=/bin/kill -HUP $MAINPID
@@ -24,6 +24,7 @@ StandardError=journal
 
 NoNewPrivileges=yes
 ProtectSystem=strict
+ReadWritePaths=/etc/megarest
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

@@ -16,34 +16,80 @@ mod tests;
 use std::sync::Arc;
 
 use crate::config::Config;
-use crate::server::UiSetupBundle;
+use crate::config_store::{ConfigStore, ConfigStoreError, ConfigTarget};
+use crate::reload::AsyncReloadHookFn;
+use crate::server::{UiSetupBundle, UiSetupFuture};
 
 pub use handlers::UiHandler;
-pub use users::{UiUserRecord, UiUsersStore, UiUsersTable};
+pub use users::{UiUserRecord, UiUsersFileDoc, UiUsersStore, UiUsersTable};
 
-/// Initializes `UiUsersStore`, `UiHandler`, and the reload hook for `ui-users.toml`.
-pub fn setup_ui(cfg: &Config) -> Result<UiSetupBundle, String> {
-    let ui_users_table = UiUsersTable::load(&cfg.ui.users_file)?;
-    tracing::info!(
-        path = %cfg.ui.users_file.display(),
-        users = ui_users_table.len(),
-        "loaded UI users table"
-    );
-    let ui_users = Arc::new(UiUsersStore::new(ui_users_table));
-    let hook_users = Arc::clone(&ui_users);
-    let hook_path = cfg.ui.users_file.clone();
-    let reload_hook: crate::reload::ReloadHookFn = Arc::new(move || {
-        let count = hook_users.reload(&hook_path)?;
-        Ok(format!("loaded {count} UI users"))
-    });
-    let ui_handler = Arc::new(UiHandler::new(
-        ui_users,
-        cfg.ui.session_secret.as_deref(),
-        cfg.ui.session_ttl,
-    ));
-    Ok(UiSetupBundle {
-        router: ui_handler,
-        hook_name: "ui_users",
-        reload_hook,
+/// Initializes `UiUsersStore`, `UiHandler`, shared S3 session secret (when unset), and async reload hook.
+pub fn setup_ui(cfg: &Config, config_store: &Arc<ConfigStore>) -> UiSetupFuture {
+    let cfg = cfg.clone();
+    let config_store = Arc::clone(config_store);
+    Box::pin(async move {
+        let ui_users_table = match config_store.load(ConfigTarget::UiUsers).await {
+            Ok(snap) => UiUsersTable::parse(&snap.raw_toml)
+                .map_err(|e| format!("{}: {e}", config_store.target_display(ConfigTarget::UiUsers)))?,
+            Err(ConfigStoreError::NotFound(_)) => {
+                tracing::warn!(
+                    source = %config_store.target_display(ConfigTarget::UiUsers),
+                    "UI users file not found; starting with empty UI users table"
+                );
+                UiUsersTable::default()
+            }
+            Err(err) => {
+                return Err(format!(
+                    "load {}: {err}",
+                    config_store.target_display(ConfigTarget::UiUsers)
+                ));
+            }
+        };
+
+        tracing::info!(
+            source = %config_store.target_display(ConfigTarget::UiUsers),
+            users = ui_users_table.len(),
+            "loaded UI users table"
+        );
+
+        let shared_secret = match &cfg.ui.session_secret {
+            Some(s) if !s.is_empty() => Some(s.clone()),
+            _ => config_store
+                .ensure_shared_ui_session_secret()
+                .await
+                .map_err(|e| format!("shared UI session secret setup failed: {e}"))?,
+        };
+
+        let ui_users = Arc::new(UiUsersStore::new(ui_users_table));
+        let hook_users = Arc::clone(&ui_users);
+        let hook_store = Arc::clone(&config_store);
+        let reload_hook: AsyncReloadHookFn = Arc::new(move || {
+            let users = Arc::clone(&hook_users);
+            let store = Arc::clone(&hook_store);
+            Box::pin(async move {
+                match store.load(ConfigTarget::UiUsers).await {
+                    Ok(snap) => {
+                        let count = users.reload_from_str(&snap.raw_toml)?;
+                        Ok(format!("loaded {count} UI users"))
+                    }
+                    Err(ConfigStoreError::NotFound(_)) => {
+                        users.replace(UiUsersTable::default());
+                        Ok("UI users file absent; cleared table (0 users)".to_string())
+                    }
+                    Err(err) => Err(format!("load ui-users failed: {err}")),
+                }
+            })
+        });
+
+        let ui_handler = Arc::new(UiHandler::new(
+            ui_users,
+            shared_secret.as_deref(),
+            cfg.ui.session_ttl,
+        ));
+        Ok(UiSetupBundle {
+            router: ui_handler,
+            hook_name: "ui_users",
+            reload_hook,
+        })
     })
 }

@@ -17,6 +17,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::auth::{AuthStore, EffectiveBackend};
 use crate::config::PeerConfig;
+use crate::config_store::{
+    ConfigStore, ConfigTarget, ConfigVersionTuple, origin_node_to_bytes,
+};
+use crate::reload::Reloader;
 use crate::storage::multi_repo::{RepoGuard, StorageManager};
 use crate::storage::peer_state::{ClusterMeta, PeerRepoCursor, PeerStateStore, RepoSyncState};
 use crate::storage::{
@@ -26,17 +30,18 @@ use crate::storage::{
 use crate::telemetry;
 
 use super::transport::{
-    PeerConnectionState, PeerError, PeerRpcHandler, PeerTransport, RpcBoxFuture,
+    PeerConnectionState, PeerError, PeerRpcHandler, PeerTargetMeta, PeerTransport, RpcBoxFuture,
 };
 use super::wire::{
-    BasicErrorResponse, FetchBlobRequest, FetchBlobResponseHeader, ListKindHashesRequest,
-    ListKindHashesResponse, ListReposRequest, ListReposResponse, ListSeqSinceRequest,
-    ListSeqSinceResponse, PeerCreateRepoRequest, PeerCreateRepoResponse, PeerDeleteRequest,
-    PeerDeleteResponse, PeerLockDeleteRequest, PeerLockDeleteResponse, PeerLockGetRequest,
-    PeerLockGetResponseHeader, PeerLockListRequest, PeerLockListResponse, PeerLockPutRequest,
-    PeerLockPutResponse, PeerOp, PeerPutConfigRequest, PeerPutConfigResponse,
-    PeerSoftDeleteRepoRequest, PeerSoftDeleteRepoResponse, RepoHeadInfo, STREAM_CHUNK_BYTES,
-    SeqNotifyAck, SeqNotifyMessage, WireBlobHash, WireError, WireSeqEntry, read_typed_frame,
+    BasicErrorResponse, ConfigPushRequest, ConfigPushResponse, FetchBlobRequest,
+    FetchBlobResponseHeader, ListKindHashesRequest, ListKindHashesResponse, ListReposRequest,
+    ListReposResponse, ListSeqSinceRequest, ListSeqSinceResponse, MAX_CONFIG_PUSH_TOML_BYTES,
+    PeerCreateRepoRequest, PeerCreateRepoResponse, PeerDeleteRequest, PeerDeleteResponse,
+    PeerLockDeleteRequest, PeerLockDeleteResponse, PeerLockGetRequest, PeerLockGetResponseHeader,
+    PeerLockListRequest, PeerLockListResponse, PeerLockPutRequest, PeerLockPutResponse, PeerOp,
+    PeerPutConfigRequest, PeerPutConfigResponse, PeerSoftDeleteRepoRequest,
+    PeerSoftDeleteRepoResponse, RepoHeadInfo, STREAM_CHUNK_BYTES, SeqNotifyAck,
+    SeqNotifyMessage, WireBlobHash, WireError, WireSeqEntry, read_typed_frame,
     stream_copy_with_sha256, write_frame_header,
 };
 
@@ -226,6 +231,9 @@ pub struct PeerReplicationEngine {
     peer_state: Arc<PeerStateStore>,
     peer_cfg: PeerConfig,
     transport: OnceLock<Weak<PeerTransport>>,
+    config_store: OnceLock<Weak<ConfigStore>>,
+    reloader: OnceLock<Weak<Reloader>>,
+    config_sync_lock: AsyncMutex<()>,
     bandwidth: Arc<TokenBucket>,
     fetch_sem: Arc<Semaphore>,
     sync_delete_locks: SyncMutex<HashMap<ObjectRepo, Arc<AsyncMutex<()>>>>,
@@ -267,6 +275,9 @@ impl PeerReplicationEngine {
             fetch_sem: Arc::new(Semaphore::new(peer_cfg.concurrency.max(1))),
             peer_cfg,
             transport: OnceLock::new(),
+            config_store: OnceLock::new(),
+            reloader: OnceLock::new(),
+            config_sync_lock: AsyncMutex::new(()),
             sync_delete_locks: SyncMutex::new(HashMap::new()),
             repo_pull_locks: SyncMutex::new(HashMap::new()),
             dirty_repos: SyncMutex::new(HashSet::new()),
@@ -292,6 +303,249 @@ impl PeerReplicationEngine {
 
     pub fn peer_state(&self) -> &Arc<PeerStateStore> {
         &self.peer_state
+    }
+
+    /// Binds [`ConfigStore`] and [`Reloader`] via `Weak` pointers (preventing `Arc` cycles).
+    pub fn attach_config_sync(&self, config_store: &Arc<ConfigStore>, reloader: &Arc<Reloader>) {
+        let _ = self.config_store.set(Arc::downgrade(config_store));
+        let _ = self.reloader.set(Arc::downgrade(reloader));
+    }
+
+    pub fn peer_known_config_version(&self, target: ConfigTarget) -> u64 {
+        self.transport()
+            .and_then(|pt| pt.peer_target_meta(target.is_ui_users()))
+            .map(|m| m.version)
+            .unwrap_or(0)
+    }
+
+    pub async fn push_config_target(
+        &self,
+        target: ConfigTarget,
+    ) -> Result<ConfigPushResponse, String> {
+        let meta = self.peer_state.meta();
+        let prev_sha = match target {
+            ConfigTarget::Config => meta.config_synced_sha256,
+            ConfigTarget::UiUsers => meta.ui_users_synced_sha256,
+        };
+        self.push_config_target_with_prev(target, prev_sha).await
+    }
+
+    pub async fn push_config_target_with_prev(
+        &self,
+        target: ConfigTarget,
+        prev_sha256: [u8; 32],
+    ) -> Result<ConfigPushResponse, String> {
+        let _guard = self.config_sync_lock.lock().await;
+        self.push_config_target_locked(target, prev_sha256).await
+    }
+
+    async fn push_config_target_locked(
+        &self,
+        target: ConfigTarget,
+        prev_sha256: [u8; 32],
+    ) -> Result<ConfigPushResponse, String> {
+        let Some(cs) = self.config_store.get().and_then(Weak::upgrade) else {
+            return Err("ConfigStore not attached".to_string());
+        };
+        let pt = self
+            .connected_transport()
+            .map_err(|e| e.to_string())?;
+        let snap = cs
+            .load(target)
+            .await
+            .map_err(|e| format!("load {}: {e}", target.filename()))?;
+        if snap.raw_toml.len() > MAX_CONFIG_PUSH_TOML_BYTES {
+            return Err(format!(
+                "{} size {} exceeds {} byte QUIC ConfigPush limit",
+                target.filename(),
+                snap.raw_toml.len(),
+                MAX_CONFIG_PUSH_TOML_BYTES
+            ));
+        }
+
+        let meta = self.peer_state.meta();
+        let (ver, updated_unix, origin_node, synced_sha) = match target {
+            ConfigTarget::Config => (
+                meta.config_version,
+                meta.config_updated_unix,
+                meta.config_origin_node,
+                meta.config_synced_sha256,
+            ),
+            ConfigTarget::UiUsers => (
+                meta.ui_users_version,
+                meta.ui_users_updated_unix,
+                meta.ui_users_origin_node,
+                meta.ui_users_synced_sha256,
+            ),
+        };
+        let effective_ver = ver.max(snap.meta.version);
+        let effective_updated = if updated_unix > 0 {
+            updated_unix
+        } else {
+            snap.meta.updated_unix
+        };
+        let effective_origin = if origin_node != [0u8; 16] {
+            origin_node
+        } else {
+            let doc_origin = origin_node_to_bytes(snap.meta.origin_node.as_deref());
+            if doc_origin != [0u8; 16] {
+                doc_origin
+            } else {
+                meta.node_id
+            }
+        };
+        let base_sha256 = if synced_sha != [0u8; 32] {
+            synced_sha
+        } else {
+            prev_sha256
+        };
+
+        let req = ConfigPushRequest {
+            target: target.as_str().to_string(),
+            version: effective_ver,
+            updated_unix: effective_updated,
+            origin_node: effective_origin,
+            sender_node_id: meta.node_id,
+            prev_sha256,
+            base_sha256,
+            payload_sha256: snap.sha256,
+            payload_toml: snap.raw_toml,
+        };
+        let resp = self
+            .rpc_config_push(&pt, &req)
+            .await
+            .map_err(|e| format!("ConfigPush RPC failed: {e}"))?;
+
+        if resp.ok {
+            let _ = self.peer_state.update_meta(|m| {
+                match target {
+                    ConfigTarget::Config => {
+                        m.config_synced_sha256 = snap.sha256;
+                        if resp.conflict {
+                            m.config_conflict = true;
+                        }
+                    }
+                    ConfigTarget::UiUsers => {
+                        m.ui_users_synced_sha256 = snap.sha256;
+                        if resp.conflict {
+                            m.ui_users_conflict = true;
+                        }
+                    }
+                }
+                Ok(())
+            });
+            pt.update_peer_target_meta(
+                target.is_ui_users(),
+                PeerTargetMeta {
+                    version: resp.current_version,
+                    updated_unix: effective_updated,
+                    origin_node: effective_origin,
+                    sha256: resp.current_sha256,
+                },
+            );
+        } else if resp.conflict {
+            let _ = self.peer_state.update_meta(|m| {
+                if target.is_ui_users() {
+                    m.ui_users_conflict = true;
+                } else {
+                    m.config_conflict = true;
+                }
+                Ok(())
+            });
+        }
+
+        if resp.ok {
+            Ok(resp)
+        } else {
+            Err(resp
+                .error
+                .unwrap_or_else(|| "peer rejected ConfigPush".to_string()))
+        }
+    }
+
+    async fn reconcile_configs_on_connect(&self) {
+        let Some(cs) = self.config_store.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let Ok(pt) = self.connected_transport() else {
+            return;
+        };
+        let _guard = self.config_sync_lock.lock().await;
+        let peer_node_id = pt.peer_node_id().unwrap_or([0u8; 16]);
+
+        for target in [ConfigTarget::Config, ConfigTarget::UiUsers] {
+            // Ensure local peer_state metadata reflects current file on disk if edited while stopped.
+            let snap_opt = cs.load(target).await.ok();
+            let _ = cs.sync_startup_peer_meta(target, snap_opt.as_ref());
+
+            let local_meta = self.peer_state.meta();
+            let (local_ver, local_ts, local_origin, local_sha, local_synced) = match target {
+                ConfigTarget::Config => (
+                    local_meta.config_version,
+                    local_meta.config_updated_unix,
+                    local_meta.config_origin_node,
+                    local_meta.config_sha256,
+                    local_meta.config_synced_sha256,
+                ),
+                ConfigTarget::UiUsers => (
+                    local_meta.ui_users_version,
+                    local_meta.ui_users_updated_unix,
+                    local_meta.ui_users_origin_node,
+                    local_meta.ui_users_sha256,
+                    local_meta.ui_users_synced_sha256,
+                ),
+            };
+            if local_sha == [0u8; 32] {
+                continue;
+            }
+
+            let Some(peer_meta) = pt.peer_target_meta(target.is_ui_users()) else {
+                continue;
+            };
+            if peer_meta.sha256 == local_sha {
+                if local_synced != local_sha {
+                    let _ = self.peer_state.update_meta(|m| {
+                        match target {
+                            ConfigTarget::Config => m.config_synced_sha256 = local_sha,
+                            ConfigTarget::UiUsers => m.ui_users_synced_sha256 = local_sha,
+                        }
+                        Ok(())
+                    });
+                }
+                continue;
+            }
+
+            let push_needed = if peer_meta.sha256 == [0u8; 32] {
+                true
+            } else if local_ver == 0 && peer_meta.version == 0 {
+                // Both sides have unversioned (v0) files; do not overwrite peer until an explicit
+                // versioned edit (>= 1) establishes intent.
+                false
+            } else {
+                let local_tuple = ConfigVersionTuple {
+                    version: local_ver,
+                    updated_unix: local_ts,
+                    origin_node: local_origin,
+                };
+                let peer_tuple = ConfigVersionTuple {
+                    version: peer_meta.version,
+                    updated_unix: peer_meta.updated_unix,
+                    origin_node: peer_meta.origin_node,
+                };
+                local_tuple > peer_tuple
+                    || (local_tuple == peer_tuple && local_meta.node_id > peer_node_id)
+            };
+
+            if push_needed
+                && let Err(err) = self.push_config_target_locked(target, local_synced).await
+            {
+                tracing::warn!(
+                    target = target.as_str(),
+                    error = %err,
+                    "reconcile ConfigPush failed on peer connect"
+                );
+            }
+        }
     }
 
     /// Spawns background connection-event, coalesced pull, outbound `SeqNotify`,
@@ -523,6 +777,7 @@ impl PeerReplicationEngine {
     }
 
     async fn on_peer_connected(&self) {
+        self.reconcile_configs_on_connect().await;
         if let Err(err) = self.discover_and_schedule_all().await {
             tracing::debug!(error = %err, "initial peer repo discovery failed");
         }
@@ -2147,6 +2402,17 @@ impl PeerReplicationEngine {
         Ok(read_typed_frame(&mut recv, PeerOp::PeerSoftDeleteRepo).await?)
     }
 
+    async fn rpc_config_push(
+        &self,
+        pt: &PeerTransport,
+        req: &ConfigPushRequest,
+    ) -> Result<ConfigPushResponse, PeerError> {
+        let (mut send, mut recv) = pt.open_bi().await?;
+        write_frame_header(&mut send, PeerOp::ConfigPush, req).await?;
+        send.finish().map_err(|_| PeerError::NotConnected)?;
+        Ok(read_typed_frame(&mut recv, PeerOp::ConfigPush).await?)
+    }
+
     // -------------------------------------------------------------------------
     // Server-Side Inbound RPC Handlers
     // -------------------------------------------------------------------------
@@ -3510,6 +3776,87 @@ impl PeerReplicationEngine {
         }
         let _ = send.finish();
     }
+
+    async fn handle_config_push(&self, header_json: Vec<u8>, mut send: quinn::SendStream) {
+        let req: ConfigPushRequest = match serde_json::from_slice(&header_json) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = write_frame_header(
+                    &mut send,
+                    PeerOp::ConfigPush,
+                    &ConfigPushResponse {
+                        ok: false,
+                        applied: false,
+                        conflict: false,
+                        code: Some("invalid_request".to_string()),
+                        error: Some(e.to_string()),
+                        current_version: 0,
+                        current_sha256: [0; 32],
+                    },
+                )
+                .await;
+                let _ = send.finish();
+                return;
+            }
+        };
+
+        let Some(cs) = self.config_store.get().and_then(Weak::upgrade) else {
+            let _ = write_frame_header(
+                &mut send,
+                PeerOp::ConfigPush,
+                &ConfigPushResponse {
+                    ok: false,
+                    applied: false,
+                    conflict: false,
+                    code: Some("unsupported".to_string()),
+                    error: Some("ConfigStore is not attached on this node".to_string()),
+                    current_version: 0,
+                    current_sha256: [0; 32],
+                },
+            )
+            .await;
+            let _ = send.finish();
+            return;
+        };
+
+        let resp = {
+            let _guard = self.config_sync_lock.lock().await;
+            match cs.apply_remote_push(&req).await {
+                Ok(r) => r,
+                Err(e) => ConfigPushResponse {
+                    ok: false,
+                    applied: false,
+                    conflict: false,
+                    code: Some("io_error".to_string()),
+                    error: Some(e.to_string()),
+                    current_version: 0,
+                    current_sha256: [0; 32],
+                },
+            }
+        };
+
+        if let Some(target) = ConfigTarget::from_str_name(&req.target)
+            && resp.ok
+            && let Some(pt) = self.transport()
+        {
+            pt.update_peer_target_meta(
+                target.is_ui_users(),
+                PeerTargetMeta {
+                    version: req.version,
+                    updated_unix: req.updated_unix,
+                    origin_node: req.origin_node,
+                    sha256: req.payload_sha256,
+                },
+            );
+        }
+
+        let _ = write_frame_header(&mut send, PeerOp::ConfigPush, &resp).await;
+        let _ = send.finish();
+
+        if resp.applied && req.target == ConfigTarget::Config.as_str() {
+            let _ = self.discover_and_schedule_all().await;
+        }
+    }
 }
 
 impl PeerRpcHandler for PeerReplicationEngine {
@@ -3539,11 +3886,12 @@ impl PeerRpcHandler for PeerReplicationEngine {
                 PeerOp::PeerLockDelete => self.handle_peer_lock_delete(header_json, send).await,
                 PeerOp::PeerLockList => self.handle_peer_lock_list(header_json, send).await,
                 PeerOp::PeerLockGet => self.handle_peer_lock_get(header_json, send).await,
-                PeerOp::ConfigPush | PeerOp::Hello | PeerOp::Ping => {
+                PeerOp::ConfigPush => self.handle_config_push(header_json, send).await,
+                PeerOp::Hello | PeerOp::Ping => {
                     let err = BasicErrorResponse {
                         ok: false,
                         code: "unsupported".to_string(),
-                        message: format!("peer operation {op:?} is not handled in this phase"),
+                        message: format!("peer operation {op:?} is not valid on RPC stream"),
                     };
                     let _ = write_frame_header(&mut send, op, &err).await;
                     let _ = send.finish();
@@ -3905,14 +4253,16 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::watch;
 
-    use crate::auth::{AuthConfigFile, CompiledAuth};
+    use crate::auth::{AuthConfigFile, CompiledAuth, RequiredPerm};
     use crate::config::{StorageConfig, UiConfig};
+    use crate::config_store::{ConfigStoreError, ConfigTarget, ConfigValidator};
     use crate::http::handlers::AppState;
     use crate::http::spawn_plain_tcp_listener_with_policy;
     use crate::http::telemetry::{HttpTelemetry, ListenerKind, ListenerPolicy};
     use crate::peer::{PeerKeyAlg, generate_self_signed_peer_cert, write_peer_cert_files};
     use crate::reload::Reloader;
     use crate::storage::pack_format::NEEDLE_HEADER_LEN;
+    use crate::ui::users::{UiUserFileEntry, UiUsersStore, UiUsersTable};
 
     use super::*;
 
@@ -3920,10 +4270,16 @@ mod tests {
         http_addr: SocketAddr,
         storage: Arc<StorageManager>,
         peer_state: Arc<PeerStateStore>,
+        auth: Arc<AuthStore>,
+        ui_users: Arc<UiUsersStore>,
+        config_store: Arc<ConfigStore>,
+        reloader: Arc<Reloader>,
         repl: Arc<PeerReplicationEngine>,
         transport: Arc<PeerTransport>,
         shut_tx: watch::Sender<bool>,
         http_handle: JoinHandle<()>,
+        cfg_path: PathBuf,
+        ui_users_path: PathBuf,
         root_dir: TempDir,
         cert_dir: PathBuf,
         peer_sha: [u8; 32],
@@ -3941,11 +4297,67 @@ mod tests {
             peer_sha: [u8; 32],
             existing_root: Option<TempDir>,
         ) -> Self {
+            Self::start_with_options(
+                name,
+                Some(toml_text),
+                None,
+                min_free_bytes,
+                bind_udp,
+                endpoint,
+                own_cert_dir,
+                peer_sha,
+                existing_root,
+            )
+            .await
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        async fn start_from_preserved_disk(
+            name: &str,
+            min_free_bytes: u64,
+            bind_udp: Option<UdpSocket>,
+            endpoint: Option<String>,
+            own_cert_dir: PathBuf,
+            peer_sha: [u8; 32],
+            existing_root: TempDir,
+        ) -> Self {
+            Self::start_with_options(
+                name,
+                None,
+                None,
+                min_free_bytes,
+                bind_udp,
+                endpoint,
+                own_cert_dir,
+                peer_sha,
+                Some(existing_root),
+            )
+            .await
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        async fn start_with_options(
+            name: &str,
+            write_cfg_toml: Option<&str>,
+            write_ui_users_toml: Option<&str>,
+            min_free_bytes: u64,
+            bind_udp: Option<UdpSocket>,
+            endpoint: Option<String>,
+            own_cert_dir: PathBuf,
+            peer_sha: [u8; 32],
+            existing_root: Option<TempDir>,
+        ) -> Self {
             let root_dir = existing_root.unwrap_or_else(|| TempDir::new().unwrap());
             let data_dir = root_dir.path().join("data");
             std::fs::create_dir_all(&data_dir).unwrap();
             let cfg_path = root_dir.path().join("config.toml");
-            std::fs::write(&cfg_path, toml_text).unwrap();
+            let ui_users_path = root_dir.path().join("ui-users.toml");
+            if let Some(toml_text) = write_cfg_toml {
+                std::fs::write(&cfg_path, toml_text).unwrap();
+            }
+            if let Some(ui_text) = write_ui_users_toml {
+                std::fs::write(&ui_users_path, ui_text).unwrap();
+            }
 
             let peer_state = if data_dir.join(".peer-state.redb").is_file() {
                 Arc::new(PeerStateStore::open_existing(&data_dir).unwrap())
@@ -3953,9 +4365,35 @@ mod tests {
                 Arc::new(PeerStateStore::init_on_base_path(&data_dir).unwrap())
             };
 
-            let doc = AuthConfigFile::load(&cfg_path).unwrap();
+            let validator = ConfigValidator::new(data_dir.clone(), 1024 * 1024, None);
+            let config_store = ConfigStore::local_with_peer(
+                cfg_path.clone(),
+                ui_users_path.clone(),
+                Arc::clone(&peer_state),
+                validator,
+            );
+            let cfg_snap = config_store.load(ConfigTarget::Config).await.unwrap();
+            let ui_snap_opt = match config_store.load(ConfigTarget::UiUsers).await {
+                Ok(s) => Some(s),
+                Err(ConfigStoreError::NotFound(_)) => None,
+                Err(e) => panic!("unexpected load ui-users error: {e}"),
+            };
+            config_store
+                .sync_startup_peer_meta(ConfigTarget::Config, Some(&cfg_snap))
+                .unwrap();
+            config_store
+                .sync_startup_peer_meta(ConfigTarget::UiUsers, ui_snap_opt.as_ref())
+                .unwrap();
+
+            let doc = AuthConfigFile::parse(&cfg_snap.raw_toml).unwrap();
             let compiled = CompiledAuth::from_file_doc(&doc, &data_dir, 1024 * 1024).unwrap();
             let auth = Arc::new(AuthStore::new(compiled, Duration::from_secs(60)));
+            let ui_table = match &ui_snap_opt {
+                Some(s) => UiUsersTable::parse(&s.raw_toml).unwrap(),
+                None => UiUsersTable::default(),
+            };
+            let ui_users = Arc::new(UiUsersStore::new(ui_table));
+
             let storage_cfg = StorageConfig {
                 base_path: data_dir,
                 pack_target_size: 1024 * 1024,
@@ -4001,6 +4439,33 @@ mod tests {
                     .collect()
             });
 
+            let reloader = Arc::new(Reloader::with_config_store(
+                Arc::clone(&auth),
+                Arc::clone(&storage),
+                Arc::clone(&config_store),
+                None,
+            ));
+            let hook_cs = Arc::clone(&config_store);
+            let hook_u = Arc::clone(&ui_users);
+            reloader.register_async_hook(
+                "ui_users",
+                Arc::new(move || {
+                    let cs = Arc::clone(&hook_cs);
+                    let u = Arc::clone(&hook_u);
+                    Box::pin(async move {
+                        match cs.load(ConfigTarget::UiUsers).await {
+                            Ok(s) => Ok(format!("loaded {} UI users", u.reload_from_str(&s.raw_toml)?)),
+                            Err(ConfigStoreError::NotFound(_)) => {
+                                u.replace(UiUsersTable::default());
+                                Ok("cleared".to_string())
+                            }
+                            Err(e) => Err(e.to_string()),
+                        }
+                    })
+                }),
+            );
+            config_store.attach_reloader(&reloader);
+
             let repl = PeerReplicationEngine::new(
                 Arc::clone(&storage),
                 Arc::clone(&auth),
@@ -4008,6 +4473,9 @@ mod tests {
                 peer_cfg.clone(),
                 cancel.child_token(),
             );
+            repl.attach_config_sync(&config_store, &reloader);
+            config_store.attach_peer_replicator(&repl);
+
             let transport = PeerTransport::start(
                 peer_cfg,
                 Arc::clone(&peer_state),
@@ -4021,13 +4489,6 @@ mod tests {
             repl.attach_transport(&transport);
             repl.spawn_background_tasks().await;
 
-            let reloader = Arc::new(Reloader::new(
-                Arc::clone(&auth),
-                Arc::clone(&storage),
-                cfg_path,
-                1024 * 1024,
-                None,
-            ));
             let http_tel = Arc::new(HttpTelemetry::new(Duration::from_millis(500)));
             let (shut_tx, shut_rx) = watch::channel(false);
 
@@ -4035,7 +4496,7 @@ mod tests {
                 AppState::new(
                     Arc::clone(&storage),
                     Arc::clone(&auth),
-                    reloader,
+                    Arc::clone(&reloader),
                     http_tel,
                     Arc::new(UiConfig::default()),
                     Vec::new(),
@@ -4058,10 +4519,16 @@ mod tests {
                 http_addr,
                 storage,
                 peer_state,
+                auth,
+                ui_users,
+                config_store,
+                reloader,
                 repl,
                 transport,
                 shut_tx,
                 http_handle,
+                cfg_path,
+                ui_users_path,
                 root_dir,
                 cert_dir: own_cert_dir,
                 peer_sha,
@@ -4072,6 +4539,10 @@ mod tests {
             let Self {
                 storage,
                 peer_state,
+                auth,
+                ui_users,
+                config_store,
+                reloader,
                 repl,
                 transport,
                 shut_tx,
@@ -4086,8 +4557,12 @@ mod tests {
             repl.shutdown().await;
             transport.shutdown().await;
             storage.shutdown().await;
+            drop(reloader);
+            drop(config_store);
             drop(repl);
             drop(transport);
+            drop(auth);
+            drop(ui_users);
             drop(storage);
             drop(peer_state);
             (root_dir, cert_dir, peer_sha)
@@ -5596,5 +6071,452 @@ can_delete_repo = true
 
         node_b.shutdown().await;
         node_a.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn quic_config_push_online_invalid_rejection_and_offline_multiple_edits_convergence() {
+        let (init_cfg, _) = standard_cluster_toml(None);
+        let ui_h1 = bcrypt::hash("ui-pw1", 4).unwrap();
+        let init_ui = format!(
+            "[meta]\nversion = 1\nupdated_unix = 1700000000\n\n[[users]]\nusername = \"ops1\"\npassword_hash = \"{ui_h1}\"\n"
+        );
+        let (cert_a, sha_a, cert_b, sha_b) = make_cert_pair();
+
+        let udp_a = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr_a = udp_a.local_addr().unwrap().to_string();
+
+        let node_a = ClusterNode::start_with_options(
+            "a",
+            Some(&init_cfg),
+            Some(&init_ui),
+            0,
+            Some(udp_a),
+            None,
+            cert_a.path().to_path_buf(),
+            sha_b,
+            None,
+        )
+        .await;
+        let node_b = ClusterNode::start_with_options(
+            "b",
+            Some(&init_cfg),
+            Some(&init_ui),
+            0,
+            None,
+            Some(addr_a.clone()),
+            cert_b.path().to_path_buf(),
+            sha_a,
+            None,
+        )
+        .await;
+
+        assert!(node_b.transport.wait_connected(Duration::from_secs(5)).await);
+        wait_until(Duration::from_secs(5), || async {
+            node_a.peer_state.meta().config_synced_sha256 != [0; 32]
+                && node_a.peer_state.meta().ui_users_synced_sha256 != [0; 32]
+                && node_b.peer_state.meta().config_synced_sha256 != [0; 32]
+                && node_b.peer_state.meta().ui_users_synced_sha256 != [0; 32]
+        })
+        .await;
+
+        // 1. Online ConfigPush for both config.toml (add bob + bobgrp) and ui-users.toml (add ops_bob).
+        let bob_hash = bcrypt::hash("bob-pw", 4).unwrap();
+        let res_cfg = node_a
+            .config_store
+            .update_auth_config(0, |doc| {
+                doc.users.push(crate::auth::UserConfig {
+                    name: "bob".to_string(),
+                    password_hash: bob_hash.clone(),
+                    can_delete: false,
+                    can_delete_repo: false,
+                });
+                doc.groups
+                    .insert("bobgrp".to_string(), crate::auth::GroupConfig::default());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(res_cfg.peer_pushed, "{:?}", res_cfg.peer_push_error);
+
+        let ops_bob_hash = bcrypt::hash("ops-bob-pw", 4).unwrap();
+        let res_ui = node_a
+            .config_store
+            .update_ui_users(0, |doc| {
+                doc.users.push(UiUserFileEntry {
+                    username: "ops_bob".to_string(),
+                    password_hash: ops_bob_hash.clone(),
+                });
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(res_ui.peer_pushed, "{:?}", res_ui.peer_push_error);
+
+        // Node B immediately authenticates bob on bobgrp AND ops_bob in UI, with 0640 mode & no conflict!
+        assert!(node_b
+            .auth
+            .verify_request("bobgrp", "bob", "bob-pw", RequiredPerm::ReadWrite)
+            .await
+            .is_ok());
+        assert_eq!(
+            node_b
+                .ui_users
+                .verify("ops_bob", "ops-bob-pw")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("ops_bob")
+        );
+        assert_eq!(node_b.peer_state.meta().config_version, res_cfg.snapshot.meta.version);
+        assert_eq!(node_b.peer_state.meta().ui_users_version, res_ui.snapshot.meta.version);
+        assert!(!node_b.peer_state.meta().config_conflict);
+        assert!(!node_b.peer_state.meta().ui_users_conflict);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&node_b.cfg_path).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+            assert_eq!(
+                std::fs::metadata(&node_b.ui_users_path).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+        }
+
+        // 2. Invalid ConfigPush TOML MUST be rejected without modifying Node B's disk or .peer-state.redb!
+        let before_b_cfg = std::fs::read_to_string(&node_b.cfg_path).unwrap();
+        let before_b_ver = node_b.peer_state.meta().config_version;
+        let pt_a = node_a.repl.transport().unwrap();
+        let invalid_toml = "bad_unknown_key = true\n".to_string();
+        let bad_resp = node_a
+            .repl
+            .rpc_config_push(
+                &pt_a,
+                &crate::peer::wire::ConfigPushRequest {
+                    target: "config".to_string(),
+                    version: before_b_ver + 10,
+                    updated_unix: unix_now_secs(),
+                    origin_node: node_a.peer_state.meta().node_id,
+                    sender_node_id: node_a.peer_state.meta().node_id,
+                    prev_sha256: crate::config_store::sha256_bytes(before_b_cfg.as_bytes()),
+                    base_sha256: crate::config_store::sha256_bytes(before_b_cfg.as_bytes()),
+                    payload_sha256: crate::config_store::sha256_bytes(invalid_toml.as_bytes()),
+                    payload_toml: invalid_toml,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!bad_resp.ok);
+        assert_eq!(bad_resp.code.as_deref(), Some("invalid_config"));
+        assert_eq!(std::fs::read_to_string(&node_b.cfg_path).unwrap(), before_b_cfg);
+        assert_eq!(node_b.peer_state.meta().config_version, before_b_ver);
+
+        // 3. Offline multiple sequential edits on Node A -> Node B reconnects cleanly without false conflict!
+        let (root_b, cert_b_dir, sha_a_saved) = node_b.stop_preserve_disk().await;
+        wait_until(Duration::from_secs(3), || async {
+            !node_a.transport.is_connected()
+        })
+        .await;
+
+        let carol_hash = bcrypt::hash("carol-pw", 4).unwrap();
+        let off1 = node_a
+            .config_store
+            .update_auth_config(0, |doc| {
+                doc.users.push(crate::auth::UserConfig {
+                    name: "carol".to_string(),
+                    password_hash: carol_hash.clone(),
+                    can_delete: false,
+                    can_delete_repo: false,
+                });
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(!off1.peer_pushed);
+
+        let dave_hash = bcrypt::hash("dave-pw", 4).unwrap();
+        let off2 = node_a
+            .config_store
+            .update_auth_config(0, |doc| {
+                doc.users.push(crate::auth::UserConfig {
+                    name: "dave".to_string(),
+                    password_hash: dave_hash.clone(),
+                    can_delete: false,
+                    can_delete_repo: false,
+                });
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(!off2.peer_pushed);
+
+        let node_b2 = ClusterNode::start_from_preserved_disk(
+            "b2",
+            0,
+            None,
+            Some(addr_a),
+            cert_b_dir,
+            sha_a_saved,
+            root_b,
+        )
+        .await;
+        assert!(node_b2.transport.wait_connected(Duration::from_secs(5)).await);
+
+        wait_until(Duration::from_secs(5), || async {
+            node_b2
+                .auth
+                .verify_request("bobgrp", "dave", "dave-pw", RequiredPerm::ReadWrite)
+                .await
+                .is_ok()
+        })
+        .await;
+        assert!(node_b2
+            .auth
+            .verify_request("bobgrp", "carol", "carol-pw", RequiredPerm::ReadWrite)
+            .await
+            .is_ok());
+        assert!(!node_a.peer_state.meta().config_conflict);
+        assert!(!node_b2.peer_state.meta().config_conflict);
+        assert_eq!(node_b2.peer_state.meta().config_version, off2.snapshot.meta.version);
+
+        for entry in std::fs::read_dir(node_b2.root_dir.path()).unwrap() {
+            let fname = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!fname.contains(".conflict-"), "unexpected conflict file {fname}");
+        }
+
+        node_b2.shutdown().await;
+        node_a.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn quic_partition_concurrent_edit_conflict_detection_backup_and_metric() {
+        let (mut init_cfg, _) = standard_cluster_toml(None);
+        init_cfg = format!("[meta]\nversion = 1\nupdated_unix = 1700000000\n\n{init_cfg}");
+        let ui_h1 = bcrypt::hash("ui-pw1", 4).unwrap();
+        let init_ui = format!(
+            "[meta]\nversion = 1\nupdated_unix = 1700000000\n\n[[users]]\nusername = \"ops1\"\npassword_hash = \"{ui_h1}\"\n"
+        );
+        let (cert_a, sha_a, cert_b, sha_b) = make_cert_pair();
+
+        // Keep Node B bound so Node A can disconnect and reconnect later cleanly.
+        let udp_b = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr_b = udp_b.local_addr().unwrap().to_string();
+
+        let node_b = ClusterNode::start_with_options(
+            "b",
+            Some(&init_cfg),
+            Some(&init_ui),
+            0,
+            Some(udp_b),
+            None,
+            cert_b.path().to_path_buf(),
+            sha_a,
+            None,
+        )
+        .await;
+        let node_a = ClusterNode::start_with_options(
+            "a",
+            Some(&init_cfg),
+            Some(&init_ui),
+            0,
+            None,
+            Some(addr_b.clone()),
+            cert_a.path().to_path_buf(),
+            sha_b,
+            None,
+        )
+        .await;
+
+        assert!(node_a.transport.wait_connected(Duration::from_secs(5)).await);
+        wait_until(Duration::from_secs(5), || async {
+            node_a.peer_state.meta().config_synced_sha256 != [0; 32]
+                && node_a.peer_state.meta().ui_users_synced_sha256 != [0; 32]
+                && node_b.peer_state.meta().config_synced_sha256 != [0; 32]
+                && node_b.peer_state.meta().ui_users_synced_sha256 != [0; 32]
+        })
+        .await;
+
+        // Partition: stop Node A.
+        let (root_a, cert_a_dir, sha_b_saved) = node_a.stop_preserve_disk().await;
+        wait_until(Duration::from_secs(3), || async {
+            !node_b.transport.is_connected()
+        })
+        .await;
+
+        // Winner Node B makes TWO edits offline (v1 -> v2 -> v3) to BOTH config.toml and ui-users.toml.
+        let beta_h1 = bcrypt::hash("beta-tmp", 4).unwrap();
+        let beta_h2 = bcrypt::hash("beta-pw", 4).unwrap();
+        node_b
+            .config_store
+            .update_auth_config(0, |doc| {
+                doc.users.push(crate::auth::UserConfig {
+                    name: "beta".to_string(),
+                    password_hash: beta_h1.clone(),
+                    can_delete: false,
+                    can_delete_repo: false,
+                });
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let win_cfg = node_b
+            .config_store
+            .update_auth_config(0, |doc| {
+                doc.users.last_mut().unwrap().password_hash = beta_h2.clone();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(win_cfg.snapshot.meta.version, 3);
+
+        let ui_beta_h1 = bcrypt::hash("ui-beta-tmp", 4).unwrap();
+        let ui_beta_h2 = bcrypt::hash("ui-beta-pw", 4).unwrap();
+        node_b
+            .config_store
+            .update_ui_users(0, |doc| {
+                doc.users.push(UiUserFileEntry {
+                    username: "ui_beta".to_string(),
+                    password_hash: ui_beta_h1.clone(),
+                });
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let win_ui = node_b
+            .config_store
+            .update_ui_users(0, |doc| {
+                doc.users.last_mut().unwrap().password_hash = ui_beta_h2.clone();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(win_ui.snapshot.meta.version, 3);
+
+        // Isolated Node A makes ONE conflicting edit (v1 -> v2) to BOTH config.toml and ui-users.toml.
+        let node_a_iso = ClusterNode::start_from_preserved_disk(
+            "a_iso",
+            0,
+            None,
+            None,
+            cert_a_dir,
+            sha_b_saved,
+            root_a,
+        )
+        .await;
+        let alpha_h = bcrypt::hash("alpha-pw", 4).unwrap();
+        node_a_iso
+            .config_store
+            .update_auth_config(0, |doc| {
+                doc.users.push(crate::auth::UserConfig {
+                    name: "alpha".to_string(),
+                    password_hash: alpha_h.clone(),
+                    can_delete: false,
+                    can_delete_repo: false,
+                });
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let ui_alpha_h = bcrypt::hash("ui-alpha-pw", 4).unwrap();
+        node_a_iso
+            .config_store
+            .update_ui_users(0, |doc| {
+                doc.users.push(UiUserFileEntry {
+                    username: "ui_alpha".to_string(),
+                    password_hash: ui_alpha_h.clone(),
+                });
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let displaced_cfg_toml = std::fs::read_to_string(&node_a_iso.cfg_path).unwrap();
+        let displaced_ui_toml = std::fs::read_to_string(&node_a_iso.ui_users_path).unwrap();
+        let (root_a, cert_a_dir, sha_b_saved) = node_a_iso.stop_preserve_disk().await;
+
+        // Heal partition: reconnect Node A to Node B!
+        let node_a2 = ClusterNode::start_from_preserved_disk(
+            "a2",
+            0,
+            None,
+            Some(addr_b),
+            cert_a_dir,
+            sha_b_saved,
+            root_a,
+        )
+        .await;
+        assert!(node_a2.transport.wait_connected(Duration::from_secs(5)).await);
+
+        // Both nodes converge to Node B's v3 config.toml and ui-users.toml!
+        wait_until(Duration::from_secs(5), || async {
+            node_a2
+                .auth
+                .verify_request("friends", "beta", "beta-pw", RequiredPerm::ReadWrite)
+                .await
+                .is_ok()
+                && node_a2
+                    .ui_users
+                    .verify("ui_beta", "ui-beta-pw")
+                    .await
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some("ui_beta")
+        })
+        .await;
+
+        assert!(node_a2
+            .auth
+            .verify_request("friends", "alpha", "alpha-pw", RequiredPerm::ReadWrite)
+            .await
+            .is_err());
+        assert_eq!(
+            node_a2.ui_users.verify("ui_alpha", "ui-alpha-pw").await.unwrap(),
+            None
+        );
+
+        let a_meta = node_a2.peer_state.meta();
+        assert!(a_meta.config_conflict);
+        assert!(a_meta.ui_users_conflict);
+        assert_eq!(a_meta.config_version, 3);
+        assert_eq!(a_meta.ui_users_version, 3);
+
+        // Verify displaced *.conflict-* backups on Node A contain exact displaced contents.
+        let mut cfg_backups = Vec::new();
+        let mut ui_backups = Vec::new();
+        for entry in std::fs::read_dir(node_a2.root_dir.path()).unwrap() {
+            let entry = entry.unwrap();
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if fname.starts_with("config.toml.conflict-") {
+                cfg_backups.push(entry.path());
+            } else if fname.starts_with("ui-users.toml.conflict-") {
+                ui_backups.push(entry.path());
+            }
+        }
+        assert_eq!(cfg_backups.len(), 1, "expected 1 config conflict backup");
+        assert_eq!(ui_backups.len(), 1, "expected 1 ui-users conflict backup");
+        assert_eq!(std::fs::read_to_string(&cfg_backups[0]).unwrap(), displaced_cfg_toml);
+        assert_eq!(std::fs::read_to_string(&ui_backups[0]).unwrap(), displaced_ui_toml);
+
+        // Verify Prometheus metrics reflect conflict = 1, version = 3, then reset to 0 on clear.
+        telemetry::refresh_peer_metrics(&node_a2.transport.status());
+        let (st, _, body) = node_a2.http(Method::GET, "/metrics", None, Bytes::new()).await;
+        assert_eq!(st, StatusCode::OK);
+        let text = std::str::from_utf8(&body).unwrap();
+        assert!(text.contains("megarest_peer_config_conflict 1"), "{text}");
+        assert!(text.contains("megarest_peer_config_version 3"), "{text}");
+
+        node_a2.peer_state.clear_config_conflict(false).unwrap();
+        node_a2.peer_state.clear_config_conflict(true).unwrap();
+        telemetry::refresh_peer_metrics(&node_a2.transport.status());
+        let (st, _, body2) = node_a2.http(Method::GET, "/metrics", None, Bytes::new()).await;
+        assert_eq!(st, StatusCode::OK);
+        let text2 = std::str::from_utf8(&body2).unwrap();
+        assert!(text2.contains("megarest_peer_config_conflict 0"), "{text2}");
+
+        node_a2.shutdown().await;
+        node_b.shutdown().await;
     }
 }

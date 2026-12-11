@@ -449,22 +449,34 @@ impl UiHandlerRef {
 
     async fn build_status_view(&self, state: &Arc<AppState>) -> StatusView {
         let shutdown = *state.shutdown_rx.borrow();
-        let bp = state.storage.local().base_path().to_path_buf();
-        let disk_res = tokio::time::timeout(
-            Duration::from_secs(2),
-            tokio::task::spawn_blocking(move || statvfs(&bp)),
-        )
-        .await;
-
-        let (healthy, health_detail, free_bytes, total_bytes) = match (shutdown, disk_res) {
-            (true, _) => (false, "Daemon is shutting down".to_string(), 0, 0),
-            (false, Ok(Ok(Ok(ds)))) => (
-                true,
-                "Storage reachable and healthy".to_string(),
-                ds.available_bytes,
-                ds.total_bytes,
-            ),
-            _ => (false, "Storage statvfs probe failed".to_string(), 0, 0),
+        let (healthy, health_detail, free_bytes, total_bytes) = if shutdown {
+            (false, "Daemon is shutting down".to_string(), 0, 0)
+        } else if state.storage.is_stateless_s3() {
+            let s3_res = tokio::time::timeout(
+                Duration::from_secs(2),
+                state.config_store().health_probe(),
+            )
+            .await;
+            match s3_res {
+                Ok(Ok(())) => (true, "Stateless S3 ConfigStore reachable".to_string(), 0, 0),
+                _ => (false, "S3 ConfigStore probe failed".to_string(), 0, 0),
+            }
+        } else {
+            let bp = state.storage.local().base_path().to_path_buf();
+            let disk_res = tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::task::spawn_blocking(move || statvfs(&bp)),
+            )
+            .await;
+            match disk_res {
+                Ok(Ok(Ok(ds))) => (
+                    true,
+                    "Storage reachable and healthy".to_string(),
+                    ds.available_bytes,
+                    ds.total_bytes,
+                ),
+                _ => (false, "Storage statvfs probe failed".to_string(), 0, 0),
+            }
         };
 
         let all_repos = state.storage.all_repo_stats();
