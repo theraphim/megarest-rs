@@ -18,7 +18,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::config::{parse_bytes, parse_duration, read_secret_file, validate_pack_target_size};
+use crate::config::{
+    ConfigS3Config, parse_bytes, parse_duration, parse_snapshot_retention_spec, read_secret_file,
+    validate_pack_target_size,
+};
 use crate::storage::{parse_hex_sha256, unix_now_secs, validate_repo_or_group_name};
 use crate::telemetry;
 
@@ -491,30 +494,16 @@ fn parse_snapshot_retention_override(
     if trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
         return Ok(Some(None));
     }
-    for rule in trimmed.split(',') {
-        let rule = rule.trim();
-        let Some((window, keep)) = rule.split_once(':') else {
-            return Err(format!(
-                "{scope} snapshot_retention: invalid rule {rule:?} (expected <duration>:<count>)"
-            ));
-        };
-        let dur = parse_duration(window.trim())
-            .map_err(|e| format!("{scope} snapshot_retention window: {e}"))?;
-        if dur.is_zero() {
-            return Err(format!(
-                "{scope} snapshot_retention: window {window:?} must be > 0"
-            ));
-        }
-        let count: u64 = keep.trim().parse().map_err(|e| {
-            format!("{scope} snapshot_retention count {keep:?}: {e}")
-        })?;
-        if count == 0 {
-            return Err(format!(
-                "{scope} snapshot_retention: keep count must be > 0"
-            ));
-        }
-    }
-    Ok(Some(Some(trimmed.to_string())))
+    let pol = parse_snapshot_retention_spec(trimmed)
+        .map_err(|e| format!("{scope} snapshot_retention: {e}"))?;
+    Ok(Some(Some(pol.raw)))
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AuthCompileDefaults<'a> {
+    pub config_s3: Option<&'a ConfigS3Config>,
+    pub bcachefs_default_schedule: Option<Duration>,
+    pub bcachefs_default_retention: Option<&'a str>,
 }
 
 impl CompiledAuth {
@@ -523,20 +512,50 @@ impl CompiledAuth {
         base_path: &Path,
         default_pack_target_size: u64,
     ) -> Result<Self, String> {
-        Self::from_file_doc_with_s3_defaults(doc, base_path, default_pack_target_size, None)
+        Self::from_file_doc_with_defaults(
+            doc,
+            base_path,
+            default_pack_target_size,
+            AuthCompileDefaults::default(),
+        )
     }
 
     pub fn from_file_doc_with_s3_defaults(
         doc: &AuthConfigFile,
         base_path: &Path,
         default_pack_target_size: u64,
-        config_s3: Option<&crate::config::ConfigS3Config>,
+        config_s3: Option<&ConfigS3Config>,
     ) -> Result<Self, String> {
+        Self::from_file_doc_with_defaults(
+            doc,
+            base_path,
+            default_pack_target_size,
+            AuthCompileDefaults {
+                config_s3,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn from_file_doc_with_defaults(
+        doc: &AuthConfigFile,
+        base_path: &Path,
+        default_pack_target_size: u64,
+        defaults: AuthCompileDefaults<'_>,
+    ) -> Result<Self, String> {
+        let config_s3 = defaults.config_s3;
         let global_users = compile_user_map("global", &doc.users)?;
 
         let mut def_quota = None;
-        let mut def_snap_sched = None;
-        let mut def_snap_ret = None;
+        let mut def_snap_sched = defaults.bcachefs_default_schedule.filter(|d| !d.is_zero());
+        let mut def_snap_ret = defaults
+            .bcachefs_default_retention
+            .map(|raw| {
+                parse_snapshot_retention_spec(raw)
+                    .map(|p| p.raw)
+                    .map_err(|e| format!("MEGAREST_BCACHEFS_DEFAULT_RETENTION: {e}"))
+            })
+            .transpose()?;
 
         if let Some(def) = doc.default.as_ref() {
             // Validate mutually exclusive default S3 secret fields and optional default pack_target_size.
@@ -1696,5 +1715,82 @@ backend = "local"
         )
         .unwrap();
         assert!(!compiled_mixed.is_all_s3());
+    }
+
+    #[test]
+    fn bcachefs_snapshot_three_level_inheritance_and_explicit_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml_text = r#"
+[default]
+snapshot_retention = "off"
+
+[groups.inherited]
+
+[groups.custom]
+snapshot_schedule = "2h"
+snapshot_retention = "14d"
+
+[groups.disabled]
+snapshot_schedule = "off"
+"#;
+        let doc = AuthConfigFile::parse(toml_text).unwrap();
+        let compiled = CompiledAuth::from_file_doc_with_defaults(
+            &doc,
+            dir.path(),
+            DEFAULT_PACK_TARGET_SIZE,
+            AuthCompileDefaults {
+                config_s3: None,
+                bcachefs_default_schedule: Some(Duration::from_secs(12 * 3600)),
+                bcachefs_default_retention: Some("7d:14,30d:6"),
+            },
+        )
+        .unwrap();
+
+        // Inherits env schedule because [default] omitted snapshot_schedule,
+        // but respects explicit [default] snapshot_retention = "off"!
+        assert_eq!(
+            compiled.groups["inherited"].snapshot_schedule,
+            Some(Duration::from_secs(12 * 3600))
+        );
+        assert_eq!(compiled.groups["inherited"].snapshot_retention, None);
+
+        // Group custom overrides both schedule and simple max-age retention ("14d").
+        assert_eq!(
+            compiled.groups["custom"].snapshot_schedule,
+            Some(Duration::from_secs(2 * 3600))
+        );
+        assert_eq!(
+            compiled.groups["custom"].snapshot_retention.as_deref(),
+            Some("14d")
+        );
+
+        // Group disabled explicitly opts out with "off".
+        assert_eq!(compiled.groups["disabled"].snapshot_schedule, None);
+        assert_eq!(compiled.groups["disabled"].snapshot_retention, None);
+
+        // When [default] omits both, env retention ("7d:14,30d:6") flows down cleanly.
+        let toml_no_default_off = r#"
+[groups.friend]
+"#;
+        let doc2 = AuthConfigFile::parse(toml_no_default_off).unwrap();
+        let compiled2 = CompiledAuth::from_file_doc_with_defaults(
+            &doc2,
+            dir.path(),
+            DEFAULT_PACK_TARGET_SIZE,
+            AuthCompileDefaults {
+                config_s3: None,
+                bcachefs_default_schedule: Some(Duration::from_secs(6 * 3600)),
+                bcachefs_default_retention: Some("7d:14,30d:6"),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            compiled2.groups["friend"].snapshot_schedule,
+            Some(Duration::from_secs(6 * 3600))
+        );
+        assert_eq!(
+            compiled2.groups["friend"].snapshot_retention.as_deref(),
+            Some("7d:14,30d:6")
+        );
     }
 }

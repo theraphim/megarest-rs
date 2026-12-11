@@ -121,6 +121,10 @@ impl Reloader {
                 storage.local().base_path().to_path_buf(),
                 default_pack_target_size,
                 None,
+            )
+            .with_bcachefs_defaults(
+                storage.storage_cfg().bcachefs_default_schedule,
+                storage.storage_cfg().bcachefs_default_retention.clone(),
             ),
         );
         Self::with_config_store(auth, storage, config_store, tls)

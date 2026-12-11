@@ -354,6 +354,10 @@ pub async fn serve(
         cfg.storage.base_path.clone(),
         cfg.storage.pack_target_size,
         cfg.config_s3.clone(),
+    )
+    .with_bcachefs_defaults(
+        cfg.storage.bcachefs_default_schedule,
+        cfg.storage.bcachefs_default_retention.clone(),
     );
     let config_store = if let Some(ref s3_cfg) = cfg.config_s3 {
         ConfigStore::s3_from_config(s3_cfg, validator)?
@@ -405,6 +409,7 @@ pub async fn serve(
 
     storage.sync_groups(&auth.snapshot(), true).await?;
     storage.spawn_background_tasks().await;
+    storage.spawn_snapshot_tasks(Arc::clone(&auth)).await;
 
     let mut listeners = collect_listeners(&cfg)?;
 

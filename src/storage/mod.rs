@@ -1,5 +1,6 @@
 //! Core storage domain types, naming/hash validation, and repository statistics.
 
+pub mod bcachefs;
 pub mod fd_cache;
 pub mod local_repo;
 pub mod multi_repo;

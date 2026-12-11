@@ -18,7 +18,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::auth::{AuthConfigFile, CompiledAuth, ConfigMeta};
+use crate::auth::{AuthCompileDefaults, AuthConfigFile, CompiledAuth, ConfigMeta};
 use crate::config::ConfigS3Config;
 use crate::peer::PeerReplicationEngine;
 use crate::peer::wire::{ConfigPushRequest, ConfigPushResponse, MAX_CONFIG_PUSH_TOML_BYTES};
@@ -150,6 +150,8 @@ pub struct ConfigValidator {
     pub base_path: PathBuf,
     pub default_pack_target_size: u64,
     pub config_s3: Option<ConfigS3Config>,
+    pub bcachefs_default_schedule: Option<Duration>,
+    pub bcachefs_default_retention: Option<String>,
 }
 
 impl ConfigValidator {
@@ -162,7 +164,19 @@ impl ConfigValidator {
             base_path,
             default_pack_target_size,
             config_s3,
+            bcachefs_default_schedule: None,
+            bcachefs_default_retention: None,
         }
+    }
+
+    pub fn with_bcachefs_defaults(
+        mut self,
+        schedule: Option<Duration>,
+        retention: Option<String>,
+    ) -> Self {
+        self.bcachefs_default_schedule = schedule;
+        self.bcachefs_default_retention = retention;
+        self
     }
 
     pub fn validate_and_compile_auth(
@@ -170,11 +184,15 @@ impl ConfigValidator {
         toml_text: &str,
     ) -> Result<(AuthConfigFile, CompiledAuth), ConfigStoreError> {
         let doc = AuthConfigFile::parse(toml_text).map_err(ConfigStoreError::Validation)?;
-        let compiled = CompiledAuth::from_file_doc_with_s3_defaults(
+        let compiled = CompiledAuth::from_file_doc_with_defaults(
             &doc,
             &self.base_path,
             self.default_pack_target_size,
-            self.config_s3.as_ref(),
+            AuthCompileDefaults {
+                config_s3: self.config_s3.as_ref(),
+                bcachefs_default_schedule: self.bcachefs_default_schedule,
+                bcachefs_default_retention: self.bcachefs_default_retention.as_deref(),
+            },
         )
         .map_err(ConfigStoreError::Validation)?;
         Ok((doc, compiled))

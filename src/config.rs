@@ -17,6 +17,90 @@ pub const DEFAULT_S3_STATS_REFRESH_INTERVAL: Duration = Duration::from_secs(300)
 pub const DEFAULT_CONFIG_S3_PREFIX: &str = "_megarest";
 pub const DEFAULT_CONFIG_S3_REGION: &str = "us-east-1";
 pub const DEFAULT_CONFIG_S3_POLL_INTERVAL: Duration = Duration::from_secs(15);
+pub const DEFAULT_BCACHEFS_SNAPSHOT_RETENTION: &str = "7d:14,30d:6";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BcachefsSnapshotMode {
+    Auto,
+    Enabled,
+    Disabled,
+}
+
+impl BcachefsSnapshotMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Enabled => "true",
+            Self::Disabled => "false",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetentionTier {
+    pub window: Duration,
+    /// `None` keeps all snapshots within `window` (simple max-age e.g. `"14d"`).
+    /// `Some(n)` keeps up to `n` snapshots distributed across `window` (`<dur>:<count>`).
+    pub keep: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotRetentionPolicy {
+    pub raw: String,
+    pub tiers: Vec<RetentionTier>,
+}
+
+/// Parses either a simple max-age spec (`"14d"`) or tiered comma-separated rules
+/// (`"7d:14,30d:6"`), sorting tiers ascending by `window`.
+pub fn parse_snapshot_retention_spec(raw: &str) -> Result<SnapshotRetentionPolicy, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("snapshot retention policy must not be empty".to_string());
+    }
+    let mut tiers = Vec::new();
+    for segment in trimmed.split(',') {
+        let rule = segment.trim();
+        if rule.is_empty() {
+            return Err(format!("snapshot retention {raw:?} contains empty rule"));
+        }
+        if let Some((window_str, keep_str)) = rule.split_once(':') {
+            let window = parse_duration(window_str.trim())
+                .map_err(|e| format!("snapshot retention window in {rule:?}: {e}"))?;
+            if window.is_zero() {
+                return Err(format!(
+                    "snapshot retention window in {rule:?} must be greater than zero"
+                ));
+            }
+            let count: usize = keep_str
+                .trim()
+                .parse()
+                .map_err(|e| format!("snapshot retention keep count {keep_str:?}: {e}"))?;
+            if count == 0 {
+                return Err(format!(
+                    "snapshot retention keep count in {rule:?} must be greater than zero"
+                ));
+            }
+            tiers.push(RetentionTier {
+                window,
+                keep: Some(count),
+            });
+        } else {
+            let window = parse_duration(rule)
+                .map_err(|e| format!("snapshot retention max-age {rule:?}: {e}"))?;
+            if window.is_zero() {
+                return Err(format!(
+                    "snapshot retention max-age {rule:?} must be greater than zero"
+                ));
+            }
+            tiers.push(RetentionTier { window, keep: None });
+        }
+    }
+    tiers.sort_by_key(|t| t.window);
+    Ok(SnapshotRetentionPolicy {
+        raw: trimmed.to_string(),
+        tiers,
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DurabilityMode {
@@ -168,6 +252,9 @@ pub struct StorageConfig {
     pub trash_retention: Duration,
     pub min_free_bytes: u64,
     pub s3_stats_refresh_interval: Duration,
+    pub bcachefs_snapshots: BcachefsSnapshotMode,
+    pub bcachefs_default_schedule: Option<Duration>,
+    pub bcachefs_default_retention: Option<String>,
 }
 
 impl Default for StorageConfig {
@@ -192,6 +279,9 @@ impl Default for StorageConfig {
             trash_retention: Duration::from_secs(720 * 3600),
             min_free_bytes: DEFAULT_MIN_FREE_BYTES,
             s3_stats_refresh_interval: DEFAULT_S3_STATS_REFRESH_INTERVAL,
+            bcachefs_snapshots: BcachefsSnapshotMode::Auto,
+            bcachefs_default_schedule: None,
+            bcachefs_default_retention: Some(DEFAULT_BCACHEFS_SNAPSHOT_RETENTION.to_string()),
         }
     }
 }
@@ -333,6 +423,9 @@ pub struct RedactedStorageConfig {
     pub trash_retention_secs: u64,
     pub min_free_bytes: u64,
     pub s3_stats_refresh_interval_secs: u64,
+    pub bcachefs_snapshots: &'static str,
+    pub bcachefs_default_schedule_secs: Option<u64>,
+    pub bcachefs_default_retention: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -556,6 +649,41 @@ impl Config {
 
         if let Some(v) = get("MEGAREST_S3_STATS_REFRESH_INTERVAL") {
             cfg.storage.s3_stats_refresh_interval = parse_duration(v)?;
+        }
+
+        if let Some(v) = get("MEGAREST_BCACHEFS_SNAPSHOTS") {
+            cfg.storage.bcachefs_snapshots = match v.to_ascii_lowercase().as_str() {
+                "auto" => BcachefsSnapshotMode::Auto,
+                "1" | "true" | "yes" | "on" => BcachefsSnapshotMode::Enabled,
+                "0" | "false" | "no" | "off" => BcachefsSnapshotMode::Disabled,
+                other => return Err(format!("invalid MEGAREST_BCACHEFS_SNAPSHOTS {other:?} (expected auto, true, or false)")),
+            };
+        }
+
+        if let Some(v) = get("MEGAREST_BCACHEFS_DEFAULT_SCHEDULE") {
+            if v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("none") {
+                cfg.storage.bcachefs_default_schedule = None;
+            } else {
+                let dur = parse_duration(v)
+                    .map_err(|e| format!("invalid MEGAREST_BCACHEFS_DEFAULT_SCHEDULE {v:?}: {e}"))?;
+                if dur.is_zero() {
+                    return Err(
+                        "MEGAREST_BCACHEFS_DEFAULT_SCHEDULE must be > 0 (use \"off\" to disable)"
+                            .to_string(),
+                    );
+                }
+                cfg.storage.bcachefs_default_schedule = Some(dur);
+            }
+        }
+
+        if let Some(v) = get("MEGAREST_BCACHEFS_DEFAULT_RETENTION") {
+            if v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("none") {
+                cfg.storage.bcachefs_default_retention = None;
+            } else {
+                let pol = parse_snapshot_retention_spec(v)
+                    .map_err(|e| format!("invalid MEGAREST_BCACHEFS_DEFAULT_RETENTION: {e}"))?;
+                cfg.storage.bcachefs_default_retention = Some(pol.raw);
+            }
         }
 
         cfg.peer.enabled = parse_bool_opt(get("MEGAREST_PEER_ENABLED"), false)?;
@@ -793,6 +921,12 @@ impl Config {
                 trash_retention_secs: self.storage.trash_retention.as_secs(),
                 min_free_bytes: self.storage.min_free_bytes,
                 s3_stats_refresh_interval_secs: self.storage.s3_stats_refresh_interval.as_secs(),
+                bcachefs_snapshots: self.storage.bcachefs_snapshots.as_str(),
+                bcachefs_default_schedule_secs: self
+                    .storage
+                    .bcachefs_default_schedule
+                    .map(|d| d.as_secs()),
+                bcachefs_default_retention: self.storage.bcachefs_default_retention.clone(),
             },
             auth_config_file: self.auth_config_file.display().to_string(),
             auth_cache_ttl_secs: self.auth_cache_ttl.as_secs(),
@@ -1237,5 +1371,87 @@ mod tests {
             "AABBCCDD00112233445566778899AABBCCDDEEFF00112233445566778899AABB".into(),
         );
         assert!(Config::from_map(&peer_combo).is_err());
+    }
+
+    #[test]
+    fn bcachefs_env_and_retention_policy_parsing() {
+        // Default values
+        let def = Config::from_map(&HashMap::new()).unwrap();
+        assert_eq!(def.storage.bcachefs_snapshots, BcachefsSnapshotMode::Auto);
+        assert_eq!(def.storage.bcachefs_default_schedule, None);
+        assert_eq!(
+            def.storage.bcachefs_default_retention.as_deref(),
+            Some("7d:14,30d:6")
+        );
+
+        let mut vars = HashMap::new();
+        vars.insert("MEGAREST_BCACHEFS_SNAPSHOTS".into(), "true".into());
+        vars.insert("MEGAREST_BCACHEFS_DEFAULT_SCHEDULE".into(), "6h".into());
+        vars.insert(
+            "MEGAREST_BCACHEFS_DEFAULT_RETENTION".into(),
+            "24h:7,7d:4,30d:6".into(),
+        );
+        let cfg = Config::from_map(&vars).unwrap();
+        assert_eq!(
+            cfg.storage.bcachefs_snapshots,
+            BcachefsSnapshotMode::Enabled
+        );
+        assert_eq!(
+            cfg.storage.bcachefs_default_schedule,
+            Some(Duration::from_secs(6 * 3600))
+        );
+        assert_eq!(
+            cfg.storage.bcachefs_default_retention.as_deref(),
+            Some("24h:7,7d:4,30d:6")
+        );
+
+        let summary = cfg.redacted_summary();
+        assert_eq!(summary.storage.bcachefs_snapshots, "true");
+        assert_eq!(summary.storage.bcachefs_default_schedule_secs, Some(6 * 3600));
+        assert_eq!(
+            summary.storage.bcachefs_default_retention.as_deref(),
+            Some("24h:7,7d:4,30d:6")
+        );
+
+        // Simple max-age spec ("14d") and "off" overrides
+        let simple = parse_snapshot_retention_spec("14d").unwrap();
+        assert_eq!(simple.tiers.len(), 1);
+        assert_eq!(simple.tiers[0].window, Duration::from_secs(14 * 86_400));
+        assert_eq!(simple.tiers[0].keep, None);
+
+        let tiered = parse_snapshot_retention_spec("30d:6, 24h:7, 7d:4").unwrap();
+        assert_eq!(tiered.tiers.len(), 3);
+        assert_eq!(tiered.tiers[0].window, Duration::from_secs(24 * 3600));
+        assert_eq!(tiered.tiers[0].keep, Some(7));
+        assert_eq!(tiered.tiers[1].window, Duration::from_secs(7 * 86_400));
+        assert_eq!(tiered.tiers[1].keep, Some(4));
+        assert_eq!(tiered.tiers[2].window, Duration::from_secs(30 * 86_400));
+        assert_eq!(tiered.tiers[2].keep, Some(6));
+
+        let mut off = HashMap::new();
+        off.insert("MEGAREST_BCACHEFS_SNAPSHOTS".into(), "false".into());
+        off.insert("MEGAREST_BCACHEFS_DEFAULT_SCHEDULE".into(), "OFF".into());
+        off.insert("MEGAREST_BCACHEFS_DEFAULT_RETENTION".into(), "none".into());
+        let cfg_off = Config::from_map(&off).unwrap();
+        assert_eq!(
+            cfg_off.storage.bcachefs_snapshots,
+            BcachefsSnapshotMode::Disabled
+        );
+        assert_eq!(cfg_off.storage.bcachefs_default_schedule, None);
+        assert_eq!(cfg_off.storage.bcachefs_default_retention, None);
+
+        // Invalid values rejected
+        assert!(parse_snapshot_retention_spec("").is_err());
+        assert!(parse_snapshot_retention_spec("7d:0").is_err());
+        assert!(parse_snapshot_retention_spec("0s:4").is_err());
+        assert!(parse_snapshot_retention_spec("7d:4,").is_err());
+
+        let mut bad_mode = HashMap::new();
+        bad_mode.insert("MEGAREST_BCACHEFS_SNAPSHOTS".into(), "maybe".into());
+        assert!(Config::from_map(&bad_mode).is_err());
+
+        let mut zero_sched = HashMap::new();
+        zero_sched.insert("MEGAREST_BCACHEFS_DEFAULT_SCHEDULE".into(), "0s".into());
+        assert!(Config::from_map(&zero_sched).is_err());
     }
 }

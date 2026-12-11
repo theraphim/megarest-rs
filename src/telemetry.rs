@@ -156,6 +156,18 @@ fn describe_all_metrics() {
         "megarest_config_store_sync_total",
         "ConfigStore write and poll sync operations by backend and result"
     );
+    metrics::describe_gauge!(
+        "megarest_bcachefs_snapshots_count",
+        "Number of managed read-only bcachefs subvolume snapshots per group"
+    );
+    metrics::describe_gauge!(
+        "megarest_bcachefs_snapshot_exclusive_bytes",
+        "Cached exclusive CoW bytes referenced by read-only bcachefs snapshots per group"
+    );
+    metrics::describe_gauge!(
+        "megarest_bcachefs_snapshot_last_success_seconds",
+        "Unix timestamp of the latest managed bcachefs snapshot per group"
+    );
 
     metrics::describe_gauge!(
         "megarest_repo_disk_bytes",
@@ -350,6 +362,21 @@ pub fn refresh_storage_metrics(storage: &StorageManager, auth: &AuthStore) {
         metrics::gauge!("megarest_group_logical_bytes", "group" => gname).set(logical as f64);
     }
     metrics::gauge!("megarest_fs_free_bytes").set(storage.cached_free_bytes() as f64);
+
+    for m in storage.snapshots().metrics_snapshot() {
+        metrics::gauge!("megarest_bcachefs_snapshots_count", "group" => m.group.clone())
+            .set(m.snapshots_count as f64);
+        metrics::gauge!(
+            "megarest_bcachefs_snapshot_exclusive_bytes",
+            "group" => m.group.clone()
+        )
+        .set(m.total_exclusive_bytes as f64);
+        metrics::gauge!(
+            "megarest_bcachefs_snapshot_last_success_seconds",
+            "group" => m.group
+        )
+        .set(m.last_success_unix as f64);
+    }
 
     let cstats = storage.cache().detailed_stats();
     metrics::gauge!("megarest_cache_bytes", "queue" => "small").set(cstats.small_bytes as f64);

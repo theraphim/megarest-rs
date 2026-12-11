@@ -15,8 +15,9 @@ static DUMMY_BCRYPT_HASH: OnceLock<String> = OnceLock::new();
 fn dummy_bcrypt_hash() -> &'static str {
     DUMMY_BCRYPT_HASH
         .get_or_init(|| {
-            bcrypt::hash("megarest-constant-time-dummy-password", 12)
-                .expect("precompute dummy cost-12 bcrypt hash")
+            let cost = if cfg!(test) { 4 } else { 12 };
+            bcrypt::hash("megarest-constant-time-dummy-password", cost)
+                .expect("precompute dummy bcrypt hash")
         })
         .as_str()
 }

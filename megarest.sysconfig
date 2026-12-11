@@ -51,6 +51,13 @@ MEGAREST_DURABILITY="group_commit"
 #MEGAREST_MIN_FREE_BYTES="10GiB"
 #MEGAREST_S3_STATS_REFRESH_INTERVAL="5m"
 
+# Managed bcachefs subvolume snapshots (direct kernel ioctls)
+# auto enables automatically when MEGAREST_BASE_PATH is mounted on bcachefs and disables on
+# other filesystems; true requires bcachefs at startup; false disables unconditionally.
+#MEGAREST_BCACHEFS_SNAPSHOTS="auto"
+#MEGAREST_BCACHEFS_DEFAULT_SCHEDULE="off"
+#MEGAREST_BCACHEFS_DEFAULT_RETENTION="7d:14,30d:6"
+
 # Peer replication (disabled by default for canonical single-node mode)
 # For systemd UDP socket activation, enable megarest-peer@18443.socket instead of MEGAREST_LISTEN_PEER_QUIC.
 #MEGAREST_PEER_ENABLED="false"

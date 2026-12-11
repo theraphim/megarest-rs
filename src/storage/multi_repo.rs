@@ -16,11 +16,12 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::auth::{CompiledAuth, EffectiveBackend};
+use crate::auth::{AuthStore, CompiledAuth, EffectiveBackend};
 use crate::cache::S3FifoCache;
 use crate::config::StorageConfig;
 use crate::telemetry;
 
+use super::bcachefs::{BcachefsBackend, KernelBcachefsBackend, SnapshotManager};
 use super::fd_cache::{rename_noreplace, statvfs, sync_dir, FdCache};
 use super::local_repo::{LocalRepo, LocalRepoConfig};
 use super::redb_index::RedbIndex;
@@ -106,6 +107,7 @@ pub struct MultiRepo {
     cfg: StorageConfig,
     fd_cache: Arc<FdCache>,
     cache: Arc<S3FifoCache>,
+    bcachefs_backend: Option<Arc<dyn BcachefsBackend>>,
     cancel: CancellationToken,
     compact_sem: Arc<Semaphore>,
     stats: Arc<RwLock<BTreeMap<ObjectRepo, RepoStats>>>,
@@ -115,6 +117,15 @@ pub struct MultiRepo {
 
 impl MultiRepo {
     pub fn new(base_path: impl Into<PathBuf>, cfg: StorageConfig, cancel: CancellationToken) -> Self {
+        Self::new_with_bcachefs(base_path, cfg, cancel, None)
+    }
+
+    pub fn new_with_bcachefs(
+        base_path: impl Into<PathBuf>,
+        cfg: StorageConfig,
+        cancel: CancellationToken,
+        bcachefs_backend: Option<Arc<dyn BcachefsBackend>>,
+    ) -> Self {
         let fd_cache = Arc::new(FdCache::new(cfg.localfs_fd_cache_size));
         let cache = Arc::new(S3FifoCache::new(
             usize::try_from(cfg.cache_bytes).unwrap_or(usize::MAX),
@@ -125,6 +136,7 @@ impl MultiRepo {
             cfg,
             fd_cache,
             cache,
+            bcachefs_backend,
             cancel,
             compact_sem,
             stats: Arc::new(RwLock::new(BTreeMap::new())),
@@ -260,9 +272,20 @@ impl MultiRepo {
         let repo_dir = group_dir.join(&key.repo);
         let key_clone = key.clone();
         let base_path = self.base_path.clone();
+        let bcachefs = self.bcachefs_backend.clone();
 
         tokio::task::spawn_blocking(move || -> Result<(), StorageError> {
-            fs::create_dir_all(&group_dir)?;
+            if let Some(ref bch) = bcachefs {
+                if !group_dir.exists() {
+                    match bch.create_subvolume(&base_path, &group_dir) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(e) => return Err(StorageError::Io(e)),
+                    }
+                }
+            } else {
+                fs::create_dir_all(&group_dir)?;
+            }
             if repo_dir.exists() {
                 return Err(StorageError::RepoAlreadyExists(key_clone.to_string()));
             }
@@ -590,6 +613,92 @@ impl MultiRepo {
         count
     }
 
+    /// Flushes durable state on all currently open repositories in `group`.
+    pub async fn flush_open_repos_in_group(&self, group: &str) -> Result<usize, StorageError> {
+        let guards: Vec<RepoGuard> = {
+            let st = self.inner.lock().await;
+            if st.closed {
+                return Err(StorageError::Cancelled);
+            }
+            st.repos
+                .iter()
+                .filter(|(k, _)| k.group == group)
+                .map(|(k, entry)| {
+                    entry.active_refs.fetch_add(1, Ordering::AcqRel);
+                    entry
+                        .last_used_unix
+                        .store(unix_now_secs(), Ordering::Release);
+                    RepoGuard {
+                        key: k.clone(),
+                        entry: Arc::clone(entry),
+                        stats_map: Arc::clone(&self.stats),
+                    }
+                })
+                .collect()
+        };
+        let count = guards.len();
+        for g in guards {
+            g.flush().await?;
+        }
+        Ok(count)
+    }
+
+    /// Flushes and evicts all idle repositories in `group` so the group directory can be
+    /// safely migrated (e.g., into a `bcachefs` subvolume). Fails with [`StorageError::RepoBusy`]
+    /// if any repository in the group has active refs, pending open/close, or compaction.
+    pub async fn evict_idle_repos_in_group(&self, group: &str) -> Result<usize, StorageError> {
+        let to_evict: Vec<(ObjectRepo, Arc<RepoEntry>, Arc<Notify>)> = {
+            let mut st = self.inner.lock().await;
+            if st.closed {
+                return Err(StorageError::Cancelled);
+            }
+            if st.pending_open.keys().any(|k| k.group == group)
+                || st.closing.keys().any(|k| k.group == group)
+            {
+                return Err(StorageError::RepoBusy(format!(
+                    "group {group:?} has repository open/close in progress"
+                )));
+            }
+            let mut keys = Vec::new();
+            for (k, entry) in &st.repos {
+                if k.group != group {
+                    continue;
+                }
+                if entry.active_refs.load(Ordering::Acquire) > 0
+                    || entry.repo.stats_snapshot().compaction_in_progress
+                {
+                    return Err(StorageError::RepoBusy(format!(
+                        "repository {k} in group {group:?} is currently active"
+                    )));
+                }
+                keys.push(k.clone());
+            }
+
+            let mut list = Vec::with_capacity(keys.len());
+            for k in keys {
+                if let Some(entry) = st.repos.remove(&k) {
+                    let notify = Arc::new(Notify::new());
+                    st.closing.insert(k.clone(), Arc::clone(&notify));
+                    list.push((k, entry, notify));
+                }
+            }
+            list
+        };
+
+        let count = to_evict.len();
+        for (k, entry, notify) in to_evict {
+            let snap = entry.repo.stats_snapshot();
+            self.stats.write().insert(k.clone(), snap);
+            let _ = entry.repo.close().await;
+            self.fd_cache
+                .invalidate_prefix(&self.base_path.join(&k.group).join(&k.repo));
+            self.cache.invalidate_repo(&k);
+            self.inner.lock().await.closing.remove(&k);
+            notify.notify_waiters();
+        }
+        Ok(count)
+    }
+
     pub async fn list_trash(&self, group: Option<&str>) -> Result<Vec<TrashEntry>, StorageError> {
         let base_path = self.base_path.clone();
         let group = group.map(ToOwned::to_owned);
@@ -842,10 +951,11 @@ impl MultiRepo {
 }
 
 /// Top-level unified storage manager routing local groups via [`MultiRepo`] and S3 groups
-/// via [`S3GroupClient`], sharing [`FdCache`] and [`S3FifoCache`].
+/// via [`S3GroupClient`], sharing [`FdCache`], [`S3FifoCache`], and [`SnapshotManager`].
 pub struct StorageManager {
     local: Arc<MultiRepo>,
     s3_groups: ArcSwap<HashMap<String, Arc<S3GroupClient>>>,
+    snapshots: Arc<SnapshotManager>,
     storage_cfg: StorageConfig,
     stateless_s3: bool,
     cancel: CancellationToken,
@@ -861,7 +971,15 @@ impl StorageManager {
         storage_cfg: StorageConfig,
         cancel: CancellationToken,
     ) -> Result<Self, StorageError> {
-        Self::open_internal(storage_cfg, cancel, false)
+        Self::open_with_bcachefs_backend(storage_cfg, cancel, Arc::new(KernelBcachefsBackend))
+    }
+
+    pub fn open_with_bcachefs_backend(
+        storage_cfg: StorageConfig,
+        cancel: CancellationToken,
+        backend: Arc<dyn BcachefsBackend>,
+    ) -> Result<Self, StorageError> {
+        Self::open_internal(storage_cfg, cancel, false, backend)
     }
 
     /// Opens `StorageManager` in zero-local-disk stateless S3 mode without creating or probing
@@ -870,30 +988,58 @@ impl StorageManager {
         storage_cfg: StorageConfig,
         cancel: CancellationToken,
     ) -> Result<Self, StorageError> {
-        Self::open_internal(storage_cfg, cancel, true)
+        Self::open_internal(storage_cfg, cancel, true, Arc::new(KernelBcachefsBackend))
     }
 
     fn open_internal(
         storage_cfg: StorageConfig,
         cancel: CancellationToken,
         stateless_s3: bool,
+        backend: Arc<dyn BcachefsBackend>,
     ) -> Result<Self, StorageError> {
-        let initial_free = if stateless_s3 {
-            0
+        let snapshots = Arc::new(if stateless_s3 {
+            SnapshotManager::new_disabled(storage_cfg.base_path.clone())
         } else {
             fs::create_dir_all(&storage_cfg.base_path)?;
+            SnapshotManager::new(
+                storage_cfg.base_path.clone(),
+                storage_cfg.bcachefs_snapshots,
+                Arc::clone(&backend),
+            )?
+        });
+
+        let initial_free = if stateless_s3 {
+            0
+        } else if snapshots.is_enabled() {
+            backend
+                .query_free_now_bytes(&storage_cfg.base_path)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| {
+                    statvfs(&storage_cfg.base_path)
+                        .map(|d| d.available_bytes)
+                        .unwrap_or(0)
+                })
+        } else {
             statvfs(&storage_cfg.base_path)
                 .map(|d| d.available_bytes)
                 .unwrap_or(0)
         };
-        let local = Arc::new(MultiRepo::new(
+
+        let local = Arc::new(MultiRepo::new_with_bcachefs(
             storage_cfg.base_path.clone(),
             storage_cfg.clone(),
             cancel.child_token(),
+            if snapshots.is_enabled() {
+                Some(backend)
+            } else {
+                None
+            },
         ));
         Ok(Self {
             local,
             s3_groups: ArcSwap::from_pointee(HashMap::new()),
+            snapshots,
             storage_cfg,
             stateless_s3,
             cancel,
@@ -903,6 +1049,11 @@ impl StorageManager {
             warm_handles: Mutex::new(Vec::new()),
             bg_handles: Mutex::new(Vec::new()),
         })
+    }
+
+    #[inline]
+    pub fn snapshots(&self) -> &Arc<SnapshotManager> {
+        &self.snapshots
     }
 
     #[inline]
@@ -1083,6 +1234,62 @@ impl StorageManager {
         }
     }
 
+    /// Spawns periodic `bcachefs` CoW accounting refresh (5m + startup) and snapshot scheduling (60s).
+    pub async fn spawn_snapshot_tasks(self: &Arc<Self>, auth: Arc<AuthStore>) {
+        if self.stateless_s3 || !self.snapshots.is_enabled() {
+            return;
+        }
+        let mut bg = self.bg_handles.lock().await;
+
+        let mgr_acct = Arc::clone(self);
+        let auth_acct = Arc::clone(&auth);
+        bg.push(tokio::spawn(async move {
+            let local_groups = || -> Vec<String> {
+                auth_acct
+                    .snapshot()
+                    .groups
+                    .iter()
+                    .filter(|(_, g)| matches!(g.backend, EffectiveBackend::Local { .. }))
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            };
+            mgr_acct
+                .snapshots
+                .refresh_all_accounting(&local_groups())
+                .await;
+            let start = tokio::time::Instant::now() + Duration::from_secs(300);
+            let mut interval = tokio::time::interval_at(start, Duration::from_secs(300));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = mgr_acct.cancel.cancelled() => break,
+                    _ = interval.tick() => {
+                        mgr_acct.snapshots.refresh_all_accounting(&local_groups()).await;
+                    }
+                }
+            }
+        }));
+
+        let mgr_sched = Arc::clone(self);
+        let auth_sched = Arc::clone(&auth);
+        bg.push(tokio::spawn(async move {
+            let start = tokio::time::Instant::now() + Duration::from_secs(60);
+            let mut interval = tokio::time::interval_at(start, Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = mgr_sched.cancel.cancelled() => break,
+                    _ = interval.tick() => {
+                        mgr_sched
+                            .snapshots
+                            .run_scheduler_pass(&mgr_sched, &auth_sched, unix_now_secs())
+                            .await;
+                    }
+                }
+            }
+        }));
+    }
+
     #[inline]
     pub fn cached_free_bytes(&self) -> u64 {
         self.fs_free_bytes_atomic.load(Ordering::Relaxed)
@@ -1106,12 +1313,25 @@ impl StorageManager {
             }
         }
         let base = self.storage_cfg.base_path.clone();
-        match tokio::task::spawn_blocking(move || statvfs(&base)).await {
-            Ok(Ok(ds)) => {
-                self.fs_free_bytes_atomic
-                    .store(ds.available_bytes, Ordering::Relaxed);
-                *self.fs_free_cache.lock() = (Some(Instant::now()), ds.available_bytes);
-                Some(ds.available_bytes)
+        let bch = if self.snapshots.is_enabled() {
+            Some(Arc::clone(self.snapshots.backend()))
+        } else {
+            None
+        };
+        match tokio::task::spawn_blocking(move || -> std::io::Result<u64> {
+            if let Some(backend) = bch
+                && let Ok(Some(bytes)) = backend.query_free_now_bytes(&base)
+            {
+                return Ok(bytes);
+            }
+            statvfs(&base).map(|d| d.available_bytes)
+        })
+        .await
+        {
+            Ok(Ok(avail)) => {
+                self.fs_free_bytes_atomic.store(avail, Ordering::Relaxed);
+                *self.fs_free_cache.lock() = (Some(Instant::now()), avail);
+                Some(avail)
             }
             _ => None,
         }
