@@ -312,8 +312,48 @@ can_delete_repo = true
 username = "alice"
 password_hash = "$2b$12$..."    # bcrypt-only; optional when SSO-only
 groups = ["friends-alice"]      # 1+ declared groups; validated at compile time
-# email = "alice@example.org"   # optional OIDC / SSO match
-# oidc_sub = "sub-12345"        # optional OIDC subject binding
+identities = [                  # pre-authorized SSO allowlist (email requires verified=true)
+  "google:alice@gmail.com",
+  "github:alicehandle",
+]
+pinned_identities = [           # immutable provider IDs auto-pinned on first match / invite redeem
+  "google:sub:108239401234567890",
+  "github:id:42195",
+]
+
+# Multi-provider OAuth2 / OIDC identity providers for /portal/
+[[portal_providers]]
+id = "google"                   # URL slug: /portal/auth/google/{start,callback}
+kind = "google"                 # "oidc" | "google" | "github"
+display_name = "Google"
+client_id = "12345-abc.apps.googleusercontent.com"
+client_secret_env = "MEGAREST_SSO_GOOGLE_SECRET" # or client_secret_file / client_secret
+
+[[portal_providers]]
+id = "github"
+kind = "github"
+display_name = "GitHub"
+client_id = "Ov23liAbCdEf1234"
+client_secret_file = "/etc/megarest/github-oauth.secret"
+
+# Optional private OIDC provider (groups_claim / group_prefix allowed ONLY for kind = "oidc")
+# [[portal_providers]]
+# id = "authentik"
+# kind = "oidc"
+# display_name = "Homelab SSO"
+# issuer = "https://auth.example.com/application/o/megarest/"
+# client_id = "..."
+# client_secret_env = "MEGAREST_SSO_AUTHENTIK_SECRET"
+# groups_claim = "groups"
+# group_prefix = "megarest:"
+
+# Pending single-use friend invite links (/portal/invite/<secret>)
+[[portal_invites]]
+id = "inv-alice-01"
+token_hash = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+username = "alice"
+groups = ["friends-alice"]
+expires_unix = 1796953200       # mandatory TTL (default 72h, max 30d)
 
 [default]
 backend = "local"               # or "s3"
@@ -345,7 +385,11 @@ Field resolution rules:
 - `replicate`: `GroupConfig.replicate` -> `DefaultConfig.replicate` -> `true` (when effective backend is `Local`). Setting `replicate = true` on a `backend = "s3"` group is rejected at config validation time.
 - `quota`: `Option<String>` parsed via `parse_bytes` into `Option<u64>` (`GroupConfig.quota` -> `DefaultConfig.quota` -> `None`). Enforced against the sum of `RepoStats.logical_bytes` across non-trash repos in `{group}`.
 - `snapshot_schedule` & `snapshot_retention`: parsed durations / tiered keep specs (`GroupConfig` -> `DefaultConfig` -> `MEGAREST_BCACHEFS_*` env defaults).
-- `[[portal_users]]` isolation & validation: usernames are `LOWER(BTRIM(username))` normalized and globally unique; every entry in `groups` must reference a declared `[groups.<name>]`; `password_hash` (when present) must be valid bcrypt. Portal accounts are **never** accepted on `/backup/` or `/t/`, and machine backup credentials (`[[groups.<g>.users]]`, `[[groups.<g>.tokens]]`) are **never** accepted on `/portal/login`.
+- `[[portal_users]]`, `[[portal_providers]]`, and `[[portal_invites]]` isolation & validation:
+  - Portal usernames are `LOWER(BTRIM(username))` normalized and globally unique; every entry in `groups` must reference a declared `[groups.<name>]`; `password_hash` (when present) must be valid bcrypt. Portal accounts are **never** accepted on `/backup/` or `/t/`, and machine backup credentials (`[[groups.<g>.users]]`, `[[groups.<g>.tokens]]`) are **never** accepted on `/portal/login`.
+  - In each `[[portal_providers]]` block, `id` must match `^[a-z0-9][a-z0-9_-]{0,63}$` and be unique; `client_secret`, `client_secret_file`, and `client_secret_env` are mutually exclusive; `issuer` is required for `kind = "oidc"` (and disallowed on `google`/`github`); `groups_claim` and `group_prefix` are **rejected at validation time** on public `kind = "google"` and `kind = "github"` so public IdPs can never auto-grant group access.
+  - `[[portal_users]].identities` / `pinned_identities` use normalized `<provider_id>:<value>` / `<provider_id>:{sub|id}:<immutable_id>` allowlist keys (`LOWER` normalized for email/handle values); on a user's first verified login matching `identities`, `megarest` atomically pins the immutable provider subject/numeric ID into `pinned_identities` via `ConfigStore` (preventing later GitHub username-rename hijacking).
+  - Each `[[portal_invites]]` entry requires a unique SHA-256 `token_hash` (of a 192-bit random `mri1_<base64url>` secret), non-empty declared `groups`, and a non-zero `expires_unix` bounded by `30d`. Invites are strictly single-use and purged upon redemption or expiration.
 - **S3 config-store credential inheritance:** When `MEGAREST_CONFIG_S3_BUCKET` is configured, `[default]` (and any group with `backend = "s3"`) inherits S3 endpoint, bucket, region, credentials, TLS CA, and path-style defaults from `MEGAREST_CONFIG_S3_*` unless explicitly overridden in TOML. Setting `s3_prefix` remains disallowed in `[default]` so groups stay isolated under `{group}/`.
 
 ### 5.3 Pluggable `ConfigStore` (`config.toml`, `ui-users.toml` & `ui-session.secret`)
@@ -458,7 +502,7 @@ Extend `ListenerPolicy` in [`src/http/telemetry.rs`](src/http/telemetry.rs) and 
 - **Domain-separated session cookie:** Issues `megarest_portal_session` (`HttpOnly; SameSite=Lax; Path=<base_path>/portal`, `; Secure` when HTTPS) signed with `SHA256("megarest-portal-session-v1\0" || secret)`. Even when sharing a backend secret in S3 mode, `megarest_session` (Admin) and `megarest_portal_session` (Portal) are cryptographically non-interchangeable. Every request re-validates the account and group list against live `AuthStore`, so disabling a user or removing a group revokes active sessions immediately.
 - **Operational note:** Reverse proxies exposing public storage or portal listeners should block external requests to `/metrics` so Prometheus labels never expose group or repository names.
 
-### 7.2 Portal Authentication Modes (Built-In + Trusted Proxy + OIDC)
+### 7.2 Portal Authentication Modes (Built-In + Trusted Proxy + Multi-Provider OAuth2/OIDC + Invites)
 
 1. **Built-in `[[portal_users]]` (`POST /portal/login`):**
    - Verifies bcrypt against `[[portal_users]]` inside `tokio::task::spawn_blocking` (running a precomputed dummy cost-12 hash on unknown usernames).
@@ -466,9 +510,18 @@ Extend `ListenerPolicy` in [`src/http/telemetry.rs`](src/http/telemetry.rs) and 
 2. **Trusted forward-auth proxy (`MEGAREST_PORTAL_PROXY_AUTH_ENABLED=true`):**
    - Honors `MEGAREST_PORTAL_PROXY_USER_HEADER` (`Remote-User` default) and optional `MEGAREST_PORTAL_PROXY_GROUPS_HEADER` (`Remote-Groups` default, comma-separated) **strictly** when the peer is a Unix socket or inside `MEGAREST_UI_TRUSTED_PROXIES` (`ProxyMeta`). Headers from untrusted peers are ignored completely.
    - Resolves authorized groups from matching `[[portal_users]]` entries and/or declared `[groups.<name>]` matching the groups header (applying optional `MEGAREST_PORTAL_PROXY_GROUP_PREFIX`, e.g., `backup:` -> group `<name>`).
-3. **Native OIDC Authorization Code + PKCE (`MEGAREST_PORTAL_OIDC_*`):**
-   - Uses `reqwest` + `rustls` (`aws-lc-rs`) against the configured issuer's `.well-known/openid-configuration` and JWKS endpoint.
-   - `GET /portal/oidc/start` generates PKCE (`S256`), `state`, and `nonce` in a short-lived signed `HttpOnly` cookie and redirects to the IdP; `GET /portal/oidc/callback` exchanges the code, verifies the ID token signature, `iss`, `aud`, `exp`, `nonce`, and `state`, maps `sub`/`email` to `[[portal_users]]` and/or `MEGAREST_PORTAL_OIDC_GROUPS_CLAIM` (with optional `MEGAREST_PORTAL_OIDC_GROUP_PREFIX`) to declared groups, and issues `megarest_portal_session`.
+3. **Multi-Provider OAuth2 / OIDC (`[[portal_providers]]`):**
+   - Multiple providers (e.g., Google and GitHub simultaneously, alongside optional private OIDC) are routed at `/portal/auth/{provider_id}/{start,callback}` using `reqwest` + `rustls` (`aws-lc-rs`) with PKCE (`S256`) and a short-lived signed `HttpOnly` state/nonce cookie:
+     - **`kind = "oidc"` (private OIDC IdP):** Fetches `.well-known/openid-configuration` + JWKS, verifies ID-token signature, `iss`, `aud`, `exp`, and `nonce`, requires `email_verified == true` for email allowlist matches, and optionally maps `groups_claim` (with `group_prefix`) and/or `[[portal_users]]` allowlists.
+     - **`kind = "google"` (Google OIDC preset):** Pinned to `https://accounts.google.com` (`scope = "openid email"`), verifies ID token + requires `email_verified == true`, strictly enforces default-deny matching against `[[portal_users]].pinned_identities` / `identities`, and atomically appends `google:sub:<sub_id>` to `pinned_identities` via `ConfigStore` on first match.
+     - **`kind = "github"` (GitHub OAuth2 adapter):** Exchanges authorization code at `https://github.com/login/oauth/access_token` (`scope = "read:user user:email"`) and fetches `GET https://api.github.com/user` (immutable numeric `id` + `login`) and `GET https://api.github.com/user/emails` (`verified == true` emails only). Enforces default-deny matching against `[[portal_users]].pinned_identities` / `identities` and atomically appends `github:id:<numeric_id>` to `pinned_identities` via `ConfigStore` on first match so a later GitHub handle rename cannot hijack access.
+   - **Default-deny policy:** Unrecognized identities from any public provider (`google`, `github`) never mint a session and display a clean unauthorized notice without revealing existing usernames or groups.
+4. **One-Time Friend Invite Links (`/portal/invite/<secret>`):**
+   - An administrator creates a single-use expiring invite (`[[portal_invites]]`, `mri1_<base64url>` 192-bit secret, default TTL `MEGAREST_PORTAL_INVITE_DEFAULT_TTL = 72h`).
+   - Opening `GET /portal/invite/<secret>` performs a constant-time SHA-256 hash lookup against `[[portal_invites]]` and checks `now < expires_unix` (returning **`404 Not Found`** for unknown, expired, or already-redeemed tokens).
+   - The invited friend chooses any configured SSO provider (Google/GitHub/OIDC — completing the OAuth2/OIDC handshake bound to a short-lived signed invite state) or sets a built-in portal password (`POST /portal/invite/<secret>`).
+   - On completion, `megarest` atomically removes the consumed `[[portal_invites]]` entry and inserts/updates `[[portal_users]]` with the verified immutable `pinned_identities` (or bcrypt `password_hash`) in **one** `ConfigStore` write — so `If-Match` ETag CAS in S3 mode and QUIC `ConfigPush` serialization prevent concurrent double-redemption across frontends.
+   - Invite paths MUST be scrubbed as `/portal/invite/[redacted]` across `HttpTelemetry`, logs, Prometheus labels, and Admin UI `/requests`.
 
 ### 7.3 Strict Tenant Scoping, Routes & Exclusions
 
@@ -476,8 +529,9 @@ Every `/portal/groups/{group}/...` handler checks `session.groups.contains(group
 
 | Method | Path | Behavior & Safety Guardrails |
 |---|---|---|
-| `GET/HEAD/POST` | `/portal/login` | Portal login page (shows password form when built-in auth enabled, OIDC button when configured). |
-| `GET` | `/portal/oidc/start`, `/portal/oidc/callback` | OIDC Authorization Code + PKCE initiation and callback verification. |
+| `GET/HEAD/POST` | `/portal/login` | Portal login page (shows password form and configured `[[portal_providers]]` buttons such as Google / GitHub / OIDC). |
+| `GET` | `/portal/auth/{provider_id}/start`, `/portal/auth/{provider_id}/callback` | Multi-provider OAuth2 / OIDC PKCE initiation and callback verification (`404` for unknown `provider_id`). |
+| `GET/HEAD/POST` | `/portal/invite/{token}` | One-time friend invite onboarding page (`404` if invalid/expired/consumed; binds SSO or password atomically; scrubbed as `/portal/invite/[redacted]`). |
 | `POST` | `/portal/logout` | Clears `megarest_portal_session` and redirects `303` to `/portal/login`. |
 | `GET/POST` | `/portal/account/password` | Built-in portal user password change (requires current password; disabled for SSO-only accounts). |
 | `GET/HEAD` | `/portal/` | Redirects `303` to `/portal/groups/{only_group}` if user has 1 group, or renders a group selector if 2+. |
@@ -535,17 +589,14 @@ Every `/portal/groups/{group}/...` handler checks `session.groups.contains(group
 | `MEGAREST_LISTEN_PORTAL_UNIX` | *(empty)* | Comma-separated portal-only Unix domain socket paths. |
 | `MEGAREST_PORTAL_SESSION_SECRET` / `_FILE` | *(ephemeral or shared S3)* | HMAC signing secret for `megarest_portal_session` cookies (uses domain-separated shared secret in S3-config mode if unset). |
 | `MEGAREST_PORTAL_SESSION_TTL` | `24h` | User Portal session cookie lifetime (`> 0`). |
-| `MEGAREST_PORTAL_PUBLIC_URL` | *(derived from `Host`)* | Canonical base URL rendered in User Portal copy-paste `restic`/`rustic` snippets (e.g., `https://backup.example.com`). |
+| `MEGAREST_PORTAL_PUBLIC_URL` | *(derived from `Host`)* | Canonical base URL rendered in User Portal copy-paste `restic`/`rustic` snippets, OAuth2/OIDC callbacks (`<public_url>/portal/auth/{provider_id}/callback`), and invite links (`<public_url>/portal/invite/mri1_...`). |
+| `MEGAREST_PORTAL_INVITE_DEFAULT_TTL` | `72h` | Default expiration TTL for single-use `/portal/invite/<secret>` links (max `30d`). |
 | `MEGAREST_PORTAL_PROXY_AUTH_ENABLED` | `false` | Trust forward-auth identity headers on portal requests from `MEGAREST_UI_TRUSTED_PROXIES` / Unix sockets. |
 | `MEGAREST_PORTAL_PROXY_USER_HEADER` | `Remote-User` | Header carrying the authenticated portal username from a trusted auth proxy. |
 | `MEGAREST_PORTAL_PROXY_GROUPS_HEADER` | `Remote-Groups` | Optional comma-separated header mapping proxy groups to declared `megarest` groups. |
 | `MEGAREST_PORTAL_PROXY_GROUP_PREFIX` | *(empty)* | Optional required group prefix stripped before matching declared groups (e.g., `megarest:`). |
-| `MEGAREST_PORTAL_OIDC_ISSUER` | *(unset)* | OIDC provider issuer URL (enables OIDC Authorization Code + PKCE login on `/portal/`). |
-| `MEGAREST_PORTAL_OIDC_CLIENT_ID` | *(unset)* | OIDC client ID. |
-| `MEGAREST_PORTAL_OIDC_CLIENT_SECRET` / `_FILE` | *(unset)* | Optional OIDC confidential-client secret. |
-| `MEGAREST_PORTAL_OIDC_REDIRECT_URL` | *(derived)* | Explicit OIDC callback URL (`<public_url>/portal/oidc/callback`). |
-| `MEGAREST_PORTAL_OIDC_GROUPS_CLAIM` | `groups` | ID-token/userinfo claim listing external group names for optional auto-mapping. |
-| `MEGAREST_PORTAL_OIDC_GROUP_PREFIX` | *(empty)* | Optional prefix stripped from `MEGAREST_PORTAL_OIDC_GROUPS_CLAIM` entries before matching declared groups. |
+
+*(Multi-provider Google, GitHub, and private OIDC settings live under `[[portal_providers]]` in `config.toml` — optionally referencing `client_secret_env` / `client_secret_file` — so both QUIC-replicated and stateless S3 clusters share provider configuration seamlessly.)*
 
 ### 8.2 Systemd Packaging Updates
 
@@ -566,7 +617,9 @@ Every `/portal/groups/{group}/...` handler checks `session.groups.contains(group
   - Works seamlessly across local file, QUIC-replicated, and S3-backed `ConfigStore` (`MEGAREST_CONFIG_S3_*`).
   - Extends `group` commands with `--replicate <bool>`, `--quota <bytes|none>`, `--snapshot-schedule <dur|off>`, `--snapshot-retention <spec>`.
   - Adds `megarest config group token --group=<g> {list, add, revoke}` (generating `mr1_<secret>` once on `add`, printing ready-to-paste `rest:https://.../t/mr1_.../` template, storing only SHA-256 `token_hash`).
-  - Adds `megarest config portal-user {list, add, remove, passwd, set}` for managing human `[[portal_users]]` accounts and group memberships across local, QUIC, and S3 `ConfigStore`.
+  - Adds `megarest config portal-user {list, add, remove, passwd, set}` for managing human `[[portal_users]]` accounts, allowlisted `identities` / `pinned_identities`, and group memberships across local, QUIC, and S3 `ConfigStore`.
+  - Adds `megarest config portal-provider {list, add, remove}` for managing `[[portal_providers]]` (`google`, `github`, `oidc`).
+  - Adds `megarest config portal-invite {list, create, revoke}` (generating `mri1_<secret>` once on `create`, printing the full one-time `/portal/invite/mri1_...` link once, storing only SHA-256 `token_hash` and `expires_unix`).
 - **`megarest ui-user {list, add, remove, passwd}`** — Full CRUD for `ui-users.toml` across local file, QUIC-replicated, and S3 `ConfigStore`.
 
 ### 8.4 Admin Web UI Extensions
@@ -581,7 +634,7 @@ All new Admin UI routes enforce existing `UiAuthManager` sessions, `CrossOriginP
 2. **In-UI Config, Capability Token, Portal Users & UI Operator Editors (in `/groups`, `/groups/{group}`, and `/tools`):**
    - Forms to add/edit/remove global `[[users]]`, `[groups.<name>].users`, and group settings (`replicate`, `quota`, `snapshot_schedule`, `snapshot_retention`).
    - **Capability Tokens panel per group:** Create/list/revoke `[[groups.<name>.tokens]]`, displaying the full `/t/<token>/{repo}/` URL **once** at creation time (never recoverable later since only `token_hash` is persisted).
-   - **Portal Users panel:** Add/edit/remove `[[portal_users]]`, assign authorized groups, set optional `email`/`oidc_sub`, and reset passwords.
+   - **Portal Users, Invites & SSO Providers panel:** Add/edit/remove `[[portal_users]]` (including allowlisted `identities` and `pinned_identities`), generate/list/revoke one-time expiring **Invite Friend** links (`/portal/invite/<secret>`, printed once on creation), and view/manage `[[portal_providers]]` (`google`, `github`, `oidc`).
    - **UI Operators panel (`/tools/ui-users`):** Add/remove/change password for `ui-users.toml` accounts.
    - All edits save atomically through `ConfigStore` (writing local + pushing `ConfigPush` over QUIC in 2-node mode, or `If-Match` CAS put in S3 mode) and reload live immediately.
 3. **Managed `bcachefs` Snapshots UI (`/groups/{group}` and `/groups/{group}/snapshots`):**
@@ -589,7 +642,7 @@ All new Admin UI routes enforce existing `UiAuthManager` sessions, `CrossOriginP
    - Table of RO snapshots showing timestamp, exclusive (`own`) CoW bytes, cumulative bytes, and repo list.
    - **Take Snapshot Now**, **Restore Repo** via `FICLONE` reflink, and **Delete Snapshot** (typed confirmation `{snap}`).
 4. **Request Telemetry Redaction (`/requests`):**
-   - Redacts `/t/<token>/...` paths to `/t/[redacted]/...` across in-flight gauges, recent/slow/error ring buffers, SSE streams, and logs.
+   - Redacts `/t/<token>/...` paths to `/t/[redacted]/...` and `/portal/invite/<token>` paths to `/portal/invite/[redacted]` across in-flight gauges, recent/slow/error ring buffers, SSE streams, and logs.
 
 ### 8.5 Prometheus Metrics (`GET /metrics`)
 
@@ -600,7 +653,8 @@ All new metrics read strictly from atomic counters and cached snapshots in RAM (
 - `megarest_peer_replicated_blobs_total{dir="in|out"}`, `megarest_peer_replicated_bytes_total{dir="in|out"}`, `megarest_peer_healed_blobs_total`, `megarest_peer_sync_ops_total{op,result}`
 - `megarest_config_store_sync_total{backend="local|quic|s3",result}`
 - `megarest_auth_token_requests_total{result="ok|not_found|expired|scope_denied"}`
-- `megarest_portal_logins_total{method="password|proxy|oidc",result}`
+- `megarest_portal_logins_total{method="password|proxy|oidc|google|github",result}`
+- `megarest_portal_invites_total{result="created|redeemed|expired|invalid|revoked"}`
 - `megarest_portal_actions_total{action,result}`
 - `megarest_group_quota_bytes{group}`, `megarest_group_logical_bytes{group}`, `megarest_fs_free_bytes`, `megarest_quota_rejections_total{reason="group_quota|min_free"}`
 - `megarest_bcachefs_snapshots_count{group}`, `megarest_bcachefs_snapshot_exclusive_bytes{group}`, `megarest_bcachefs_snapshot_last_success_seconds{group}`
@@ -631,7 +685,7 @@ Continuing directly from the completed single-node Phases 1–6 in [`DESIGN.md`]
   - Build `src/storage/bcachefs.rs` wrapping `BCH_IOCTL_SUBVOLUME_{CREATE,DESTROY,LIST,TO_PATH}`, `BCH_IOCTL_SNAPSHOT_TREE_v2`, and `BCH_IOCTL_QUERY_ACCOUNTING_v2` with unprivileged VFS checks (`NoNewPrivileges=yes`).
   - Implement `statfs` `BCACHEFS_SUPER_MAGIC` detection, per-group subvolume creation/migration, scheduled `--read-only` snapshots + tiered retention pruning, cached CoW tree accounting, and `FICLONE` instant reflink repo restores.
 - **Phase 12 — Admin UI, CLI, Metrics & Replication Fault-Injection Suite:**
-  - Implement Tab 6 (`/peer`), in-UI `config.toml` + capability token + portal-user + `ui-users.toml` editors, group Snapshots UI, CLI parity (`peer`, `snapshot`, `config group token`, `config portal-user`, `ui-user`), and Prometheus metrics.
+  - Implement Tab 6 (`/peer`), in-UI `config.toml` + capability token + portal-user + invite + provider + `ui-users.toml` editors, group Snapshots UI, CLI parity (`peer`, `snapshot`, `config group token`, `config portal-user`, `config portal-provider`, `config portal-invite`, `ui-user`), and Prometheus metrics.
   - Add automated integration & fault-injection tests covering:
     1. Canonical single-node mode (local + S3) with zero peer state and full backward compatibility.
     2. Multi-frontend stateless S3 mode (2 `megarest` servers sharing S3 locks, S3 `config.toml` CAS edits, S3 `ui-users.toml`, and `ui-session.secret`, zero local disk).
@@ -644,7 +698,7 @@ Continuing directly from the completed single-node Phases 1–6 in [`DESIGN.md`]
     9. Over-quota (`507`) blocking `data` while permitting `locks` + `forget --prune` + inbound replication.
     10. Concurrent `config.toml` / `ui-users.toml` conflict detection + convergence, and `FICLONE` snapshot restore + TOC reindex verification.
 - **Phase 13 — User / Tenant Self-Service Portal (`/portal/`):**
-  - Add `[[portal_users]]` to [`src/auth/mod.rs`](src/auth/mod.rs), extend `ListenerPolicy` (`allow_portal`, `portal_only`, `FileDescriptorName=portal`, `systemd/megarest-portal.socket`), and wire domain-separated `megarest_portal_session` cookies.
-  - Implement built-in bcrypt login + dedicated `LoginLimiter`, trusted-proxy forward-auth (`ProxyMeta`), and native OIDC Authorization Code + PKCE (`reqwest` + JWKS verification).
+  - Add `[[portal_users]]`, `[[portal_providers]]`, and `[[portal_invites]]` to [`src/auth/mod.rs`](src/auth/mod.rs), extend `ListenerPolicy` (`allow_portal`, `portal_only`, `FileDescriptorName=portal`, `systemd/megarest-portal.socket`), and wire domain-separated `megarest_portal_session` cookies.
+  - Implement built-in bcrypt login + dedicated `LoginLimiter`, trusted-proxy forward-auth (`ProxyMeta`), multi-provider OAuth2/OIDC PKCE (`oidc` discovery + JWKS, `google` OIDC preset requiring `email_verified == true`, `github` OAuth2 `/user` + `/user/emails` adapter), default-deny allowlisting with first-login immutable ID pinning (`google:sub:*` / `github:id:*`), and single-use `/portal/invite/<secret>` onboarding via `ConfigStore` (`If-Match` CAS).
   - Build dedicated Askama templates and handlers for strictly tenant-scoped group dashboards, SSE live updates, `?format=json`, self-service capability token & group Basic Auth credential management, soft-delete/trash restore, and read-only `bcachefs` snapshot cloning (`FICLONE`).
-  - Add security isolation tests verifying Admin vs. Portal cookie non-interchangeability, `404` on cross-group portal URLs, backup credentials rejected on `/portal/login`, portal users rejected on `/backup/` and `/t/`, untrusted forward-auth headers ignored, and no snapshot-delete or trash-purge endpoints exposed on `/portal/`.
+  - Add security isolation tests verifying Admin vs. Portal cookie non-interchangeability, `404` on cross-group portal URLs, backup credentials rejected on `/portal/login`, portal users rejected on `/backup/` and `/t/`, untrusted forward-auth headers ignored, unverified/unlisted Google & GitHub logins rejected default-deny, GitHub numeric-ID pinning surviving handle renames, single-use `/portal/invite/<secret>` atomic CAS consumption (second attempt returns `404`), `/portal/invite/[redacted]` log/telemetry redaction, and no snapshot-delete or trash-purge endpoints exposed on `/portal/`.
