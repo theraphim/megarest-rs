@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8"/>
+    <meta name="viewport" content="width=device-width, initial-scale=1"/>
+    <meta name="robots" content="noindex"/>
+    <title>Sign in — Megarest Portal</title>
+    <link rel="stylesheet" href="{{ bootstrap_css_url }}"/>
+    <link rel="stylesheet" href="{{ app_css_url }}"/>
+  </head>
+  <body class="bg-body-tertiary d-flex align-items-center justify-content-center min-vh-100 py-4">
+    <main class="container" style="max-width: 440px;">
+      <div class="card shadow-sm">
+        <div class="card-body p-4">
+          <h1 id="main-content" class="h4 mb-1" tabindex="-1">Megarest Backup Portal</h1>
+          <p class="text-body-secondary small mb-3">Sign in to manage your backups, tokens, and restores.</p>
+
+          {% if let Some(err) = error %}
+          <div class="alert alert-danger" role="alert">{{ err }}</div>
+          {% endif %}
+
+          {% if !providers.is_empty() %}
+          <div class="d-grid gap-2 mb-3">
+            {% for p in providers %}
+            <a class="btn btn-outline-primary" href="{{ p.start_url }}">Continue with {{ p.display_name }}</a>
+            {% endfor %}
+          </div>
+          {% if has_password_users %}
+          <hr class="my-3"/>
+          {% endif %}
+          {% endif %}
+
+          <form method="post" action="{{ login_action }}">
+            {% if !next.is_empty() %}
+            <input type="hidden" name="next" value="{{ next }}"/>
+            {% endif %}
+            <div class="mb-3">
+              <label class="form-label" for="portal-login-username">Username</label>
+              <input
+                id="portal-login-username"
+                name="username"
+                type="text"
+                class="form-control"
+                value="{{ username }}"
+                autocomplete="username"
+                autocorrect="off"
+                autocapitalize="none"
+                spellcheck="false"
+                required
+                autofocus
+              />
+            </div>
+            <div class="mb-3">
+              <label class="form-label" for="portal-login-password">Password</label>
+              <div class="input-group">
+                <input
+                  id="portal-login-password"
+                  name="password"
+                  type="password"
+                  class="form-control"
+                  autocomplete="current-password"
+                  required
+                />
+                <button
+                  type="button"
+                  class="btn btn-outline-secondary"
+                  data-toggle-password="portal-login-password"
+                  aria-pressed="false"
+                  aria-label="Show password"
+                >Show</button>
+              </div>
+            </div>
+            <button type="submit" class="btn btn-primary w-100">Sign in</button>
+          </form>
+        </div>
+      </div>
+    </main>
+    <script src="{{ bootstrap_js_url }}"></script>
+    <script src="{{ app_js_url }}"></script>
+  </body>
+</html>

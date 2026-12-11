@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8"/>
+    <meta name="viewport" content="width=device-width, initial-scale=1"/>
+    <meta name="robots" content="noindex"/>
+    <title>{{ layout.page_title }} — Megarest Portal</title>
+    <link rel="stylesheet" href="{{ layout.bootstrap_css_url }}"/>
+    <link rel="stylesheet" href="{{ layout.app_css_url }}"/>
+  </head>
+  <body>
+    <a href="#main-content" class="visually-hidden-focusable skip-link btn btn-sm btn-primary">Skip to main content</a>
+    <header>
+      <nav class="navbar navbar-expand-md navbar-dark bg-primary border-bottom" aria-label="Portal Navigation">
+        <div class="container-fluid container-xxl">
+          <a class="navbar-brand fw-semibold" href="{{ layout.p("/portal/") }}">Megarest Portal</a>
+          <button
+            class="navbar-toggler"
+            type="button"
+            data-bs-toggle="collapse"
+            data-bs-target="#portalNav"
+            aria-controls="portalNav"
+            aria-expanded="false"
+            aria-label="Toggle navigation"
+          >
+            <span class="navbar-toggler-icon"></span>
+          </button>
+          <div class="collapse navbar-collapse" id="portalNav">
+            <ul class="navbar-nav me-auto mb-2 mb-md-0">
+              {% if !layout.current_group.is_empty() %}
+              <li class="nav-item">
+                <a class="nav-link{% if layout.active_nav == "dashboard" %} active{% endif %}" href="{{ layout.g("") }}"{% if layout.active_nav == "dashboard" %} aria-current="page"{% endif %}>Dashboard</a>
+              </li>
+              <li class="nav-item">
+                <a class="nav-link{% if layout.active_nav == "credentials" %} active{% endif %}" href="{{ layout.g("/credentials") }}"{% if layout.active_nav == "credentials" %} aria-current="page"{% endif %}>Credentials</a>
+              </li>
+              <li class="nav-item">
+                <a class="nav-link{% if layout.active_nav == "trash" %} active{% endif %}" href="{{ layout.g("/trash") }}"{% if layout.active_nav == "trash" %} aria-current="page"{% endif %}>Trash</a>
+              </li>
+              <li class="nav-item">
+                <a class="nav-link{% if layout.active_nav == "snapshots" %} active{% endif %}" href="{{ layout.g("/snapshots") }}"{% if layout.active_nav == "snapshots" %} aria-current="page"{% endif %}>Snapshots</a>
+              </li>
+              {% endif %}
+              {% if layout.groups.len() > 1 %}
+              <li class="nav-item dropdown">
+                <a class="nav-link dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown" aria-expanded="false">
+                  {% if layout.current_group.is_empty() %}Groups{% else %}{{ layout.current_group }}{% endif %}
+                </a>
+                <ul class="dropdown-menu">
+                  {% for grp in layout.groups %}
+                  <li><a class="dropdown-item{% if grp.as_str() == layout.current_group %} active{% endif %}" href="{{ layout.group_url(grp) }}">{{ grp }}</a></li>
+                  {% endfor %}
+                </ul>
+              </li>
+              {% endif %}
+            </ul>
+            <div class="d-flex flex-wrap align-items-center gap-2">
+              {% if let Some(rurl) = layout.refresh_url %}
+              <button
+                type="button"
+                class="btn btn-outline-light btn-sm"
+                hx-get="{{ rurl }}"
+                hx-target="{{ layout.refresh_target }}"
+                hx-swap="innerHTML"
+                hx-indicator="#portal-nav-spinner"
+              >
+                Refresh
+                <span id="portal-nav-spinner" class="spinner-border spinner-border-sm htmx-indicator ms-1" aria-hidden="true"></span>
+              </button>
+              {% endif %}
+              {% if layout.live_sse %}
+              <span id="conn" class="badge rounded-pill text-bg-secondary sse-badge" role="status" aria-live="polite">connecting…</span>
+              {% endif %}
+              {% if layout.can_change_password %}
+              <a class="btn btn-outline-light btn-sm{% if layout.active_nav == "account" %} active{% endif %}" href="{{ layout.p("/portal/account/password") }}">Password</a>
+              {% endif %}
+              <span class="navbar-text small text-white-50">{{ layout.username }}</span>
+              {% if !layout.is_proxy_auth %}
+              <form method="post" action="{{ layout.p("/portal/logout") }}" class="d-inline">
+                <button type="submit" class="btn btn-outline-light btn-sm">Sign out</button>
+              </form>
+              {% endif %}
+            </div>
+          </div>
+        </div>
+      </nav>
+    </header>
+    <main class="container-fluid container-xxl py-4">
+      {% if let Some(fl) = layout.flash %}
+      <div class="alert alert-{{ fl.alert_class() }} alert-dismissible fade show mb-3" role="alert">
+        {{ fl.message }}
+        <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+      </div>
+      {% endif %}
+      {% block content %}{% endblock %}
+    </main>
+    <script src="{{ layout.bootstrap_js_url }}"></script>
+    <script src="{{ layout.htmx_js_url }}"></script>
+    <script src="{{ layout.app_js_url }}"></script>
+  </body>
+</html>

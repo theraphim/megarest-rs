@@ -1,0 +1,54 @@
+{% extends "portal_layout.html" %}
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
+  <div>
+    <h1 id="main-content" class="h3 mb-0" tabindex="-1">Group: {{ body.group }}</h1>
+  </div>
+  <div class="d-flex gap-2">
+    <a class="btn btn-sm btn-outline-primary" href="{{ credentials_url }}">Manage Credentials</a>
+    <a class="btn btn-sm btn-outline-secondary" href="{{ json_url }}">JSON</a>
+  </div>
+</div>
+
+<div
+  id="portal-group-live-body"
+  data-sse-url="{{ events_url }}"
+  data-sse-target="#portal-group-live-body"
+  data-sse-status="#conn"
+>
+  {% include "portal_group_body.html" %}
+</div>
+
+<div class="card mt-4">
+  <div class="card-header fw-semibold d-flex justify-content-between align-items-center">
+    <span>Client Setup Snippets</span>
+    <span id="copy-status" class="small" role="status" aria-live="polite"></span>
+  </div>
+  <div class="card-body small">
+    <p class="text-body-secondary mb-2">
+      Use a group capability token from <a href="{{ credentials_url }}">Credentials</a> (recommended) or group Basic Auth credentials.
+    </p>
+    <div class="mb-2">
+      <div class="fw-semibold">Restic / Rustic URL (Capability Token):</div>
+      <div class="d-flex align-items-center gap-2 mt-1">
+        <code id="snip-tok-url" class="flex-grow-1 p-2 bg-body-tertiary rounded">rest:{{ snippets.token_restic_url }}</code>
+        <button type="button" class="btn btn-sm btn-outline-secondary" command="--copy" commandfor="snip-tok-url">Copy</button>
+      </div>
+    </div>
+    <div class="mb-2">
+      <div class="fw-semibold">Initialize &amp; Back Up:</div>
+      <div class="d-flex align-items-center gap-2 mt-1">
+        <code id="snip-restic-init" class="flex-grow-1 p-2 bg-body-tertiary rounded">{{ snippets.restic_init_cmd }} &amp;&amp; {{ snippets.rustic_backup_cmd }}</code>
+        <button type="button" class="btn btn-sm btn-outline-secondary" command="--copy" commandfor="snip-restic-init">Copy</button>
+      </div>
+    </div>
+    <div>
+      <div class="fw-semibold">Basic Auth Endpoint:</div>
+      <div class="d-flex align-items-center gap-2 mt-1">
+        <code id="snip-basic-url" class="flex-grow-1 p-2 bg-body-tertiary rounded">rest:https://&lt;user&gt;:&lt;password&gt;@... ({{ snippets.basic_restic_url }})</code>
+        <button type="button" class="btn btn-sm btn-outline-secondary" command="--copy" commandfor="snip-basic-url">Copy</button>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}

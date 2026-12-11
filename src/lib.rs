@@ -5,6 +5,7 @@ pub mod config;
 pub mod config_store;
 pub mod http;
 pub mod peer;
+pub mod portal;
 pub mod reload;
 pub mod server;
 pub mod storage;

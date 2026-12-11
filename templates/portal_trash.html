@@ -1,0 +1,51 @@
+{% extends "portal_layout.html" %}
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
+  <div>
+    <h1 id="main-content" class="h3 mb-0" tabindex="-1">Trash — {{ group }}</h1>
+    <div class="small text-body-secondary">Retention window: <strong>{{ retention_human }}</strong> (only administrators can permanently purge trash before expiration)</div>
+  </div>
+</div>
+
+{% if is_s3 %}
+<div class="alert alert-info">Soft-delete trash is only used for local-backed storage groups.</div>
+{% else %}
+<div class="card">
+  <div class="table-responsive">
+    <table class="table table-sm table-striped align-middle mb-0 tabular-nums">
+      <thead>
+        <tr>
+          <th>Repository</th>
+          <th>Trash Entry</th>
+          <th>Deleted At</th>
+          <th>Expires At</th>
+          <th>Size</th>
+          <th class="text-end">Restore</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% if entries.is_empty() %}
+        <tr><td colspan="6" class="text-center text-body-secondary py-3">Trash is empty for group {{ group }}.</td></tr>
+        {% else %}
+        {% for e in entries %}
+        <tr>
+          <td><code>{{ e.repo }}</code></td>
+          <td><code>{{ e.trash_name }}</code></td>
+          <td><code>{{ e.deleted_at_rfc3339 }}</code></td>
+          <td><code>{{ e.expires_at_rfc3339 }}</code></td>
+          <td>{{ e.disk_human }}</td>
+          <td class="text-end">
+            <form method="post" action="{{ e.restore_url }}" class="d-inline-flex gap-1">
+              <input name="target_name" class="form-control form-control-sm" style="width:10rem" placeholder="{{ e.repo }} (or rename)"/>
+              <button type="submit" class="btn btn-sm btn-success">Restore</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}
+{% endblock %}

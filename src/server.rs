@@ -49,6 +49,8 @@ struct CollectedListeners {
     unix: Vec<UnixListener>,
     ui_http: Vec<TcpListener>,
     ui_unix: Vec<UnixListener>,
+    portal_http: Vec<TcpListener>,
+    portal_unix: Vec<UnixListener>,
     peer_udp: Vec<std::net::UdpSocket>,
     created_unix_paths: Vec<PathBuf>,
 }
@@ -77,6 +79,8 @@ fn collect_listeners(cfg: &Config) -> Result<CollectedListeners, String> {
         unix: Vec::new(),
         ui_http: Vec::new(),
         ui_unix: Vec::new(),
+        portal_http: Vec::new(),
+        portal_unix: Vec::new(),
         peer_udp: Vec::new(),
         created_unix_paths: Vec::new(),
     };
@@ -151,6 +155,32 @@ fn collect_listeners(cfg: &Config) -> Result<CollectedListeners, String> {
                         "activated systemd UI TCP stream socket (cleartext)"
                     );
                     out.ui_http.push(tl);
+                }
+            } else if fdname == "portal" {
+                if cfg.portal.enabled_explicit_false {
+                    return Err(
+                        "systemd passed Portal socket (FileDescriptorName=portal) while MEGAREST_PORTAL_ENABLED is explicitly false"
+                            .to_string(),
+                    );
+                }
+                // Match FileDescriptorName=portal BEFORE cfg.systemd_tls so dedicated Portal sockets stay cleartext.
+                if addr.is_unix() {
+                    let std_ul: std::os::unix::net::UnixListener = sock.into();
+                    let ul = UnixListener::from_std(std_ul)
+                        .map_err(|e| format!("tokio UnixListener from systemd portal fd {raw_fd}: {e}"))?;
+                    tracing::info!(fd = raw_fd, name = %fdname, "activated systemd Portal Unix stream socket");
+                    out.portal_unix.push(ul);
+                } else {
+                    let std_tl: std::net::TcpListener = sock.into();
+                    let tl = TcpListener::from_std(std_tl)
+                        .map_err(|e| format!("tokio TcpListener from systemd portal fd {raw_fd}: {e}"))?;
+                    tracing::info!(
+                        fd = raw_fd,
+                        name = %fdname,
+                        local_addr = ?tl.local_addr(),
+                        "activated systemd Portal TCP stream socket (cleartext)"
+                    );
+                    out.portal_http.push(tl);
                 }
             } else if addr.is_unix() {
                 let std_ul: std::os::unix::net::UnixListener = sock.into();
@@ -227,6 +257,33 @@ fn collect_listeners(cfg: &Config) -> Result<CollectedListeners, String> {
         out.created_unix_paths.push(path.clone());
     }
 
+    if cfg.portal.enabled_explicit_false
+        && (!cfg.portal.listen_http.is_empty() || !cfg.portal.listen_unix.is_empty())
+    {
+        return Err(
+            "MEGAREST_PORTAL_ENABLED=false cannot be combined with dedicated portal listeners"
+                .to_string(),
+        );
+    }
+
+    for addr_str in &cfg.portal.listen_http {
+        let std_tl = std::net::TcpListener::bind(addr_str)
+            .map_err(|e| format!("bind MEGAREST_LISTEN_PORTAL_HTTP {addr_str}: {e}"))?;
+        std_tl
+            .set_nonblocking(true)
+            .map_err(|e| format!("nonblocking {addr_str}: {e}"))?;
+        out.portal_http.push(
+            TcpListener::from_std(std_tl)
+                .map_err(|e| format!("tokio TcpListener {addr_str}: {e}"))?,
+        );
+    }
+
+    for path in &cfg.portal.listen_unix {
+        let ul = bind_unix_socket_path(path, "MEGAREST_LISTEN_PORTAL_UNIX")?;
+        out.portal_unix.push(ul);
+        out.created_unix_paths.push(path.clone());
+    }
+
     if cfg.peer.enabled {
         for addr_str in &cfg.peer.listen_quic {
             let std_udp = std::net::UdpSocket::bind(addr_str)
@@ -278,6 +335,7 @@ fn build_listener_descriptions(
     listeners: &CollectedListeners,
     allow_ui_plain: bool,
     allow_ui_tls: bool,
+    allow_portal_on_main: bool,
 ) -> Vec<ListenerDescription> {
     let mut out = Vec::new();
     for tl in &listeners.plain_tcp {
@@ -285,7 +343,8 @@ fn build_listener_descriptions(
             out.push(ListenerDescription {
                 address: addr.to_string(),
                 kind: ListenerKind::Http,
-                policy: ListenerPolicy::main_storage(ListenerKind::Http, allow_ui_plain),
+                policy: ListenerPolicy::main_storage(ListenerKind::Http, allow_ui_plain)
+                    .with_portal(allow_portal_on_main),
             });
         }
     }
@@ -294,7 +353,8 @@ fn build_listener_descriptions(
             out.push(ListenerDescription {
                 address: addr.to_string(),
                 kind: ListenerKind::Https,
-                policy: ListenerPolicy::main_storage(ListenerKind::Https, allow_ui_tls),
+                policy: ListenerPolicy::main_storage(ListenerKind::Https, allow_ui_tls)
+                    .with_portal(allow_portal_on_main),
             });
         }
     }
@@ -302,7 +362,8 @@ fn build_listener_descriptions(
         out.push(ListenerDescription {
             address: format_unix_addr(ul),
             kind: ListenerKind::Unix,
-            policy: ListenerPolicy::main_storage(ListenerKind::Unix, allow_ui_plain),
+            policy: ListenerPolicy::main_storage(ListenerKind::Unix, allow_ui_plain)
+                .with_portal(allow_portal_on_main),
         });
     }
     for tl in &listeners.ui_http {
@@ -319,6 +380,22 @@ fn build_listener_descriptions(
             address: format_unix_addr(ul),
             kind: ListenerKind::UiUnix,
             policy: ListenerPolicy::ui_only(ListenerKind::UiUnix),
+        });
+    }
+    for tl in &listeners.portal_http {
+        if let Ok(addr) = tl.local_addr() {
+            out.push(ListenerDescription {
+                address: addr.to_string(),
+                kind: ListenerKind::PortalHttp,
+                policy: ListenerPolicy::portal_only(ListenerKind::PortalHttp),
+            });
+        }
+    }
+    for ul in &listeners.portal_unix {
+        out.push(ListenerDescription {
+            address: format_unix_addr(ul),
+            kind: ListenerKind::PortalUnix,
+            policy: ListenerPolicy::portal_only(ListenerKind::PortalUnix),
         });
     }
     out
@@ -428,9 +505,16 @@ pub async fn serve(
     };
 
     let has_dedicated_ui = !listeners.ui_http.is_empty() || !listeners.ui_unix.is_empty();
+    let has_dedicated_portal =
+        !listeners.portal_http.is_empty() || !listeners.portal_unix.is_empty();
     let (allow_ui_plain, allow_ui_tls) = compute_main_ui_policy(&cfg.ui, has_dedicated_ui);
-    let listener_descriptions =
-        build_listener_descriptions(&listeners, allow_ui_plain, allow_ui_tls);
+    let allow_portal_on_main = cfg.portal.enabled;
+    let listener_descriptions = build_listener_descriptions(
+        &listeners,
+        allow_ui_plain,
+        allow_ui_tls,
+        allow_portal_on_main,
+    );
 
     let tls_target = cert_resolver.as_ref().and_then(|r| {
         Some((
@@ -459,13 +543,20 @@ pub async fn serve(
         listener_descriptions,
         shut_rx.clone(),
         Some(Arc::new(cfg.redacted_summary())),
-    );
+    )
+    .with_portal_config(Arc::new(cfg.portal.clone()));
 
     let ui_active = has_dedicated_ui || cfg.ui.enabled;
     if ui_active && let Some(setup_fn) = ui_setup {
         let bundle = setup_fn(&cfg, &config_store).await?;
         reloader.register_async_hook(bundle.hook_name, bundle.reload_hook);
         app_state = app_state.with_ui_router(bundle.router);
+    }
+
+    let portal_active = has_dedicated_portal || cfg.portal.enabled;
+    if portal_active {
+        let portal_handler = crate::portal::setup_portal(&cfg, &config_store).await?;
+        app_state = app_state.with_portal_router(portal_handler);
     }
 
     let (peer_transport, peer_replicator) = if let Some(ref ps) = peer_state {
@@ -541,11 +632,16 @@ pub async fn serve(
 
     let state = Arc::new(app_state);
     let mut listener_handles = Vec::new();
-    let plain_policy = ListenerPolicy::main_storage(ListenerKind::Http, allow_ui_plain);
-    let tls_policy = ListenerPolicy::main_storage(ListenerKind::Https, allow_ui_tls);
-    let unix_policy = ListenerPolicy::main_storage(ListenerKind::Unix, allow_ui_plain);
+    let plain_policy =
+        ListenerPolicy::main_storage(ListenerKind::Http, allow_ui_plain).with_portal(allow_portal_on_main);
+    let tls_policy =
+        ListenerPolicy::main_storage(ListenerKind::Https, allow_ui_tls).with_portal(allow_portal_on_main);
+    let unix_policy =
+        ListenerPolicy::main_storage(ListenerKind::Unix, allow_ui_plain).with_portal(allow_portal_on_main);
     let ui_http_policy = ListenerPolicy::ui_only(ListenerKind::UiHttp);
     let ui_unix_policy = ListenerPolicy::ui_only(ListenerKind::UiUnix);
+    let portal_http_policy = ListenerPolicy::portal_only(ListenerKind::PortalHttp);
+    let portal_unix_policy = ListenerPolicy::portal_only(ListenerKind::PortalUnix);
 
     for tl in listeners.plain_tcp {
         if let Ok(addr) = tl.local_addr() {
@@ -608,6 +704,30 @@ pub async fn serve(
             Arc::clone(&state),
             shut_rx.clone(),
             ui_unix_policy,
+        ));
+    }
+
+    for tl in listeners.portal_http {
+        if let Ok(addr) = tl.local_addr() {
+            tracing::info!(%addr, portal_only = true, proto = "http+h2c", "listening (Portal)");
+        }
+        listener_handles.push(spawn_plain_tcp_listener_with_policy(
+            tl,
+            Arc::clone(&state),
+            shut_rx.clone(),
+            portal_http_policy,
+        ));
+    }
+
+    for ul in listeners.portal_unix {
+        if let Ok(addr) = ul.local_addr() {
+            tracing::info!(?addr, portal_only = true, proto = "unix+h2c", "listening (Portal)");
+        }
+        listener_handles.push(spawn_unix_listener_with_policy(
+            ul,
+            Arc::clone(&state),
+            shut_rx.clone(),
+            portal_unix_policy,
         ));
     }
 
@@ -812,5 +932,39 @@ mod tests {
         ui.on_main = true;
         assert_eq!(compute_main_ui_policy(&ui, false), (true, true));
         assert_eq!(compute_main_ui_policy(&ui, true), (true, true));
+    }
+
+    #[tokio::test]
+    async fn collect_listeners_binds_portal_http_and_unix_with_portal_only_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("portal.sock");
+        let cfg = Config {
+            listen_http: vec!["127.0.0.1:0".to_string()],
+            portal: crate::config::PortalConfig {
+                enabled: false,
+                listen_http: vec!["127.0.0.1:0".to_string()],
+                listen_unix: vec![sock_path.clone()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let listeners = collect_listeners(&cfg).unwrap();
+        assert_eq!(listeners.portal_http.len(), 1);
+        assert_eq!(listeners.portal_unix.len(), 1);
+        assert!(sock_path.exists());
+
+        let descs = build_listener_descriptions(&listeners, false, false, false);
+        assert!(descs.iter().any(|d| d.kind == ListenerKind::PortalHttp
+            && d.policy.portal_only
+            && d.policy.allow_portal
+            && !d.policy.allow_ui));
+        assert!(descs.iter().any(|d| d.kind == ListenerKind::PortalUnix
+            && d.policy.portal_only
+            && d.policy.allow_portal
+            && !d.policy.allow_ui));
+        assert!(descs.iter().any(|d| d.kind == ListenerKind::Http
+            && !d.policy.portal_only
+            && !d.policy.allow_portal));
     }
 }

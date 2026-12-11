@@ -735,6 +735,17 @@ impl ConfigStore {
         raw_toml: String,
         expected_etag: Option<&str>,
     ) -> Result<ConfigWriteResult, ConfigStoreError> {
+        self.save_raw_cas_inner(target, raw_toml, expected_etag, None)
+            .await
+    }
+
+    async fn save_raw_cas_inner(
+        &self,
+        target: ConfigTarget,
+        raw_toml: String,
+        expected_etag: Option<&str>,
+        expected_local_sha: Option<[u8; 32]>,
+    ) -> Result<ConfigWriteResult, ConfigStoreError> {
         let validator = self.validator.clone();
         let text_for_val = raw_toml.clone();
         tokio::task::spawn_blocking(move || match target {
@@ -752,19 +763,32 @@ impl ConfigStore {
             match &self.backend {
                 ConfigStoreBackend::Local { peer_state, .. } => {
                     let path = self.local_path(target).unwrap().to_path_buf();
+                    let display = self.target_display(target);
                     let bytes = raw_toml.as_bytes().to_vec();
-                    let prev_sha = tokio::task::spawn_blocking(move || -> Result<[u8; 32], String> {
-                        let prev = match fs::read(&path) {
-                            Ok(existing) => sha256_bytes(&existing),
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => [0u8; 32],
-                            Err(e) => return Err(format!("read {}: {e}", path.display())),
-                        };
-                        atomic_write_file(&path, &bytes, DEFAULT_FILE_MODE)?;
-                        Ok(prev)
-                    })
+                    let prev_sha = tokio::task::spawn_blocking(
+                        move || -> Result<[u8; 32], ConfigStoreError> {
+                            let prev = match fs::read(&path) {
+                                Ok(existing) => sha256_bytes(&existing),
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => [0u8; 32],
+                                Err(e) => {
+                                    return Err(ConfigStoreError::Io(format!(
+                                        "read {}: {e}",
+                                        path.display()
+                                    )));
+                                }
+                            };
+                            if let Some(exp_sha) = expected_local_sha
+                                && prev != exp_sha
+                            {
+                                return Err(ConfigStoreError::PreconditionFailed(display));
+                            }
+                            atomic_write_file(&path, &bytes, DEFAULT_FILE_MODE)
+                                .map_err(ConfigStoreError::Io)?;
+                            Ok(prev)
+                        },
+                    )
                     .await
-                    .map_err(|e| ConfigStoreError::Io(format!("write task panicked: {e}")))?
-                    .map_err(ConfigStoreError::Io)?;
+                    .map_err(|e| ConfigStoreError::Io(format!("write task panicked: {e}")))??;
 
                     if let Some(ps) = peer_state {
                         update_peer_meta_local_write(ps, target, &parsed_meta, new_sha)?;
@@ -874,7 +898,12 @@ impl ConfigStore {
                 .map_err(|e| ConfigStoreError::Validation(format!("serialize config.toml: {e}")))?;
 
             match self
-                .save_raw_cas(ConfigTarget::Config, serialized, snap.etag.as_deref())
+                .save_raw_cas_inner(
+                    ConfigTarget::Config,
+                    serialized,
+                    snap.etag.as_deref(),
+                    Some(snap.sha256),
+                )
                 .await
             {
                 Ok(res) => return Ok(res),
@@ -899,13 +928,15 @@ impl ConfigStore {
     {
         let attempts = max_retries.saturating_add(1).max(1);
         for attempt in 0..attempts {
-            let (mut doc, etag) = match self.load(ConfigTarget::UiUsers).await {
+            let (mut doc, etag, prev_sha) = match self.load(ConfigTarget::UiUsers).await {
                 Ok(snap) => {
                     let parsed = UiUsersFileDoc::parse(&snap.raw_toml)
                         .map_err(ConfigStoreError::Validation)?;
-                    (parsed, snap.etag)
+                    (parsed, snap.etag, snap.sha256)
                 }
-                Err(ConfigStoreError::NotFound(_)) => (UiUsersFileDoc::default(), None),
+                Err(ConfigStoreError::NotFound(_)) => {
+                    (UiUsersFileDoc::default(), None, [0u8; 32])
+                }
                 Err(err) => return Err(err),
             };
             mutate(&mut doc)?;
@@ -917,7 +948,12 @@ impl ConfigStore {
                 .map_err(ConfigStoreError::Validation)?;
 
             match self
-                .save_raw_cas(ConfigTarget::UiUsers, serialized, etag.as_deref())
+                .save_raw_cas_inner(
+                    ConfigTarget::UiUsers,
+                    serialized,
+                    etag.as_deref(),
+                    Some(prev_sha),
+                )
                 .await
             {
                 Ok(res) => return Ok(res),

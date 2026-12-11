@@ -1,0 +1,29 @@
+{% extends "portal_layout.html" %}
+{% block content %}
+<h1 id="main-content" class="h3 mb-3" tabindex="-1">Account Password</h1>
+<div class="card" style="max-width: 520px;">
+  <div class="card-body">
+    {% if !can_change_password %}
+    <div class="alert alert-info mb-0">
+      This account signed in via <strong>{{ auth_mode }}</strong> and does not have a local portal password.
+    </div>
+    {% else %}
+    <form method="post" action="{{ action_url }}">
+      <div class="mb-3">
+        <label class="form-label" for="pw-cur">Current Password</label>
+        <input id="pw-cur" name="current_password" type="password" class="form-control" autocomplete="current-password" required/>
+      </div>
+      <div class="mb-3">
+        <label class="form-label" for="pw-new">New Password (min 8 chars)</label>
+        <input id="pw-new" name="new_password" type="password" class="form-control" minlength="8" autocomplete="new-password" required/>
+      </div>
+      <div class="mb-3">
+        <label class="form-label" for="pw-confirm">Confirm New Password</label>
+        <input id="pw-confirm" name="confirm_password" type="password" class="form-control" minlength="8" autocomplete="new-password" required/>
+      </div>
+      <button type="submit" class="btn btn-primary">Update Password</button>
+    </form>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8"/>
+    <meta name="viewport" content="width=device-width, initial-scale=1"/>
+    <meta name="robots" content="noindex"/>
+    <meta name="referrer" content="no-referrer"/>
+    <title>Accept Invite — Megarest Portal</title>
+    <link rel="stylesheet" href="{{ bootstrap_css_url }}"/>
+    <link rel="stylesheet" href="{{ app_css_url }}"/>
+  </head>
+  <body class="bg-body-tertiary d-flex align-items-center justify-content-center min-vh-100 py-4">
+    <main class="container" style="max-width: 480px;">
+      <div class="card shadow-sm">
+        <div class="card-body p-4">
+          <h1 id="main-content" class="h4 mb-1" tabindex="-1">Accept Backup Portal Invite</h1>
+          <p class="text-body-secondary small mb-3">
+            Account: <code>{{ username }}</code> &middot; Groups: <strong>{{ groups_joined }}</strong><br/>
+            Expires: <code>{{ expires_rfc3339 }}</code>
+          </p>
+
+          {% if let Some(err) = error %}
+          <div class="alert alert-danger" role="alert">{{ err }}</div>
+          {% endif %}
+
+          {% if !providers.is_empty() %}
+          <div class="mb-3">
+            <div class="small fw-semibold mb-2">Option 1: Link an external login</div>
+            <div class="d-grid gap-2">
+              {% for p in providers %}
+              <form method="post" action="{{ sso_action }}">
+                <input type="hidden" name="provider_id" value="{{ p.id }}"/>
+                <button type="submit" class="btn btn-outline-primary w-100">Accept &amp; link with {{ p.display_name }}</button>
+              </form>
+              {% endfor %}
+            </div>
+          </div>
+          <hr class="my-3"/>
+          {% endif %}
+
+          <form method="post" action="{{ post_action }}">
+            <div class="small fw-semibold mb-2">Option {% if providers.is_empty() %}1{% else %}2{% endif %}: Set a portal password</div>
+            <div class="mb-3">
+              <label class="form-label" for="inv-pw">New Password (min 8 chars)</label>
+              <div class="input-group">
+                <input id="inv-pw" name="password" type="password" class="form-control" minlength="8" autocomplete="new-password" required/>
+                <button type="button" class="btn btn-outline-secondary" data-toggle-password="inv-pw" aria-pressed="false">Show</button>
+              </div>
+            </div>
+            <div class="mb-3">
+              <label class="form-label" for="inv-pw-confirm">Confirm Password</label>
+              <input id="inv-pw-confirm" name="password_confirm" type="password" class="form-control" minlength="8" autocomplete="new-password" required/>
+            </div>
+            <button type="submit" class="btn btn-primary w-100">Activate Account</button>
+          </form>
+        </div>
+      </div>
+    </main>
+    <script src="{{ bootstrap_js_url }}"></script>
+    <script src="{{ app_js_url }}"></script>
+  </body>
+</html>

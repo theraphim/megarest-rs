@@ -43,6 +43,8 @@ pub enum ListenerKind {
     Unix,
     UiHttp,
     UiUnix,
+    PortalHttp,
+    PortalUnix,
 }
 
 impl ListenerKind {
@@ -53,11 +55,17 @@ impl ListenerKind {
             Self::Unix => "unix",
             Self::UiHttp => "ui_http",
             Self::UiUnix => "ui_unix",
+            Self::PortalHttp => "portal_http",
+            Self::PortalUnix => "portal_unix",
         }
     }
 
     pub const fn is_ui_listener(self) -> bool {
         matches!(self, Self::UiHttp | Self::UiUnix)
+    }
+
+    pub const fn is_portal_listener(self) -> bool {
+        matches!(self, Self::PortalHttp | Self::PortalUnix)
     }
 }
 
@@ -66,6 +74,8 @@ pub struct ListenerPolicy {
     pub listener_kind: ListenerKind,
     pub allow_ui: bool,
     pub ui_only: bool,
+    pub allow_portal: bool,
+    pub portal_only: bool,
 }
 
 impl Default for ListenerPolicy {
@@ -80,7 +90,14 @@ impl ListenerPolicy {
             listener_kind,
             allow_ui,
             ui_only: false,
+            allow_portal: false,
+            portal_only: false,
         }
+    }
+
+    pub const fn with_portal(mut self, allow_portal: bool) -> Self {
+        self.allow_portal = allow_portal;
+        self
     }
 
     pub const fn ui_only(listener_kind: ListenerKind) -> Self {
@@ -88,6 +105,18 @@ impl ListenerPolicy {
             listener_kind,
             allow_ui: true,
             ui_only: true,
+            allow_portal: false,
+            portal_only: false,
+        }
+    }
+
+    pub const fn portal_only(listener_kind: ListenerKind) -> Self {
+        Self {
+            listener_kind,
+            allow_ui: false,
+            ui_only: false,
+            allow_portal: true,
+            portal_only: true,
         }
     }
 }
@@ -111,6 +140,7 @@ pub enum HttpOp {
     DeleteBlob,
     Probe,
     Ui,
+    Portal,
     Other,
 }
 
@@ -126,6 +156,7 @@ impl HttpOp {
             Self::DeleteBlob => "delete_blob",
             Self::Probe => "probe",
             Self::Ui => "ui",
+            Self::Portal => "portal",
             Self::Other => "other",
         }
     }
@@ -246,6 +277,7 @@ pub struct HttpOpCountersSnapshot {
     pub delete_blob: u64,
     pub probe: u64,
     pub ui: u64,
+    pub portal: u64,
     pub other: u64,
 }
 
@@ -282,6 +314,7 @@ struct AtomicOpCounters {
     delete_blob: AtomicU64,
     probe: AtomicU64,
     ui: AtomicU64,
+    portal: AtomicU64,
     other: AtomicU64,
 }
 
@@ -297,6 +330,7 @@ impl AtomicOpCounters {
             HttpOp::DeleteBlob => &self.delete_blob,
             HttpOp::Probe => &self.probe,
             HttpOp::Ui => &self.ui,
+            HttpOp::Portal => &self.portal,
             HttpOp::Other => &self.other,
         };
         ctr.fetch_add(1, Ordering::Relaxed);
@@ -313,6 +347,7 @@ impl AtomicOpCounters {
             delete_blob: self.delete_blob.load(Ordering::Relaxed),
             probe: self.probe.load(Ordering::Relaxed),
             ui: self.ui.load(Ordering::Relaxed),
+            portal: self.portal.load(Ordering::Relaxed),
             other: self.other.load(Ordering::Relaxed),
         }
     }

@@ -1,0 +1,50 @@
+{% extends "portal_layout.html" %}
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
+  <div>
+    <h1 id="main-content" class="h3 mb-0" tabindex="-1">Read-Only Snapshots — {{ group }}</h1>
+    <div class="small text-body-secondary">Immutable point-in-time server snapshots protect your backups from accidental deletion or ransomware.</div>
+  </div>
+</div>
+
+{% if is_s3 %}
+<div class="alert alert-info">Read-only <code>bcachefs</code> snapshots apply only to local-backed groups.</div>
+{% else if !snapshots_enabled %}
+<div class="alert alert-secondary">Automated read-only filesystem snapshots are not enabled on this server.</div>
+{% else %}
+<div class="card">
+  <div class="table-responsive">
+    <table class="table table-sm table-striped align-middle mb-0 tabular-nums">
+      <thead>
+        <tr>
+          <th>Snapshot</th>
+          <th>Created</th>
+          <th>Contained Repositories</th>
+          <th class="text-end">Clone / Restore Repository</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% if snapshots.is_empty() %}
+        <tr><td colspan="4" class="text-center text-body-secondary py-3">No snapshots captured yet for group {{ group }}.</td></tr>
+        {% else %}
+        {% for s in snapshots %}
+        <tr>
+          <td><code>{{ s.name }}</code></td>
+          <td><code>{{ s.created_rfc3339 }}</code></td>
+          <td><code>{{ s.repos_joined }}</code></td>
+          <td class="text-end">
+            <form method="post" action="{{ s.restore_url }}" class="d-inline-flex gap-1 align-items-center">
+              <input name="source_repo" class="form-control form-control-sm" style="width:9rem" placeholder="source repo" required/>
+              <input name="target_repo" class="form-control form-control-sm" style="width:9rem" placeholder="target repo" required/>
+              <button type="submit" class="btn btn-sm btn-primary">Restore Copy</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}
+{% endblock %}

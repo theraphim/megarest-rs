@@ -1,0 +1,72 @@
+<div class="row g-3 mb-3">
+  <div class="col-md-6">
+    <div class="card card-body py-2">
+      <div class="d-flex justify-content-between small text-body-secondary mb-1">
+        <span>Group Quota Usage</span>
+        <span class="tabular-nums">{{ body.used_human }} / {{ body.quota_human }}</span>
+      </div>
+      {% if let Some(_) = body.quota_bytes %}
+      <div class="progress" style="height: 10px;">
+        <div class="progress-bar" role="progressbar" style="width: {{ body.quota_percent }}%;" aria-valuenow="{{ body.quota_percent }}" aria-valuemin="0" aria-valuemax="100"></div>
+      </div>
+      {% else %}
+      <div class="small text-body-secondary">No per-group quota configured</div>
+      {% endif %}
+    </div>
+  </div>
+  <div class="col-md-3">
+    <div class="card card-body py-2">
+      <div class="small text-body-secondary">Repositories</div>
+      <div class="fs-5 fw-semibold tabular-nums">{{ body.repos.len() }}</div>
+    </div>
+  </div>
+  <div class="col-md-3">
+    <div class="card card-body py-2">
+      <div class="small text-body-secondary">Replication</div>
+      <div class="fs-6 fw-semibold">{{ body.replication_badge }}</div>
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-header fw-semibold">Repositories</div>
+  <div class="table-responsive">
+    <table class="table table-sm table-striped align-middle mb-0 tabular-nums">
+      <thead>
+        <tr>
+          <th>Repository</th>
+          <th>Logical Size</th>
+          <th>Snapshots</th>
+          <th>Last Modified</th>
+          {% if !body.is_s3 %}<th class="text-end">Soft Delete</th>{% endif %}
+        </tr>
+      </thead>
+      <tbody>
+        {% if body.repos.is_empty() %}
+        <tr>
+          <td colspan="{% if body.is_s3 %}4{% else %}5{% endif %}" class="text-center text-body-secondary py-3">
+            No repositories in this group yet. Run <code>restic init</code> to create one.
+          </td>
+        </tr>
+        {% else %}
+        {% for r in body.repos %}
+        <tr>
+          <td><code>{{ r.repo }}</code></td>
+          <td>{{ r.logical_human }}</td>
+          <td>{{ r.snapshot_count }}</td>
+          <td><code>{{ r.last_modified_rfc3339 }}</code></td>
+          {% if !body.is_s3 %}
+          <td class="text-end">
+            <form method="post" action="{{ body.delete_action_prefix }}/{{ r.repo }}/delete" class="d-inline-flex gap-1">
+              <input name="confirm" class="form-control form-control-sm" style="width:9rem" placeholder="Type {{ r.repo }}" required/>
+              <button type="submit" class="btn btn-sm btn-outline-danger">Move to Trash</button>
+            </form>
+          </td>
+          {% endif %}
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>

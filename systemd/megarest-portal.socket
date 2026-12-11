@@ -1,0 +1,16 @@
+[Unit]
+Description=MegaRest User Self-Service Portal Unix Socket (/run/megarest/portal.sock)
+
+[Socket]
+ListenStream=/run/megarest/portal.sock
+Service=megarest.service
+RuntimeDirectory=megarest
+RuntimeDirectoryPreserve=yes
+SocketUser=megarest
+SocketGroup=megarest
+SocketMode=0666
+FileDescriptorName=portal
+Accept=no
+
+[Install]
+WantedBy=sockets.target

@@ -18,6 +18,8 @@ pub const DEFAULT_CONFIG_S3_PREFIX: &str = "_megarest";
 pub const DEFAULT_CONFIG_S3_REGION: &str = "us-east-1";
 pub const DEFAULT_CONFIG_S3_POLL_INTERVAL: Duration = Duration::from_secs(15);
 pub const DEFAULT_BCACHEFS_SNAPSHOT_RETENTION: &str = "7d:14,30d:6";
+pub const DEFAULT_PORTAL_INVITE_TTL: Duration = Duration::from_secs(72 * 3600);
+pub const MAX_PORTAL_INVITE_TTL: Duration = Duration::from_secs(30 * 86_400);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BcachefsSnapshotMode {
@@ -321,6 +323,41 @@ impl Default for UiConfig {
 }
 
 #[derive(Debug, Clone)]
+pub struct PortalConfig {
+    pub enabled: bool,
+    pub enabled_explicit_false: bool,
+    pub listen_http: Vec<String>,
+    pub listen_unix: Vec<PathBuf>,
+    pub session_secret: Option<Vec<u8>>,
+    pub session_ttl: Duration,
+    pub public_url: Option<String>,
+    pub invite_default_ttl: Duration,
+    pub proxy_auth_enabled: bool,
+    pub proxy_user_header: String,
+    pub proxy_groups_header: String,
+    pub proxy_group_prefix: String,
+}
+
+impl Default for PortalConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            enabled_explicit_false: false,
+            listen_http: Vec::new(),
+            listen_unix: Vec::new(),
+            session_secret: None,
+            session_ttl: Duration::from_secs(24 * 3600),
+            public_url: None,
+            invite_default_ttl: DEFAULT_PORTAL_INVITE_TTL,
+            proxy_auth_enabled: false,
+            proxy_user_header: "Remote-User".to_string(),
+            proxy_groups_header: "Remote-Groups".to_string(),
+            proxy_group_prefix: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct PeerConfig {
     pub enabled: bool,
     pub listen_quic: Vec<String>,
@@ -378,6 +415,7 @@ pub struct Config {
     pub tls_cert_file: Option<PathBuf>,
     pub tls_key_file: Option<PathBuf>,
     pub ui: UiConfig,
+    pub portal: PortalConfig,
     pub peer: PeerConfig,
     pub log_level: String,
 }
@@ -396,6 +434,7 @@ impl Default for Config {
             tls_cert_file: None,
             tls_key_file: None,
             ui: UiConfig::default(),
+            portal: PortalConfig::default(),
             peer: PeerConfig::default(),
             log_level: "info".to_string(),
         }
@@ -443,6 +482,22 @@ pub struct RedactedUiConfig {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct RedactedPortalConfig {
+    pub enabled: bool,
+    pub enabled_explicit_false: bool,
+    pub listen_http: Vec<String>,
+    pub listen_unix: Vec<String>,
+    pub has_session_secret: bool,
+    pub session_ttl_secs: u64,
+    pub public_url: Option<String>,
+    pub invite_default_ttl_secs: u64,
+    pub proxy_auth_enabled: bool,
+    pub proxy_user_header: String,
+    pub proxy_groups_header: String,
+    pub proxy_group_prefix: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct RedactedPeerConfig {
     pub enabled: bool,
     pub listen_quic: Vec<String>,
@@ -482,6 +537,7 @@ pub struct RedactedConfigSummary {
     pub tls_cert_file: Option<String>,
     pub tls_key_file: Option<String>,
     pub ui: RedactedUiConfig,
+    pub portal: RedactedPortalConfig,
     pub peer: RedactedPeerConfig,
     pub log_level: String,
 }
@@ -813,6 +869,85 @@ impl Config {
             );
         }
 
+        if let Some(raw_portal_enabled) = get("MEGAREST_PORTAL_ENABLED") {
+            let val = parse_bool_opt(Some(raw_portal_enabled), false)?;
+            cfg.portal.enabled = val;
+            cfg.portal.enabled_explicit_false = !val;
+        }
+        if let Some(v) = get("MEGAREST_LISTEN_PORTAL_HTTP") {
+            cfg.portal.listen_http = split_csv(v);
+        }
+        if let Some(v) = get("MEGAREST_LISTEN_PORTAL_UNIX") {
+            cfg.portal.listen_unix = split_csv(v).into_iter().map(PathBuf::from).collect();
+        }
+        if let (Some(_), Some(_)) = (
+            get("MEGAREST_PORTAL_SESSION_SECRET"),
+            get("MEGAREST_PORTAL_SESSION_SECRET_FILE"),
+        ) {
+            return Err(
+                "MEGAREST_PORTAL_SESSION_SECRET and MEGAREST_PORTAL_SESSION_SECRET_FILE are mutually exclusive"
+                    .to_string(),
+            );
+        }
+        if let Some(s) = get("MEGAREST_PORTAL_SESSION_SECRET") {
+            cfg.portal.session_secret = Some(s.as_bytes().to_vec());
+        } else if let Some(p) = get("MEGAREST_PORTAL_SESSION_SECRET_FILE") {
+            let s = read_secret_file(p)?;
+            if s.is_empty() {
+                return Err(format!("MEGAREST_PORTAL_SESSION_SECRET_FILE {p} is empty"));
+            }
+            cfg.portal.session_secret = Some(s.into_bytes());
+        }
+        if let Some(v) = get("MEGAREST_PORTAL_SESSION_TTL") {
+            let ttl = parse_duration(v)?;
+            if ttl.is_zero() {
+                return Err("MEGAREST_PORTAL_SESSION_TTL must be greater than zero".to_string());
+            }
+            cfg.portal.session_ttl = ttl;
+        }
+        if let Some(v) = get("MEGAREST_PORTAL_PUBLIC_URL") {
+            cfg.portal.public_url = Some(normalize_portal_public_url(v)?);
+        }
+        if let Some(v) = get("MEGAREST_PORTAL_INVITE_DEFAULT_TTL") {
+            let ttl = parse_duration(v)?;
+            if ttl.is_zero() || ttl > MAX_PORTAL_INVITE_TTL {
+                return Err(
+                    "MEGAREST_PORTAL_INVITE_DEFAULT_TTL must be between 1s and 30d".to_string(),
+                );
+            }
+            cfg.portal.invite_default_ttl = ttl;
+        }
+        cfg.portal.proxy_auth_enabled =
+            parse_bool_opt(get("MEGAREST_PORTAL_PROXY_AUTH_ENABLED"), false)?;
+        if let Some(v) = get("MEGAREST_PORTAL_PROXY_USER_HEADER") {
+            cfg.portal.proxy_user_header = validate_proxy_header_name(
+                "MEGAREST_PORTAL_PROXY_USER_HEADER",
+                v,
+            )?;
+        }
+        if let Some(v) = get("MEGAREST_PORTAL_PROXY_GROUPS_HEADER") {
+            cfg.portal.proxy_groups_header = validate_proxy_header_name(
+                "MEGAREST_PORTAL_PROXY_GROUPS_HEADER",
+                v,
+            )?;
+        }
+        if let Some(v) = get("MEGAREST_PORTAL_PROXY_GROUP_PREFIX") {
+            if v.chars().any(|c| c.is_ascii_control()) {
+                return Err(
+                    "MEGAREST_PORTAL_PROXY_GROUP_PREFIX contains control characters".to_string(),
+                );
+            }
+            cfg.portal.proxy_group_prefix = v.to_string();
+        }
+        if cfg.portal.enabled_explicit_false
+            && (!cfg.portal.listen_http.is_empty() || !cfg.portal.listen_unix.is_empty())
+        {
+            return Err(
+                "MEGAREST_PORTAL_ENABLED=false cannot be combined with dedicated portal listeners (MEGAREST_LISTEN_PORTAL_HTTP / MEGAREST_LISTEN_PORTAL_UNIX)"
+                    .to_string(),
+            );
+        }
+
         if let Some(bucket) = get("MEGAREST_CONFIG_S3_BUCKET") {
             let endpoint = get("MEGAREST_CONFIG_S3_ENDPOINT")
                 .ok_or_else(|| {
@@ -976,6 +1111,25 @@ impl Config {
                     .collect(),
                 slow_request_threshold_ms: self.ui.slow_request_threshold.as_millis() as u64,
             },
+            portal: RedactedPortalConfig {
+                enabled: self.portal.enabled,
+                enabled_explicit_false: self.portal.enabled_explicit_false,
+                listen_http: self.portal.listen_http.clone(),
+                listen_unix: self
+                    .portal
+                    .listen_unix
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect(),
+                has_session_secret: self.portal.session_secret.is_some(),
+                session_ttl_secs: self.portal.session_ttl.as_secs(),
+                public_url: self.portal.public_url.clone(),
+                invite_default_ttl_secs: self.portal.invite_default_ttl.as_secs(),
+                proxy_auth_enabled: self.portal.proxy_auth_enabled,
+                proxy_user_header: self.portal.proxy_user_header.clone(),
+                proxy_groups_header: self.portal.proxy_groups_header.clone(),
+                proxy_group_prefix: self.portal.proxy_group_prefix.clone(),
+            },
             peer: RedactedPeerConfig {
                 enabled: self.peer.enabled,
                 listen_quic: self.peer.listen_quic.clone(),
@@ -1037,6 +1191,41 @@ fn split_csv(s: &str) -> Vec<String> {
         .filter(|x| !x.is_empty())
         .map(ToOwned::to_owned)
         .collect()
+}
+
+fn normalize_portal_public_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|e| format!("invalid MEGAREST_PORTAL_PUBLIC_URL {raw:?}: {e}"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(format!(
+                "invalid MEGAREST_PORTAL_PUBLIC_URL scheme {other:?} (expected http or https)"
+            ));
+        }
+    }
+    if parsed.host_str().is_none() {
+        return Err(format!(
+            "invalid MEGAREST_PORTAL_PUBLIC_URL {raw:?}: missing host"
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(format!(
+            "invalid MEGAREST_PORTAL_PUBLIC_URL {raw:?}: query and fragment are not allowed"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_proxy_header_name(env_name: &str, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{env_name} must not be empty"));
+    }
+    http::HeaderName::from_bytes(trimmed.as_bytes())
+        .map_err(|e| format!("invalid {env_name} {trimmed:?}: {e}"))?;
+    Ok(trimmed.to_string())
 }
 
 fn parse_bool_opt(v: Option<&str>, default: bool) -> Result<bool, String> {
@@ -1468,5 +1657,98 @@ mod tests {
         let mut zero_sched = HashMap::new();
         zero_sched.insert("MEGAREST_BCACHEFS_DEFAULT_SCHEDULE".into(), "0s".into());
         assert!(Config::from_map(&zero_sched).is_err());
+    }
+
+    #[test]
+    fn portal_env_config_parses_validates_and_redacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let sec_file = dir.path().join("portal.key");
+        std::fs::write(&sec_file, "portal-super-secret\n").unwrap();
+
+        let mut vars = HashMap::new();
+        vars.insert("MEGAREST_PORTAL_ENABLED".into(), "true".into());
+        vars.insert(
+            "MEGAREST_LISTEN_PORTAL_HTTP".into(),
+            "127.0.0.1:18185, 127.0.0.1:18186".into(),
+        );
+        vars.insert(
+            "MEGAREST_LISTEN_PORTAL_UNIX".into(),
+            "/run/megarest/portal.sock".into(),
+        );
+        vars.insert(
+            "MEGAREST_PORTAL_SESSION_SECRET_FILE".into(),
+            sec_file.display().to_string(),
+        );
+        vars.insert("MEGAREST_PORTAL_SESSION_TTL".into(), "12h".into());
+        vars.insert(
+            "MEGAREST_PORTAL_PUBLIC_URL".into(),
+            "https://backup.example.com/sub/".into(),
+        );
+        vars.insert("MEGAREST_PORTAL_INVITE_DEFAULT_TTL".into(), "48h".into());
+        vars.insert("MEGAREST_PORTAL_PROXY_AUTH_ENABLED".into(), "true".into());
+        vars.insert("MEGAREST_PORTAL_PROXY_USER_HEADER".into(), "X-Auth-User".into());
+        vars.insert(
+            "MEGAREST_PORTAL_PROXY_GROUPS_HEADER".into(),
+            "X-Auth-Groups".into(),
+        );
+        vars.insert("MEGAREST_PORTAL_PROXY_GROUP_PREFIX".into(), "megarest:".into());
+
+        let cfg = Config::from_map(&vars).unwrap();
+        assert!(cfg.portal.enabled);
+        assert!(!cfg.portal.enabled_explicit_false);
+        assert_eq!(
+            cfg.portal.listen_http,
+            vec!["127.0.0.1:18185", "127.0.0.1:18186"]
+        );
+        assert_eq!(
+            cfg.portal.listen_unix,
+            vec![PathBuf::from("/run/megarest/portal.sock")]
+        );
+        assert_eq!(
+            cfg.portal.session_secret.as_deref(),
+            Some(b"portal-super-secret".as_slice())
+        );
+        assert_eq!(cfg.portal.session_ttl, Duration::from_secs(12 * 3600));
+        assert_eq!(
+            cfg.portal.public_url.as_deref(),
+            Some("https://backup.example.com/sub")
+        );
+        assert_eq!(
+            cfg.portal.invite_default_ttl,
+            Duration::from_secs(48 * 3600)
+        );
+        assert!(cfg.portal.proxy_auth_enabled);
+        assert_eq!(cfg.portal.proxy_user_header, "X-Auth-User");
+        assert_eq!(cfg.portal.proxy_groups_header, "X-Auth-Groups");
+        assert_eq!(cfg.portal.proxy_group_prefix, "megarest:");
+
+        let summary = cfg.redacted_summary();
+        assert!(summary.portal.has_session_secret);
+        let json = serde_json::to_string(&summary).unwrap();
+        assert!(!json.contains("portal-super-secret"));
+
+        // Invalid combinations rejected
+        let mut bad_false = HashMap::new();
+        bad_false.insert("MEGAREST_PORTAL_ENABLED".into(), "false".into());
+        bad_false.insert("MEGAREST_LISTEN_PORTAL_HTTP".into(), "127.0.0.1:18185".into());
+        assert!(Config::from_map(&bad_false).is_err());
+
+        let mut bad_url = HashMap::new();
+        bad_url.insert(
+            "MEGAREST_PORTAL_PUBLIC_URL".into(),
+            "ftp://backup.example.com".into(),
+        );
+        assert!(Config::from_map(&bad_url).is_err());
+
+        let mut bad_invite_ttl = HashMap::new();
+        bad_invite_ttl.insert("MEGAREST_PORTAL_INVITE_DEFAULT_TTL".into(), "31d".into());
+        assert!(Config::from_map(&bad_invite_ttl).is_err());
+
+        let mut bad_hdr = HashMap::new();
+        bad_hdr.insert(
+            "MEGAREST_PORTAL_PROXY_USER_HEADER".into(),
+            "Bad Header Name".into(),
+        );
+        assert!(Config::from_map(&bad_hdr).is_err());
     }
 }

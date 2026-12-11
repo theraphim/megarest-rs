@@ -10,11 +10,11 @@ use http::{Method, Request, Response, StatusCode};
 use serde::Serialize;
 
 use crate::auth::{
-    AuthConfigFile, BackendKind, CapabilityTokenConfig, DEFAULT_PORTAL_INVITE_TTL, GroupConfig,
-    MAX_PORTAL_INVITE_TTL, PortalInviteConfig, PortalProviderConfig, PortalProviderKind,
-    PortalSecretSource, PortalUserConfig, UserConfig, generate_capability_token,
-    generate_portal_invite_secret, normalize_pinned_identity, normalize_portal_identity,
-    normalize_portal_username, validate_portal_provider_id,
+    AuthConfigFile, BackendKind, CapabilityTokenConfig, GroupConfig, MAX_PORTAL_INVITE_TTL,
+    PortalInviteConfig, PortalProviderConfig, PortalProviderKind, PortalSecretSource,
+    PortalUserConfig, UserConfig, generate_capability_token, generate_portal_invite_secret,
+    normalize_pinned_identity, normalize_portal_identity, normalize_portal_username,
+    validate_portal_provider_id,
 };
 use crate::cli::hash::{DEFAULT_BCRYPT_COST, hash_password_str};
 use crate::config::{
@@ -2190,7 +2190,7 @@ impl UiHandlerRef {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            None => DEFAULT_PORTAL_INVITE_TTL,
+            None => state.portal_config.invite_default_ttl,
             Some(raw) => match parse_duration(raw) {
                 Ok(d) if !d.is_zero() && d <= MAX_PORTAL_INVITE_TTL => d,
                 Ok(d) if d.is_zero() => {
@@ -2253,6 +2253,10 @@ impl UiHandlerRef {
                     "Admin UI generated portal invite"
                 );
                 self.notify_ui();
+                let invite_url = match state.portal_config.public_url.as_deref() {
+                    Some(base) => format!("{base}/portal/invite/{invite_secret}"),
+                    None => proxy.prefixed(&format!("/portal/invite/{invite_secret}")),
+                };
                 if is_json {
                     return json_response(
                         method,
@@ -2262,6 +2266,7 @@ impl UiHandlerRef {
                             "id": id,
                             "username": username,
                             "invite": invite_secret,
+                            "invite_url": invite_url,
                             "expires_unix": expires_unix,
                             "version": wres.snapshot.meta.version,
                         }),
@@ -2269,7 +2274,7 @@ impl UiHandlerRef {
                 }
                 let (lvl, _) = flash_from_write_result("Created invite", &wres);
                 let msg = format!(
-                    "Created portal invite '{id}' for {username} — SAVE THIS SECRET NOW (shown once): {invite_secret} (redeem via /portal/invite#{invite_secret})"
+                    "Created portal invite '{id}' for {username} — SAVE THIS LINK NOW (shown once): {invite_url}"
                 );
                 redirect_with_flash(proxy, "/tools#portal", lvl, &msg)
             }

@@ -21,7 +21,7 @@ use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 use crate::auth::{AuthError, AuthStore, EffectiveBackend, RequiredPerm, TokenAuthError};
-use crate::config::{RedactedConfigSummary, UiConfig};
+use crate::config::{PortalConfig, RedactedConfigSummary, UiConfig};
 use crate::config_store::ConfigStore;
 use crate::peer::{PeerReplicationEngine, SyncOpError};
 use crate::reload::Reloader;
@@ -63,9 +63,11 @@ pub struct AppState {
     pub reloader: Arc<Reloader>,
     pub http_telemetry: Arc<HttpTelemetry>,
     pub ui_config: Arc<UiConfig>,
+    pub portal_config: Arc<PortalConfig>,
     pub listeners: Vec<ListenerDescription>,
     pub shutdown_rx: watch::Receiver<bool>,
     pub ui_router: Option<Arc<dyn UiRouter>>,
+    pub portal_router: Option<Arc<dyn UiRouter>>,
     pub redacted_config: Option<Arc<RedactedConfigSummary>>,
     pub peer_replicator: Option<Arc<PeerReplicationEngine>>,
 }
@@ -88,9 +90,11 @@ impl AppState {
             reloader,
             http_telemetry,
             ui_config,
+            portal_config: Arc::new(PortalConfig::default()),
             listeners,
             shutdown_rx,
             ui_router: None,
+            portal_router: None,
             redacted_config,
             peer_replicator: None,
         }
@@ -98,6 +102,16 @@ impl AppState {
 
     pub fn with_ui_router(mut self, router: Arc<dyn UiRouter>) -> Self {
         self.ui_router = Some(router);
+        self
+    }
+
+    pub fn with_portal_router(mut self, router: Arc<dyn UiRouter>) -> Self {
+        self.portal_router = Some(router);
+        self
+    }
+
+    pub fn with_portal_config(mut self, portal_config: Arc<PortalConfig>) -> Self {
+        self.portal_config = portal_config;
         self
     }
 
@@ -354,6 +368,83 @@ pub async fn handle_request_with_meta(
     outcome.resp
 }
 
+#[inline]
+fn is_storage_path(path: &str) -> bool {
+    path == "/backup" || path.starts_with("/backup/") || path == "/t" || path.starts_with("/t/")
+}
+
+#[inline]
+fn is_portal_path(path: &str) -> bool {
+    path == "/portal" || path.starts_with("/portal/")
+}
+
+#[inline]
+fn is_static_path(path: &str) -> bool {
+    path.starts_with("/static/")
+}
+
+async fn forward_to_ui_router(
+    state: &Arc<AppState>,
+    router: &Arc<dyn UiRouter>,
+    op: HttpOp,
+    req: Request<hyper::body::Incoming>,
+    peer: PeerInfo,
+    policy: ListenerPolicy,
+    req_id: &str,
+) -> HandlerOutcome {
+    let (parts, body) = req.into_parts();
+    if let Some(cl) = parts
+        .headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+        && cl > MAX_UI_BODY_BYTES
+    {
+        return HandlerOutcome::simple(
+            op,
+            status_text(StatusCode::PAYLOAD_TOO_LARGE, "UI request body too large"),
+        );
+    }
+    let limited = http_body_util::Limited::new(body, MAX_UI_BODY_BYTES);
+    let collected = match limited.collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(_) => {
+            return HandlerOutcome::simple(
+                op,
+                status_text(StatusCode::PAYLOAD_TOO_LARGE, "UI request body too large"),
+            );
+        }
+    };
+    let bytes_in = collected.len() as u64;
+    let ui_req = Request::from_parts(parts, collected);
+    let resp = router
+        .handle(
+            Arc::clone(state),
+            ui_req,
+            peer,
+            policy,
+            req_id.to_string(),
+        )
+        .await;
+    let bytes_out = match resp.body() {
+        MegaBody::Full(Some(b)) => b.len() as u64,
+        _ => 0,
+    };
+    HandlerOutcome {
+        error_detail: if resp.status().as_u16() >= 400 {
+            Some(format!("{} HTTP {}", op.as_str(), resp.status().as_u16()))
+        } else {
+            None
+        },
+        resp,
+        op,
+        post_auth_group: String::new(),
+        post_auth_repo: String::new(),
+        bytes_in,
+        bytes_out,
+    }
+}
+
 async fn dispatch_request(
     state: &Arc<AppState>,
     req: Request<hyper::body::Incoming>,
@@ -364,7 +455,7 @@ async fn dispatch_request(
     let raw_path = req.uri().path();
     let method = req.method().clone();
 
-    // 1. Unauthenticated probes on ALL listeners (before ui_only gating).
+    // 1. Unauthenticated probes on ALL listeners (before ui_only / portal_only gating).
     if raw_path == "/healthz" {
         return handle_healthz(state, &method).await;
     }
@@ -372,13 +463,36 @@ async fn dispatch_request(
         return handle_metrics(state, &method);
     }
 
-    // 2. ui_only listeners reject all `/backup*` and `/t*` requests with 404 before auth.
-    if policy.ui_only
-        && (raw_path == "/backup"
-            || raw_path.starts_with("/backup/")
-            || raw_path == "/t"
-            || raw_path.starts_with("/t/"))
-    {
+    // 2. Strict dedicated listener isolation (checked before any authentication).
+    if policy.ui_only {
+        if is_storage_path(raw_path) || is_portal_path(raw_path) {
+            return HandlerOutcome::simple(
+                HttpOp::Other,
+                status_text(StatusCode::NOT_FOUND, "not found"),
+            );
+        }
+        if let Some(ui) = state.ui_router.as_ref() {
+            return forward_to_ui_router(state, ui, HttpOp::Ui, req, peer, policy, req_id).await;
+        }
+        return HandlerOutcome::simple(
+            HttpOp::Other,
+            status_text(StatusCode::NOT_FOUND, "not found"),
+        );
+    }
+
+    if policy.portal_only {
+        if is_storage_path(raw_path) {
+            return HandlerOutcome::simple(
+                HttpOp::Other,
+                status_text(StatusCode::NOT_FOUND, "not found"),
+            );
+        }
+        if (is_portal_path(raw_path) || is_static_path(raw_path) || raw_path == "/")
+            && let Some(portal) = state.portal_router.as_ref()
+        {
+            return forward_to_ui_router(state, portal, HttpOp::Portal, req, peer, policy, req_id)
+                .await;
+        }
         return HandlerOutcome::simple(
             HttpOp::Other,
             status_text(StatusCode::NOT_FOUND, "not found"),
@@ -393,61 +507,44 @@ async fn dispatch_request(
         return handle_token_request(state, req).await;
     }
 
-    // 4. Embedded Admin UI (if allowed on this listener and router installed).
+    // 4. Tenant Self-Service Portal (`/portal`, `/portal/*`) when allowed on main listener.
+    if is_portal_path(raw_path) {
+        if policy.allow_portal
+            && let Some(portal) = state.portal_router.as_ref()
+        {
+            return forward_to_ui_router(state, portal, HttpOp::Portal, req, peer, policy, req_id)
+                .await;
+        }
+        return HandlerOutcome::simple(
+            HttpOp::Other,
+            status_text(StatusCode::NOT_FOUND, "not found"),
+        );
+    }
+
+    // 5. Root (`/`) and shared embedded static assets (`/static/*`).
+    if raw_path == "/" || is_static_path(raw_path) {
+        if policy.allow_ui
+            && let Some(ui) = state.ui_router.as_ref()
+        {
+            return forward_to_ui_router(state, ui, HttpOp::Ui, req, peer, policy, req_id).await;
+        }
+        if policy.allow_portal
+            && let Some(portal) = state.portal_router.as_ref()
+        {
+            return forward_to_ui_router(state, portal, HttpOp::Portal, req, peer, policy, req_id)
+                .await;
+        }
+        return HandlerOutcome::simple(
+            HttpOp::Other,
+            status_text(StatusCode::NOT_FOUND, "not found"),
+        );
+    }
+
+    // 6. Embedded Admin UI routes on main listener when allowed.
     if policy.allow_ui
         && let Some(ui) = state.ui_router.as_ref()
     {
-        let (parts, body) = req.into_parts();
-        if let Some(cl) = parts
-            .headers
-            .get(CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<usize>().ok())
-            && cl > MAX_UI_BODY_BYTES
-        {
-            return HandlerOutcome::simple(
-                HttpOp::Ui,
-                status_text(StatusCode::PAYLOAD_TOO_LARGE, "UI request body too large"),
-            );
-        }
-        let limited = http_body_util::Limited::new(body, MAX_UI_BODY_BYTES);
-        let collected = match limited.collect().await {
-            Ok(c) => c.to_bytes(),
-            Err(_) => {
-                return HandlerOutcome::simple(
-                    HttpOp::Ui,
-                    status_text(StatusCode::PAYLOAD_TOO_LARGE, "UI request body too large"),
-                );
-            }
-        };
-        let bytes_in = collected.len() as u64;
-        let ui_req = Request::from_parts(parts, collected);
-        let resp = ui
-            .handle(
-                Arc::clone(state),
-                ui_req,
-                peer,
-                policy,
-                req_id.to_string(),
-            )
-            .await;
-        let bytes_out = match resp.body() {
-            MegaBody::Full(Some(b)) => b.len() as u64,
-            _ => 0,
-        };
-        return HandlerOutcome {
-            error_detail: if resp.status().as_u16() >= 400 {
-                Some(format!("UI HTTP {}", resp.status().as_u16()))
-            } else {
-                None
-            },
-            resp,
-            op: HttpOp::Ui,
-            post_auth_group: String::new(),
-            post_auth_repo: String::new(),
-            bytes_in,
-            bytes_out,
-        };
+        return forward_to_ui_router(state, ui, HttpOp::Ui, req, peer, policy, req_id).await;
     }
 
     // All legacy `/api/*`, `/compact/*`, `/verify/*` and disabled-UI paths return 404.

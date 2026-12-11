@@ -1,0 +1,28 @@
+{% extends "portal_layout.html" %}
+{% block content %}
+<h1 id="main-content" class="h3 mb-3" tabindex="-1">Select Backup Group</h1>
+<div class="row g-3">
+  {% for g in groups %}
+  <div class="col-md-6 col-lg-4">
+    <div class="card h-100">
+      <div class="card-body">
+        <div class="d-flex justify-content-between align-items-center mb-2">
+          <h2 class="h5 mb-0"><a href="{{ g.detail_url }}">{{ g.name }}</a></h2>
+          <span class="badge text-bg-secondary">{{ g.backend_label }}</span>
+        </div>
+        <div class="small text-body-secondary mb-2 tabular-nums">
+          Used: <strong>{{ g.used_human }}</strong> / {{ g.quota_human }}<br/>
+          Repositories: <strong>{{ g.repo_count }}</strong> &middot; Status: <strong>{{ g.replication_badge }}</strong>
+        </div>
+        {% if g.quota_human != "Unlimited" %}
+        <div class="progress mb-3" style="height: 8px;">
+          <div class="progress-bar" role="progressbar" style="width: {{ g.quota_percent }}%;" aria-valuenow="{{ g.quota_percent }}" aria-valuemin="0" aria-valuemax="100"></div>
+        </div>
+        {% endif %}
+        <a class="btn btn-sm btn-primary" href="{{ g.detail_url }}">Open Group</a>
+      </div>
+    </div>
+  </div>
+  {% endfor %}
+</div>
+{% endblock %}

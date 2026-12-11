@@ -61,7 +61,7 @@
               <td><code>{{ l.address }}</code></td>
               <td>{{ l.kind.as_str() }}</td>
               <td>{{ l.policy.allow_ui }}</td>
-              <td>{% if l.policy.ui_only %}ui_only{% else %}main{% endif %}</td>
+              <td>{% if l.policy.ui_only %}ui_only{% else if l.policy.portal_only %}portal_only{% else %}main{% endif %}</td>
             </tr>
             {% endfor %}
           </tbody>

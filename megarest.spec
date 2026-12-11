@@ -29,10 +29,10 @@ CLI tooling (copy, hash, config, migrate-config, reindex, verify).
 %sysusers_create_compat %{SOURCE1}
 
 %post
-%systemd_post %{name}.socket %{name}-ui.socket %{name}.service
+%systemd_post %{name}.socket %{name}-ui.socket %{name}-portal.socket %{name}.service
 
 %preun
-%systemd_preun %{name}.service %{name}.socket %{name}-ui.socket
+%systemd_preun %{name}.service %{name}.socket %{name}-ui.socket %{name}-portal.socket
 
 %postun
 %systemd_postun_with_restart %{name}.service
@@ -48,6 +48,7 @@ install -D -m 0755 target/release/megarest %{buildroot}%{_bindir}/megarest
 install -D -m 0644 systemd/megarest.service %{buildroot}%{_unitdir}/megarest.service
 install -D -m 0644 systemd/megarest.socket %{buildroot}%{_unitdir}/megarest.socket
 install -D -m 0644 systemd/megarest-ui.socket %{buildroot}%{_unitdir}/megarest-ui.socket
+install -D -m 0644 systemd/megarest-portal.socket %{buildroot}%{_unitdir}/megarest-portal.socket
 install -D -m 0644 systemd/megarest-tcp@.socket %{buildroot}%{_unitdir}/megarest-tcp@.socket
 install -D -m 0644 systemd/megarest-peer@.socket %{buildroot}%{_unitdir}/megarest-peer@.socket
 install -D -m 0644 -T %{SOURCE1} %{buildroot}%{_sysusersdir}/%{name}.conf
@@ -62,6 +63,7 @@ install -d -m 0750 %{buildroot}%{_sharedstatedir}/%{name}
 %{_unitdir}/megarest.service
 %{_unitdir}/megarest.socket
 %{_unitdir}/megarest-ui.socket
+%{_unitdir}/megarest-portal.socket
 %{_unitdir}/megarest-tcp@.socket
 %{_unitdir}/megarest-peer@.socket
 %{_sysusersdir}/%{name}.conf

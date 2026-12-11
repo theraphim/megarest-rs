@@ -3239,7 +3239,7 @@ fn parse_vol_id(s: &str) -> Option<u64> {
     }
 }
 
-pub(super) fn fmt_unix_or_dash(ts_secs: u64) -> String {
+pub fn fmt_unix_or_dash(ts_secs: u64) -> String {
     if ts_secs == 0 {
         "-".to_string()
     } else {
