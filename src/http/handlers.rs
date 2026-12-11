@@ -345,6 +345,19 @@ pub async fn handle_request_with_meta(
 
     let status_u16 = outcome.resp.status().as_u16();
     let elapsed_secs = guard.elapsed_secs();
+    if status_u16 >= 500 {
+        tracing::error!(
+            status = status_u16,
+            method = %method_str,
+            path = %crate::http::telemetry::sanitize_telemetry_path(&raw_path),
+            op = outcome.op.as_str(),
+            group = %outcome.post_auth_group,
+            repo = %outcome.post_auth_repo,
+            request_id = %req_id,
+            error = outcome.error_detail.as_deref().unwrap_or(""),
+            "HTTP 5xx error response"
+        );
+    }
     telemetry::record_http_request(
         &method_str,
         status_u16,

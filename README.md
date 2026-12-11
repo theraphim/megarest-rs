@@ -82,6 +82,9 @@ MEGAREST_PORTAL_PUBLIC_URL="https://backup.stingr.net"
 
 *(Note: Keep large uploads unbuffered and check Ferron body-size / timeout settings if `restic` uploads large pack blobs.)*
 
+> [!IMPORTANT]
+> **Custom `MEGAREST_BASE_PATH` with systemd:** `megarest.service` enables `ProtectSystem=strict` (allowing writes only to `/var/lib/megarest` via `StateDirectory=megarest` and `/etc/megarest`). If you set `MEGAREST_BASE_PATH` to a custom path or dedicated `bcachefs` mountpoint (for example `/srv/backup`), create a drop-in override via `sudo systemctl edit megarest.service` with `[Service]` and `ReadWritePaths=/path/to/base`, and make sure `megarest:megarest` owns the directory — otherwise `megarest` starts cleanly on the existing directory but fails with `EROFS` (`Read-only file system`, `HTTP 500`) on the first repository write.
+
 ### 3. Ferron 3 Virtual Host (`ferron.kdl`)
 
 Ferron 3 strips the matched `location` prefix before forwarding, and `megarest` automatically trusts `X-Forwarded-Prefix`, `X-Forwarded-Proto`, `X-Forwarded-Host`, and `X-Forwarded-For` from Unix socket peers:

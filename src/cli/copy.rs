@@ -13,6 +13,8 @@ use sha2::{Digest, Sha256};
 
 const RESTIC_V1_ACCEPT: &str = "application/vnd.x.restic.rest.v1";
 const COPY_KINDS: [&str; 4] = ["keys", "snapshots", "index", "data"];
+const MAX_ERROR_BODY_READ_BYTES: usize = 4096;
+const MAX_ERROR_DETAIL_CHARS: usize = 512;
 
 #[derive(Debug, Clone)]
 pub struct CopyOptions {
@@ -37,6 +39,7 @@ pub struct CopySummary {
 #[derive(Debug, Clone)]
 pub struct Endpoint {
     base: String,
+    masked: String,
     username: Option<String>,
     password: Option<String>,
 }
@@ -86,8 +89,19 @@ impl Endpoint {
         parsed.set_fragment(None);
 
         let base = parsed.as_str().trim_end_matches('/').to_string();
+        let raw_path = parsed.path();
+        let scrubbed_path = crate::http::telemetry::sanitize_telemetry_path(raw_path);
+        let masked = if scrubbed_path == raw_path {
+            base.clone()
+        } else {
+            let path_trimmed = raw_path.trim_end_matches('/');
+            let origin = base.strip_suffix(path_trimmed).unwrap_or(&base);
+            format!("{origin}{}", scrubbed_path.trim_end_matches('/'))
+        };
+
         Ok(Self {
             base,
+            masked,
             username,
             password,
         })
@@ -95,7 +109,7 @@ impl Endpoint {
 
     /// Credential-free URL safe to include in logs and error messages.
     pub fn masked_url(&self) -> &str {
-        &self.base
+        &self.masked
     }
 
     fn url(&self, suffix: &str) -> String {
@@ -132,6 +146,54 @@ enum CopyOneOutcome {
     Skipped,
 }
 
+async fn read_error_detail(mut resp: reqwest::Response) -> Option<String> {
+    let mut buf = Vec::new();
+    while buf.len() < MAX_ERROR_BODY_READ_BYTES {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let need = MAX_ERROR_BODY_READ_BYTES - buf.len();
+                let take = chunk.len().min(need);
+                buf.extend_from_slice(&chunk[..take]);
+                if buf.len() >= MAX_ERROR_BODY_READ_BYTES {
+                    break;
+                }
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    if buf.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        return None;
+    }
+    if cleaned.chars().count() > MAX_ERROR_DETAIL_CHARS {
+        let truncated: String = cleaned.chars().take(MAX_ERROR_DETAIL_CHARS).collect();
+        Some(format!("{truncated}..."))
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn format_http_error(
+    prefix: &str,
+    status: reqwest::StatusCode,
+    detail: Option<String>,
+) -> String {
+    match detail {
+        Some(d) => format!("{prefix}: HTTP {status} ({d})"),
+        None => format!("{prefix}: HTTP {status}"),
+    }
+}
+
+async fn http_error(prefix: std::fmt::Arguments<'_>, resp: reqwest::Response) -> anyhow::Error {
+    let status = resp.status();
+    let detail = read_error_detail(resp).await;
+    anyhow::anyhow!("{}", format_http_error(&prefix.to_string(), status, detail))
+}
+
 async fn list_ids(
     client: &reqwest::Client,
     ep: &Endpoint,
@@ -148,22 +210,31 @@ async fn list_ids(
 
     let status = resp.status();
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        bail!(
-            "authentication failed against {role} {} while listing {kind}: HTTP {status}",
-            ep.masked_url()
-        );
+        return Err(http_error(
+            format_args!(
+                "authentication failed against {role} {} while listing {kind}",
+                ep.masked_url()
+            ),
+            resp,
+        )
+        .await);
     }
     if allow_missing_hint && status == reqwest::StatusCode::NOT_FOUND {
-        bail!(
-            "{role} repository {} does not exist (pass --create to initialize): HTTP {status}",
-            ep.masked_url()
-        );
+        return Err(http_error(
+            format_args!(
+                "{role} repository {} does not exist (pass --create to initialize)",
+                ep.masked_url()
+            ),
+            resp,
+        )
+        .await);
     }
     if !status.is_success() {
-        bail!(
-            "failed listing {kind} on {role} {}: HTTP {status}",
-            ep.masked_url()
-        );
+        return Err(http_error(
+            format_args!("failed listing {kind} on {role} {}", ep.masked_url()),
+            resp,
+        )
+        .await);
     }
 
     let body = resp
@@ -192,7 +263,7 @@ async fn copy_one_object(
 
     let status = resp.status();
     if !status.is_success() {
-        bail!("GET {}/{rel} failed: HTTP {status}", src.masked_url());
+        return Err(http_error(format_args!("GET {}/{rel} failed", src.masked_url()), resp).await);
     }
 
     let hint = resp
@@ -237,13 +308,16 @@ async fn copy_one_object(
         reqwest::StatusCode::OK => Ok(CopyOneOutcome::Copied(len)),
         // Destination auth was already verified by GET {dst}/keys/; 403 here indicates immutable race.
         reqwest::StatusCode::FORBIDDEN => Ok(CopyOneOutcome::Skipped),
-        reqwest::StatusCode::UNAUTHORIZED => {
-            bail!(
-                "authentication failed writing {}/{rel}: HTTP {post_status}",
-                dst.masked_url()
-            )
-        }
-        other => bail!("POST {}/{rel} failed: HTTP {other}", dst.masked_url()),
+        reqwest::StatusCode::UNAUTHORIZED => Err(http_error(
+            format_args!("authentication failed writing {}/{rel}", dst.masked_url()),
+            post_resp,
+        )
+        .await),
+        _other => Err(http_error(
+            format_args!("POST {}/{rel} failed", dst.masked_url()),
+            post_resp,
+        )
+        .await),
     }
 }
 
@@ -284,22 +358,25 @@ pub async fn run_copy(opts: CopyOptions) -> anyhow::Result<CopySummary> {
     let cfg_status = cfg_resp.status();
     if cfg_status == reqwest::StatusCode::UNAUTHORIZED || cfg_status == reqwest::StatusCode::FORBIDDEN
     {
-        bail!(
-            "authentication failed against source {}: HTTP {cfg_status}",
-            src.masked_url()
-        );
+        return Err(http_error(
+            format_args!("authentication failed against source {}", src.masked_url()),
+            cfg_resp,
+        )
+        .await);
     }
     if cfg_status == reqwest::StatusCode::NOT_FOUND {
-        bail!(
-            "source repository {} is not initialized (GET config returned 404 Not Found)",
-            src.masked_url()
-        );
+        return Err(http_error(
+            format_args!("source repository {} is not initialized", src.masked_url()),
+            cfg_resp,
+        )
+        .await);
     }
     if !cfg_status.is_success() {
-        bail!(
-            "failed fetching source config from {}: HTTP {cfg_status}",
-            src.masked_url()
-        );
+        return Err(http_error(
+            format_args!("failed fetching source config from {}", src.masked_url()),
+            cfg_resp,
+        )
+        .await);
     }
     let cfg_bytes = cfg_resp
         .bytes()
@@ -316,16 +393,18 @@ pub async fn run_copy(opts: CopyOptions) -> anyhow::Result<CopySummary> {
             .with_context(|| format!("creating destination {}", dst.masked_url()))?;
         let st = create_resp.status();
         if st == reqwest::StatusCode::UNAUTHORIZED || st == reqwest::StatusCode::FORBIDDEN {
-            bail!(
-                "authentication failed creating destination {}: HTTP {st}",
-                dst.masked_url()
-            );
+            return Err(http_error(
+                format_args!("authentication failed creating destination {}", dst.masked_url()),
+                create_resp,
+            )
+            .await);
         }
         if st != reqwest::StatusCode::OK && st != reqwest::StatusCode::CONFLICT {
-            bail!(
-                "failed creating destination {}: HTTP {st}",
-                dst.masked_url()
-            );
+            return Err(http_error(
+                format_args!("failed creating destination {}", dst.masked_url()),
+                create_resp,
+            )
+            .await);
         }
     }
 
@@ -360,7 +439,11 @@ pub async fn run_copy(opts: CopyOptions) -> anyhow::Result<CopySummary> {
         } else if pst == reqwest::StatusCode::FORBIDDEN {
             summary.skipped_config = true;
         } else {
-            bail!("POST {}/config failed: HTTP {pst}", dst.masked_url());
+            return Err(http_error(
+                format_args!("POST {}/config failed", dst.masked_url()),
+                post_cfg,
+            )
+            .await);
         }
     } else if head_st == reqwest::StatusCode::UNAUTHORIZED
         || head_st == reqwest::StatusCode::FORBIDDEN

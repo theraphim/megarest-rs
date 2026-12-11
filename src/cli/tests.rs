@@ -389,17 +389,30 @@ struct CopyTestServer {
 
 impl CopyTestServer {
     async fn start() -> Self {
+        Self::start_with_token(None).await
+    }
+
+    async fn start_with_token(raw_token: Option<&str>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let base_path = dir.path().join("data");
         fs::create_dir_all(&base_path).unwrap();
         let cfg_path = dir.path().join("config.toml");
 
         let hash = bcrypt::hash("copy-secret", 4).unwrap();
+        let tok_toml = match raw_token {
+            Some(tok) => {
+                let th = hex::encode(Sha256::digest(tok.as_bytes()));
+                format!(
+                    "\n[[groups.grp.tokens]]\nid = \"copy-tok\"\ntoken_hash = \"{th}\"\ncan_delete = false\ncan_delete_repo = false\n"
+                )
+            }
+            None => String::new(),
+        };
         fs::write(
             &cfg_path,
             format!(
                 "[[users]]\nname = \"copier\"\npassword_hash = \"{hash}\"\ncan_delete = true\ncan_delete_repo = true\n\n\
-                 [groups.grp]\nbackend = \"local\"\n"
+                 [groups.grp]\nbackend = \"local\"\n{tok_toml}"
             ),
         )
         .unwrap();
@@ -637,6 +650,159 @@ async fn copy_command_masks_credentials_rejects_bad_auth_and_is_incremental() {
     assert_eq!(sum3.copied_objects, 1);
     assert_eq!(sum3.skipped_objects, 4);
 
+    let _ = src_srv.shut_tx.send(true);
+    let _ = dst_srv.shut_tx.send(true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_redacts_capability_token_and_surfaces_http_error_body() {
+    // 1. Endpoint::masked_url redacts `/t/<token>/` without percent-encoding `[redacted]`.
+    let ep = Endpoint::parse(
+        "https://backup.stingr.net/t/mr1_supersecret_tok/dniwe/",
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        ep.masked_url(),
+        "https://backup.stingr.net/t/[redacted]/dniwe"
+    );
+    assert!(!ep.masked_url().contains("mr1_supersecret_tok"));
+
+    let ep_tok_only = Endpoint::parse("https://backup.stingr.net/t/mr1_supersecret_tok", None).unwrap();
+    assert_eq!(
+        ep_tok_only.masked_url(),
+        "https://backup.stingr.net/t/[redacted]"
+    );
+
+    // 2. End-to-end `megarest copy --create --verify` to a capability URL `/t/<token>/<repo>/`.
+    let dst_tok = "mr1_copy_dest_secret_tok";
+    let src_srv = CopyTestServer::start().await;
+    let dst_srv = CopyTestServer::start_with_token(Some(dst_tok)).await;
+
+    let src_rk = ObjectRepo {
+        group: "grp".to_string(),
+        repo: "src_repo".to_string(),
+    };
+    let dst_rk = ObjectRepo {
+        group: "grp".to_string(),
+        repo: "dniwe".to_string(),
+    };
+    src_srv
+        .storage
+        .local()
+        .create_repo(&src_rk, 1024 * 1024)
+        .await
+        .unwrap();
+
+    let payload = b"capability-token-copy-blob";
+    let payload_d: [u8; 32] = Sha256::digest(payload).into();
+    {
+        let sg = src_srv
+            .storage
+            .local()
+            .open_repo(&src_rk, 1024 * 1024)
+            .await
+            .unwrap();
+        sg.put_blob_bytes(ObjectId::config(), b"{\"id\":\"cap-src\"}")
+            .await
+            .unwrap();
+        sg.put_blob_bytes(
+            ObjectId::with_digest(ObjectKind::Data, payload_d).unwrap(),
+            payload,
+        )
+        .await
+        .unwrap();
+    }
+
+    let src_url = format!("http://copier@127.0.0.1:{}/backup/grp/src_repo", src_srv.addr.port());
+    let dst_tok_url = format!("http://127.0.0.1:{}/t/{dst_tok}/dniwe/", dst_srv.addr.port());
+
+    let sum = run_copy(CopyOptions {
+        source: src_url.clone(),
+        dest: dst_tok_url,
+        concurrency: 4,
+        verify: true,
+        create: true,
+        src_pass_env: Some("copy-secret".to_string()),
+        dst_pass_env: None,
+    })
+    .await
+    .unwrap();
+    assert!(sum.copied_config);
+    assert_eq!(sum.copied_objects, 1);
+
+    {
+        let dg = dst_srv
+            .storage
+            .local()
+            .open_repo(&dst_rk, 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            &dg.read_blob_range(&ObjectId::config(), 0, 16).await.unwrap()[..],
+            b"{\"id\":\"cap-src\"}"
+        );
+        let d_id = ObjectId::with_digest(ObjectKind::Data, payload_d).unwrap();
+        assert_eq!(
+            &dg.read_blob_range(&d_id, 0, payload.len() as u64).await.unwrap()[..],
+            payload
+        );
+    }
+
+    // 3. HTTP 500 body is surfaced in the error while the capability token remains redacted.
+    let mock_tl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_tl.local_addr().unwrap();
+    let mock_task = tokio::spawn(async move {
+        if let Ok((stream, _)) = mock_tl.accept().await {
+            let svc = hyper::service::service_fn(
+                |_req: hyper::Request<hyper::body::Incoming>| async move {
+                    Ok::<_, std::convert::Infallible>(
+                        hyper::Response::builder()
+                            .status(hyper::StatusCode::INTERNAL_SERVER_ERROR)
+                            .header("content-type", "text/plain; charset=utf-8")
+                            .body(http_body_util::Full::new(bytes::Bytes::from_static(
+                                b"I/O error: Read-only file system (os error 30)",
+                            )))
+                            .unwrap(),
+                    )
+                },
+            );
+            let _ = hyper_util::server::conn::auto::Builder::new(
+                hyper_util::rt::TokioExecutor::new(),
+            )
+            .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+            .await;
+        }
+    });
+
+    let err_tok = "mr1_live_secret_do_not_leak";
+    let err = run_copy(CopyOptions {
+        source: src_url,
+        dest: format!("http://{mock_addr}/t/{err_tok}/dniwe/"),
+        concurrency: 2,
+        verify: true,
+        create: true,
+        src_pass_env: Some("copy-secret".to_string()),
+        dst_pass_env: None,
+    })
+    .await
+    .unwrap_err();
+    let err_msg = format!("{err:#}");
+    assert!(err_msg.contains("HTTP 500"), "unexpected error: {err_msg}");
+    assert!(
+        err_msg.contains("Read-only file system (os error 30)"),
+        "expected HTTP error body in message: {err_msg}"
+    );
+    assert!(
+        err_msg.contains("/t/[redacted]/dniwe"),
+        "expected redacted token path in message: {err_msg}"
+    );
+    assert!(
+        !err_msg.contains(err_tok),
+        "capability token leaked into error: {err_msg}"
+    );
+
+    mock_task.abort();
     let _ = src_srv.shut_tx.send(true);
     let _ = dst_srv.shut_tx.send(true);
 }
