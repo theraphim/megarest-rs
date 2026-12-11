@@ -20,4 +20,276 @@
 >
   {% include "group_body.html" %}
 </div>
+<hr class="my-4">
+
+<div class="row g-3" id="group-settings">
+  <div class="col-lg-6">
+    <div class="card h-100">
+      <div class="card-header fw-semibold d-flex justify-content-between align-items-center">
+        <span>Group Configuration</span>
+        <span class="badge text-bg-secondary">{{ manage.backend_label }}</span>
+      </div>
+      <div class="card-body">
+        {% if !manage.configured %}
+        <div class="alert alert-warning small">
+          This local directory is not currently configured under <code>[groups.{{ group }}]</code> in <code>config.toml</code>.
+        </div>
+        {% else %}
+        <div class="small text-body-secondary mb-2 tabular-nums">
+          Used: <strong>{{ manage.logical_used_human }}</strong> / Quota: <strong>{{ manage.quota_effective_human }}</strong> |
+          Effective Replicate: <strong>{{ manage.replicate_effective }}</strong>
+        </div>
+        <form method="post" action="{{ layout.p("/groups") }}/{{ group }}/settings" class="row g-2">
+          <div class="col-sm-4">
+            <label class="form-label small" for="gs-replicate">Replicate</label>
+            <select id="gs-replicate" name="replicate" class="form-select form-select-sm">
+              <option value="inherit"{% if manage.replicate_setting == "inherit" %} selected{% endif %}>inherit</option>
+              <option value="true"{% if manage.replicate_setting == "true" %} selected{% endif %}>true</option>
+              <option value="false"{% if manage.replicate_setting == "false" %} selected{% endif %}>false</option>
+            </select>
+          </div>
+          <div class="col-sm-4">
+            <label class="form-label small" for="gs-quota">Quota</label>
+            <input id="gs-quota" name="quota" class="form-control form-control-sm" value="{{ manage.quota_raw }}" placeholder="none">
+          </div>
+          <div class="col-sm-4">
+            <label class="form-label small" for="gs-pts">Pack Target</label>
+            <input id="gs-pts" name="pack_target_size" class="form-control form-control-sm" value="{{ manage.pack_target_size_raw }}">
+          </div>
+          <div class="col-sm-6">
+            <label class="form-label small" for="gs-sched">Snapshot Schedule</label>
+            <input id="gs-sched" name="snapshot_schedule" class="form-control form-control-sm" value="{{ manage.snapshot_schedule_raw }}" placeholder="6h or off">
+          </div>
+          <div class="col-sm-6">
+            <label class="form-label small" for="gs-ret">Snapshot Retention</label>
+            <input id="gs-ret" name="snapshot_retention" class="form-control form-control-sm" value="{{ manage.snapshot_retention_raw }}" placeholder="7d:14,30d:6 or off">
+          </div>
+          <div class="col-12">
+            <button type="submit" class="btn btn-sm btn-primary">Save Settings</button>
+          </div>
+        </form>
+        <hr>
+        <form method="post" action="{{ layout.p("/groups") }}/{{ group }}/delete" class="row g-2 align-items-end">
+          <div class="col-sm-8">
+            <label class="form-label small" for="gd-confirm">Remove group from config (type <code>{{ group }}</code>)</label>
+            <input id="gd-confirm" name="confirm" class="form-control form-control-sm" required placeholder="{{ group }}">
+          </div>
+          <div class="col-sm-4 d-grid">
+            <button type="submit" class="btn btn-sm btn-outline-danger">Remove Group</button>
+          </div>
+        </form>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+
+  <div class="col-lg-6">
+    <div class="card h-100">
+      <div class="card-header fw-semibold">Group Users ({{ manage.users.len() }})</div>
+      <div class="card-body">
+        <div class="table-responsive mb-3">
+          <table class="table table-sm table-striped align-middle mb-0">
+            <thead><tr><th>User</th><th>Perms</th><th class="text-end">Remove</th></tr></thead>
+            <tbody>
+              {% if manage.users.is_empty() %}
+              <tr><td colspan="3" class="text-body-secondary text-center">No group-scoped users.</td></tr>
+              {% else %}
+              {% for u in manage.users %}
+              <tr>
+                <td><code>{{ u.name }}</code></td>
+                <td class="small">
+                  {% if u.can_delete %}<span class="badge text-bg-warning">can_delete</span>{% endif %}
+                  {% if u.can_delete_repo %}<span class="badge text-bg-danger">can_delete_repo</span>{% endif %}
+                </td>
+                <td class="text-end">
+                  <form method="post" action="{{ layout.p("/groups") }}/{{ group }}/users/remove" class="d-inline-flex gap-1">
+                    <input type="hidden" name="username" value="{{ u.name }}">
+                    <input name="confirm" class="form-control form-control-sm" style="width:9rem" placeholder="{{ u.name }}" required>
+                    <button type="submit" class="btn btn-sm btn-outline-danger">Remove</button>
+                  </form>
+                </td>
+              </tr>
+              {% endfor %}
+              {% endif %}
+            </tbody>
+          </table>
+        </div>
+
+        <form method="post" action="{{ layout.p("/groups") }}/{{ group }}/users/add" class="row g-2 align-items-end mb-3">
+          <div class="col-sm-4">
+            <label class="form-label small" for="gu-name">Add User</label>
+            <input id="gu-name" name="username" class="form-control form-control-sm" required placeholder="alice">
+          </div>
+          <div class="col-sm-4">
+            <label class="form-label small" for="gu-pw">Password</label>
+            <input id="gu-pw" name="password" type="password" class="form-control form-control-sm" required>
+          </div>
+          <div class="col-sm-4">
+            <div class="form-check form-check-inline small">
+              <input class="form-check-input" type="checkbox" id="gu-del" name="can_delete" value="1">
+              <label class="form-check-label" for="gu-del">del</label>
+            </div>
+            <div class="form-check form-check-inline small">
+              <input class="form-check-input" type="checkbox" id="gu-delrepo" name="can_delete_repo" value="1">
+              <label class="form-check-label" for="gu-delrepo">del_repo</label>
+            </div>
+            <button type="submit" class="btn btn-sm btn-outline-primary">Add</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="card mt-3" id="capability-tokens">
+  <div class="card-header fw-semibold">Capability URL Tokens (<code>/t/&lt;secret&gt;/&lt;repo&gt;/</code>)</div>
+  <div class="card-body">
+    <div class="table-responsive mb-3">
+      <table class="table table-sm table-striped align-middle mb-0 tabular-nums">
+        <thead><tr><th>ID</th><th>Repos</th><th>Perms</th><th>Expires</th><th class="text-end">Revoke</th></tr></thead>
+        <tbody>
+          {% if manage.tokens.is_empty() %}
+          <tr><td colspan="5" class="text-body-secondary text-center">No capability tokens configured for this group.</td></tr>
+          {% else %}
+          {% for t in manage.tokens %}
+          <tr>
+            <td><code>{{ t.id }}</code></td>
+            <td><code>{{ t.repos_display }}</code></td>
+            <td class="small">
+              {% if t.can_delete %}<span class="badge text-bg-warning">can_delete</span>{% endif %}
+              {% if t.can_delete_repo %}<span class="badge text-bg-danger">can_delete_repo</span>{% endif %}
+            </td>
+            <td>
+              <code>{{ t.expires_rfc3339 }}</code>
+              {% if t.expired %}<span class="badge text-bg-danger ms-1">expired</span>{% endif %}
+            </td>
+            <td class="text-end">
+              <form method="post" action="{{ layout.p("/groups") }}/{{ group }}/tokens/revoke" class="d-inline-flex gap-1">
+                <input type="hidden" name="id" value="{{ t.id }}">
+                <input name="confirm" class="form-control form-control-sm" style="width:9rem" placeholder="{{ t.id }}" required>
+                <button type="submit" class="btn btn-sm btn-outline-danger">Revoke</button>
+              </form>
+            </td>
+          </tr>
+          {% endfor %}
+          {% endif %}
+        </tbody>
+      </table>
+    </div>
+    <form method="post" action="{{ layout.p("/groups") }}/{{ group }}/tokens/add" class="row g-2 align-items-end">
+      <div class="col-md-3">
+        <label class="form-label small" for="gt-id">Token Label ID</label>
+        <input id="gt-id" name="id" class="form-control form-control-sm" required placeholder="laptop-2026">
+      </div>
+      <div class="col-md-3">
+        <label class="form-label small" for="gt-repos">Repo Allowlist (CSV, optional)</label>
+        <input id="gt-repos" name="repos" class="form-control form-control-sm" placeholder="repo1,repo2">
+      </div>
+      <div class="col-md-2">
+        <label class="form-label small" for="gt-exp">Expires In</label>
+        <input id="gt-exp" name="expires_in" class="form-control form-control-sm" placeholder="90d or never">
+      </div>
+      <div class="col-md-4">
+        <div class="form-check form-check-inline small">
+          <input class="form-check-input" type="checkbox" id="gt-del" name="can_delete" value="1">
+          <label class="form-check-label" for="gt-del">can_delete</label>
+        </div>
+        <div class="form-check form-check-inline small">
+          <input class="form-check-input" type="checkbox" id="gt-delrepo" name="can_delete_repo" value="1">
+          <label class="form-check-label" for="gt-delrepo">can_delete_repo</label>
+        </div>
+        <button type="submit" class="btn btn-sm btn-primary">Generate Token</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="card mt-3" id="snapshots">
+  <div class="card-header fw-semibold d-flex justify-content-between align-items-center">
+    <span>bcachefs Snapshots</span>
+    <div class="d-flex gap-2 align-items-center">
+      <a class="btn btn-sm btn-outline-secondary" href="{{ layout.p("/groups") }}/{{ group }}/snapshots?format=json">JSON</a>
+      {% if manage.snapshots_enabled %}
+        {% if !manage.snapshot_is_subvolume %}
+        <form method="post" action="{{ layout.p("/groups") }}/{{ group }}/snapshots/init" class="d-inline">
+          <button type="submit" class="btn btn-sm btn-outline-primary">Init Subvolume</button>
+        </form>
+        {% endif %}
+        <form method="post" action="{{ layout.p("/groups") }}/{{ group }}/snapshots/create" class="d-inline">
+          <button type="submit" class="btn btn-sm btn-primary">Take Snapshot Now</button>
+        </form>
+      {% endif %}
+    </div>
+  </div>
+  <div class="card-body">
+    {% if !manage.snapshots_enabled %}
+    <div class="text-body-secondary small">bcachefs snapshots are not enabled for this group.</div>
+    {% else %}
+    <div class="small text-body-secondary mb-3 tabular-nums">
+      Subvolume: <strong>{{ manage.snapshot_is_subvolume }}</strong> |
+      Total Exclusive CoW: <strong>{{ manage.snapshot_total_exclusive_human }}</strong> |
+      Last Success: <code>{{ manage.snapshot_last_success_rfc3339 }}</code>
+    </div>
+    <div class="table-responsive mb-3">
+      <table class="table table-sm table-striped align-middle mb-0 tabular-nums">
+        <thead>
+          <tr>
+            <th>Snapshot</th>
+            <th>Created</th>
+            <th class="text-end">Exclusive CoW</th>
+            <th class="text-end">Cumulative</th>
+            <th>Repos Included</th>
+            <th class="text-end">Delete</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% if manage.snapshots.is_empty() %}
+          <tr><td colspan="6" class="text-body-secondary text-center">No snapshots taken yet.</td></tr>
+          {% else %}
+          {% for s in manage.snapshots %}
+          <tr>
+            <td><code>{{ s.name }}</code></td>
+            <td><code>{{ s.created_rfc3339 }}</code></td>
+            <td class="text-end">{{ s.exclusive_human }}</td>
+            <td class="text-end">{{ s.cumulative_human }}</td>
+            <td><code>{{ s.repos_joined }}</code></td>
+            <td class="text-end">
+              <form method="post" action="{{ layout.p("/groups") }}/{{ group }}/snapshots/delete" class="d-inline-flex gap-1">
+                <input type="hidden" name="snapshot" value="{{ s.name }}">
+                <input name="confirm" class="form-control form-control-sm" style="width:10rem" placeholder="{{ s.name }}" required>
+                <button type="submit" class="btn btn-sm btn-outline-danger">Delete</button>
+              </form>
+            </td>
+          </tr>
+          {% endfor %}
+          {% endif %}
+        </tbody>
+      </table>
+    </div>
+    <form method="post" action="{{ layout.p("/groups") }}/{{ group }}/snapshots/restore" class="row g-2 align-items-end">
+      <div class="col-md-3">
+        <label class="form-label small" for="sr-snap">Restore From Snapshot</label>
+        <input id="sr-snap" name="snapshot" class="form-control form-control-sm" list="snap-names" required placeholder="YYYY-MM-DDTHHMMSSZ">
+        <datalist id="snap-names">
+          {% for s in manage.snapshots %}<option value="{{ s.name }}">{% endfor %}
+        </datalist>
+      </div>
+      <div class="col-md-3">
+        <label class="form-label small" for="sr-src">Source Repo</label>
+        <input id="sr-src" name="source_repo" class="form-control form-control-sm" list="snap-src-repos" required placeholder="host01">
+        <datalist id="snap-src-repos">
+          {% for r in manage.source_repos %}<option value="{{ r }}">{% endfor %}
+        </datalist>
+      </div>
+      <div class="col-md-4">
+        <label class="form-label small" for="sr-dst">New Target Repo Name</label>
+        <input id="sr-dst" name="target_repo" class="form-control form-control-sm" required placeholder="host01-restored">
+      </div>
+      <div class="col-md-2 d-grid">
+        <button type="submit" class="btn btn-sm btn-warning">Restore Clone</button>
+      </div>
+    </form>
+    {% endif %}
+  </div>
+</div>
 {% endblock %}

@@ -1,0 +1,116 @@
+{% extends "layout.html" %}
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
+  <h1 id="main-content" class="h3 mb-0" tabindex="-1">Peer Replication</h1>
+  <div class="d-flex gap-2">
+    {% if data.replication_enabled %}
+    <form method="post" action="{{ layout.p("/peer/resync") }}" class="d-inline">
+      <button type="submit" class="btn btn-sm btn-primary">Force Full Resync</button>
+    </form>
+    {% endif %}
+    <a class="btn btn-sm btn-outline-secondary" href="{{ layout.p("/peer?format=json") }}">JSON</a>
+  </div>
+</div>
+
+<div
+  id="peer-live-body"
+  data-sse-url="{{ layout.p("/peer/events") }}"
+  data-sse-target="#peer-live-body"
+  data-sse-status="#conn"
+>
+  {% include "peer_body.html" %}
+</div>
+
+{% if !data.replication_enabled %}
+<div class="alert alert-secondary" role="alert">
+  Peer replication is disabled on this node (<code>MEGAREST_PEER_ENABLED=false</code>). Operator recovery actions are unavailable in single-node mode.
+</div>
+{% else %}
+<div class="row g-3 mt-1">
+  <div class="col-lg-6">
+    <div class="card h-100">
+      <div class="card-header fw-semibold">Manual Reconciliation &amp; Conflict Resolution</div>
+      <div class="card-body">
+        <form method="post" action="{{ layout.p("/peer/resync") }}" class="mb-4">
+          <label class="form-label small fw-semibold" for="resync-repo">Resync Specific Repository (optional)</label>
+          <div class="input-group input-group-sm">
+            <input id="resync-repo" name="repo" class="form-control" placeholder="group/repo (leave blank to reconcile all)">
+            <button type="submit" class="btn btn-outline-primary">Run Resync</button>
+          </div>
+        </form>
+
+        <hr>
+
+        <form method="post" action="{{ layout.p("/peer/conflicts/clear") }}">
+          <div class="small fw-semibold mb-2">Clear Config / UI-Users Conflict Banner</div>
+          <p class="small text-body-secondary mb-2">
+            Use after reviewing differing edits on <code>config.toml</code> or <code>ui-users.toml</code>.
+          </p>
+          <div class="row g-2 align-items-end">
+            <div class="col-sm-4">
+              <label class="form-label small" for="conflict-target">Target</label>
+              <select id="conflict-target" name="target" class="form-select form-select-sm">
+                <option value="config">config.toml</option>
+                <option value="ui_users">ui-users.toml</option>
+              </select>
+            </div>
+            <div class="col-sm-5">
+              <label class="form-label small" for="conflict-confirm">Type <code>CLEAR CONFLICT</code></label>
+              <input id="conflict-confirm" name="confirm" class="form-control form-control-sm" required placeholder="CLEAR CONFLICT">
+            </div>
+            <div class="col-sm-3 d-grid">
+              <button type="submit" class="btn btn-sm btn-outline-warning">Clear Flag</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div class="col-lg-6">
+    <div class="card border-danger h-100">
+      <div class="card-header text-bg-danger fw-semibold">Cluster Fencing &amp; Rebootstrap Recovery</div>
+      <div class="card-body">
+        <form method="post" action="{{ layout.p("/peer/break-glass") }}" class="mb-4">
+          <div class="small fw-semibold mb-1">Break-Glass Standalone Mode</div>
+          <p class="small text-body-secondary mb-2">
+            Fences the peer by incrementing <code>cluster_epoch</code> and sets <code>standalone_mode=true</code> so uploads proceed during an extended peer outage.
+          </p>
+          <div class="row g-2 align-items-end">
+            <div class="col-sm-8">
+              <label class="form-label small" for="bg-confirm">Type <code>ENABLE STANDALONE MODE</code></label>
+              <input id="bg-confirm" name="confirm" class="form-control form-control-sm" required placeholder="ENABLE STANDALONE MODE">
+            </div>
+            <div class="col-sm-4 d-grid">
+              <button type="submit" class="btn btn-sm btn-danger">Break Glass</button>
+            </div>
+          </div>
+        </form>
+
+        <hr>
+
+        <form method="post" action="{{ layout.p("/peer/rebootstrap") }}">
+          <div class="small fw-semibold mb-1">Rebootstrap This Node From Surviving Peer</div>
+          <p class="small text-body-secondary mb-2">
+            Resets replication cursors and pulls missing objects and snapshots from the peer (optionally adopting a higher <code>cluster_epoch</code>).
+          </p>
+          <div class="row g-2 align-items-end">
+            <div class="col-sm-3">
+              <label class="form-label small" for="rb-epoch">Epoch (opt)</label>
+              <input id="rb-epoch" name="epoch" type="number" min="1" class="form-control form-control-sm" placeholder="auto">
+            </div>
+            <div class="col-sm-5">
+              <label class="form-label small" for="rb-confirm">Type <code>REBOOTSTRAP FROM PEER</code></label>
+              <input id="rb-confirm" name="confirm" class="form-control form-control-sm" required placeholder="REBOOTSTRAP FROM PEER">
+            </div>
+            <div class="col-sm-4 d-grid">
+              <button type="submit" class="btn btn-sm btn-outline-danger">Rebootstrap</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+</div>
+{% endif %}
+{% endblock %}

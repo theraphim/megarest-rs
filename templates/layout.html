@@ -41,6 +41,9 @@
               <li class="nav-item">
                 <a class="nav-link{% if layout.active_nav == "tools" %} active{% endif %}" href="{{ layout.p("/tools") }}"{% if layout.active_nav == "tools" %} aria-current="page"{% endif %}>Tools</a>
               </li>
+              <li class="nav-item">
+                <a class="nav-link{% if layout.active_nav == "peer" %} active{% endif %}" href="{{ layout.p("/peer") }}"{% if layout.active_nav == "peer" %} aria-current="page"{% endif %}>Peer</a>
+              </li>
             </ul>
             <div class="d-flex flex-wrap align-items-center gap-2">
               {% if let Some(rurl) = layout.refresh_url %}

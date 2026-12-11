@@ -5,6 +5,7 @@ pub mod migrate;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -28,6 +29,117 @@ use crate::telemetry;
 type HmacSha256 = Hmac<Sha256>;
 
 const AUTH_CACHE_MAX_ENTRIES: usize = 4096;
+pub const DEFAULT_PORTAL_INVITE_TTL: Duration = Duration::from_secs(72 * 3600);
+pub const MAX_PORTAL_INVITE_TTL: Duration = Duration::from_secs(30 * 86_400);
+
+/// Generates a random 192-bit capability token (`mr1_<base64url>`) and its lowercase hex SHA-256 digest.
+pub fn generate_capability_token() -> (String, String) {
+    let mut raw = [0u8; 24];
+    rand::rng().fill_bytes(&mut raw);
+    let secret = format!(
+        "mr1_{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+    );
+    let hash_hex = hex::encode(Sha256::digest(secret.as_bytes()));
+    (secret, hash_hex)
+}
+
+/// Generates a random 192-bit single-use portal invite secret (`mri1_<base64url>`) and its lowercase hex SHA-256 digest.
+pub fn generate_portal_invite_secret() -> (String, String) {
+    let mut raw = [0u8; 24];
+    rand::rng().fill_bytes(&mut raw);
+    let secret = format!(
+        "mri1_{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+    );
+    let hash_hex = hex::encode(Sha256::digest(secret.as_bytes()));
+    (secret, hash_hex)
+}
+
+/// Strictly validates `[[portal_providers]].id` against `^[a-z0-9][a-z0-9_-]{0,63}$`.
+pub fn validate_portal_provider_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.len() > 64 {
+        return Err(format!(
+            "invalid portal provider id {id:?} (expected 1..=64 ASCII characters)"
+        ));
+    }
+    let bytes = id.as_bytes();
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return Err(format!(
+            "invalid portal provider id {id:?}: must start with lowercase letter or digit"
+        ));
+    }
+    for &b in &bytes[1..] {
+        if !(b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') {
+            return Err(format!(
+                "invalid portal provider id {id:?}: disallowed character {:?}",
+                b as char
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Canonicalizes `[[portal_users]].username` using `LOWER(BTRIM(username))` and validates safety rules.
+pub fn normalize_portal_username(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(format!(
+            "invalid portal username {raw:?} (expected 1..=128 characters)"
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_ascii_control() || c == ':') {
+        return Err(format!(
+            "invalid portal username {raw:?}: contains disallowed control characters or ':'"
+        ));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+/// Validates and normalizes a `[[portal_users]].identities` allowlist entry (`<provider_id>:<value>`).
+pub fn normalize_portal_identity(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let Some((prov, val)) = trimmed.split_once(':') else {
+        return Err(format!(
+            "invalid portal identity {raw:?} (expected <provider_id>:<email_or_handle>)"
+        ));
+    };
+    let prov_norm = prov.trim().to_ascii_lowercase();
+    validate_portal_provider_id(&prov_norm)?;
+    let val_norm = val.trim().to_ascii_lowercase();
+    if val_norm.is_empty() || val_norm.chars().any(|c| c.is_ascii_control()) {
+        return Err(format!("invalid identity value in {raw:?}"));
+    }
+    Ok(format!("{prov_norm}:{val_norm}"))
+}
+
+/// Validates and normalizes an immutable pinned identity (`<provider_id>:{sub|id}:<immutable_id>`).
+pub fn normalize_pinned_identity(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let Some((prov, rest)) = trimmed.split_once(':') else {
+        return Err(format!(
+            "invalid pinned identity {raw:?} (expected <provider_id>:sub:<id> or <provider_id>:id:<id>)"
+        ));
+    };
+    let prov_norm = prov.trim().to_ascii_lowercase();
+    validate_portal_provider_id(&prov_norm)?;
+    let Some((kind_tag, id_val)) = rest.split_once(':') else {
+        return Err(format!(
+            "invalid pinned identity {raw:?} (expected <provider_id>:sub:<id> or <provider_id>:id:<id>)"
+        ));
+    };
+    let tag_norm = kind_tag.trim().to_ascii_lowercase();
+    if tag_norm != "sub" && tag_norm != "id" {
+        return Err(format!(
+            "invalid pinned identity qualifier {kind_tag:?} in {raw:?} (expected 'sub' or 'id')"
+        ));
+    }
+    let id_clean = id_val.trim();
+    if id_clean.is_empty() || id_clean.chars().any(|c| c.is_ascii_control()) {
+        return Err(format!("invalid pinned identity subject/id in {raw:?}"));
+    }
+    Ok(format!("{prov_norm}:{tag_norm}:{id_clean}"))
+}
 
 static DUMMY_HASH_COST_4: OnceLock<String> = OnceLock::new();
 static DUMMY_HASH_COST_10: OnceLock<String> = OnceLock::new();
@@ -233,11 +345,97 @@ pub struct GroupConfig {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct PortalUserConfig {
+    pub username: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_identities: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortalProviderKind {
+    Oidc,
+    Google,
+    Github,
+}
+
+impl PortalProviderKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Oidc => "oidc",
+            Self::Google => "google",
+            Self::Github => "github",
+        }
+    }
+}
+
+impl FromStr for PortalProviderKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "oidc" => Ok(Self::Oidc),
+            "google" => Ok(Self::Google),
+            "github" => Ok(Self::Github),
+            other => Err(format!(
+                "invalid portal provider kind {other:?} (expected oidc, google, or github)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortalProviderConfig {
+    pub id: String,
+    pub kind: PortalProviderKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    pub client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups_claim: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_prefix: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortalInviteConfig {
+    pub id: String,
+    pub token_hash: String,
+    pub username: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
+    pub expires_unix: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthConfigFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<ConfigMeta>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub users: Vec<UserConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub portal_users: Vec<PortalUserConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub portal_providers: Vec<PortalProviderConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub portal_invites: Vec<PortalInviteConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<DefaultConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -306,12 +504,55 @@ pub struct CompiledGroup {
     pub tokens: Vec<CompiledToken>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortalSecretSource {
+    None,
+    Inline(String),
+    File(PathBuf),
+    Env(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledPortalUser {
+    pub username: String,
+    pub canonical_username: String,
+    pub password_hash: Option<String>,
+    pub groups: Vec<String>,
+    pub identities: Vec<String>,
+    pub pinned_identities: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledPortalProvider {
+    pub id: String,
+    pub kind: PortalProviderKind,
+    pub display_name: String,
+    pub issuer: Option<String>,
+    pub client_id: String,
+    pub secret_source: PortalSecretSource,
+    pub groups_claim: Option<String>,
+    pub group_prefix: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledPortalInvite {
+    pub id: String,
+    pub token_hash: [u8; 32],
+    pub username: String,
+    pub groups: Vec<String>,
+    pub expires_unix: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct CompiledAuth {
     pub meta: Option<ConfigMeta>,
     pub global_users: HashMap<String, CompiledUser>,
     pub groups: BTreeMap<String, CompiledGroup>,
     pub tokens_by_hash: HashMap<[u8; 32], CompiledToken>,
+    pub portal_users: BTreeMap<String, CompiledPortalUser>,
+    pub portal_providers: BTreeMap<String, CompiledPortalProvider>,
+    pub portal_invites: Vec<CompiledPortalInvite>,
+    pub portal_invites_by_hash: HashMap<[u8; 32], CompiledPortalInvite>,
     pub dummy_bcrypt_hash: String,
 }
 
@@ -323,6 +564,10 @@ impl Default for CompiledAuth {
             global_users: HashMap::new(),
             groups: BTreeMap::new(),
             tokens_by_hash: HashMap::new(),
+            portal_users: BTreeMap::new(),
+            portal_providers: BTreeMap::new(),
+            portal_invites: Vec::new(),
+            portal_invites_by_hash: HashMap::new(),
             dummy_bcrypt_hash: dummy_bcrypt_for_cost(default_cost).to_string(),
         }
     }
@@ -824,6 +1069,238 @@ impl CompiledAuth {
             );
         }
 
+        let mut portal_providers = BTreeMap::new();
+        for prov in &doc.portal_providers {
+            let id = prov.id.trim();
+            validate_portal_provider_id(id)
+                .map_err(|e| format!("[[portal_providers]]: {e}"))?;
+            let scope = format!("[[portal_providers]] id={id:?}");
+            if portal_providers.contains_key(id) {
+                return Err(format!("{scope}: duplicate portal provider id"));
+            }
+            let client_id = prov.client_id.trim();
+            if client_id.is_empty() {
+                return Err(format!("{scope}: client_id must not be empty"));
+            }
+
+            let inline = prov
+                .client_secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let file = prov
+                .client_secret_file
+                .as_ref()
+                .filter(|p| !p.as_os_str().is_empty())
+                .cloned();
+            let env_name = prov
+                .client_secret_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let set_count =
+                usize::from(inline.is_some()) + usize::from(file.is_some()) + usize::from(env_name.is_some());
+            if set_count > 1 {
+                return Err(format!(
+                    "{scope}: client_secret, client_secret_file, and client_secret_env are mutually exclusive"
+                ));
+            }
+            let secret_source = if let Some(s) = inline {
+                PortalSecretSource::Inline(s)
+            } else if let Some(p) = file {
+                PortalSecretSource::File(p)
+            } else if let Some(ev) = env_name {
+                if ev.contains('=') || ev.chars().any(|c| c.is_ascii_control()) {
+                    return Err(format!("{scope}: invalid client_secret_env {ev:?}"));
+                }
+                PortalSecretSource::Env(ev)
+            } else {
+                PortalSecretSource::None
+            };
+
+            let issuer = prov
+                .issuer
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let groups_claim = prov
+                .groups_claim
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let group_prefix = prov
+                .group_prefix
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            match prov.kind {
+                PortalProviderKind::Oidc => {
+                    let Some(ref iss) = issuer else {
+                        return Err(format!("{scope}: issuer is required for kind = \"oidc\""));
+                    };
+                    if !(iss.starts_with("https://") || iss.starts_with("http://")) {
+                        return Err(format!(
+                            "{scope}: issuer {iss:?} must start with https:// or http://"
+                        ));
+                    }
+                }
+                PortalProviderKind::Google | PortalProviderKind::Github => {
+                    if issuer.is_some() {
+                        return Err(format!(
+                            "{scope}: issuer is disallowed on kind = {:?}",
+                            prov.kind.as_str()
+                        ));
+                    }
+                    if groups_claim.is_some() || group_prefix.is_some() {
+                        return Err(format!(
+                            "{scope}: groups_claim and group_prefix are rejected on kind = {:?}",
+                            prov.kind.as_str()
+                        ));
+                    }
+                }
+            }
+
+            let display_name = prov
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(match prov.kind {
+                    PortalProviderKind::Google => "Google",
+                    PortalProviderKind::Github => "GitHub",
+                    PortalProviderKind::Oidc => id,
+                })
+                .to_string();
+
+            portal_providers.insert(
+                id.to_string(),
+                CompiledPortalProvider {
+                    id: id.to_string(),
+                    kind: prov.kind,
+                    display_name,
+                    issuer,
+                    client_id: client_id.to_string(),
+                    secret_source,
+                    groups_claim,
+                    group_prefix,
+                },
+            );
+        }
+
+        let mut portal_users = BTreeMap::new();
+        for pu in &doc.portal_users {
+            let canonical = normalize_portal_username(&pu.username)
+                .map_err(|e| format!("[[portal_users]]: {e}"))?;
+            let scope = format!("[[portal_users]] username={canonical:?}");
+            if portal_users.contains_key(&canonical) {
+                return Err(format!("{scope}: duplicate portal username"));
+            }
+            let password_hash = match pu.password_hash.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(h) => {
+                    validate_bcrypt_hash(h).map_err(|e| format!("{scope}: {e}"))?;
+                    Some(h.to_string())
+                }
+                None => None,
+            };
+            if pu.groups.is_empty() {
+                return Err(format!("{scope}: groups must contain at least one declared group"));
+            }
+            let mut pu_groups = Vec::with_capacity(pu.groups.len());
+            let mut seen_groups = HashSet::new();
+            for g in &pu.groups {
+                let gt = g.trim();
+                if !groups.contains_key(gt) {
+                    return Err(format!("{scope}: references undeclared group {gt:?}"));
+                }
+                if seen_groups.insert(gt.to_string()) {
+                    pu_groups.push(gt.to_string());
+                }
+            }
+
+            let mut identities = Vec::with_capacity(pu.identities.len());
+            for ident in &pu.identities {
+                let norm = normalize_portal_identity(ident)
+                    .map_err(|e| format!("{scope}: {e}"))?;
+                if !identities.contains(&norm) {
+                    identities.push(norm);
+                }
+            }
+
+            let mut pinned_identities = Vec::with_capacity(pu.pinned_identities.len());
+            for pinned in &pu.pinned_identities {
+                let norm = normalize_pinned_identity(pinned)
+                    .map_err(|e| format!("{scope}: {e}"))?;
+                if !pinned_identities.contains(&norm) {
+                    pinned_identities.push(norm);
+                }
+            }
+
+            portal_users.insert(
+                canonical.clone(),
+                CompiledPortalUser {
+                    username: canonical.clone(),
+                    canonical_username: canonical,
+                    password_hash,
+                    groups: pu_groups,
+                    identities,
+                    pinned_identities,
+                },
+            );
+        }
+
+        let mut seen_invite_ids = HashSet::new();
+        let mut portal_invites = Vec::with_capacity(doc.portal_invites.len());
+        let mut portal_invites_by_hash = HashMap::with_capacity(doc.portal_invites.len());
+        for inv in &doc.portal_invites {
+            let id = inv.id.trim();
+            if id.is_empty() {
+                return Err("[[portal_invites]]: invite id must not be empty".to_string());
+            }
+            let scope = format!("[[portal_invites]] id={id:?}");
+            if !seen_invite_ids.insert(id.to_string()) {
+                return Err(format!("{scope}: duplicate portal invite id"));
+            }
+            let token_hash = parse_hex_sha256(inv.token_hash.trim())
+                .map_err(|e| format!("{scope}: invalid token_hash: {e}"))?;
+            if tokens_by_hash.contains_key(&token_hash) || portal_invites_by_hash.contains_key(&token_hash) {
+                return Err(format!("{scope}: duplicate token_hash across configuration"));
+            }
+            let username = normalize_portal_username(&inv.username)
+                .map_err(|e| format!("{scope}: {e}"))?;
+            if inv.groups.is_empty() {
+                return Err(format!("{scope}: groups must contain at least one declared group"));
+            }
+            let mut inv_groups = Vec::with_capacity(inv.groups.len());
+            let mut seen_groups = HashSet::new();
+            for g in &inv.groups {
+                let gt = g.trim();
+                if !groups.contains_key(gt) {
+                    return Err(format!("{scope}: references undeclared group {gt:?}"));
+                }
+                if seen_groups.insert(gt.to_string()) {
+                    inv_groups.push(gt.to_string());
+                }
+            }
+            if inv.expires_unix == 0 {
+                return Err(format!("{scope}: expires_unix must be greater than zero"));
+            }
+            let compiled_inv = CompiledPortalInvite {
+                id: id.to_string(),
+                token_hash,
+                username,
+                groups: inv_groups,
+                expires_unix: inv.expires_unix,
+            };
+            portal_invites_by_hash.insert(token_hash, compiled_inv.clone());
+            portal_invites.push(compiled_inv);
+        }
+
         let max_cost = global_users
             .values()
             .chain(groups.values().flat_map(|g| g.users.values()))
@@ -838,6 +1315,10 @@ impl CompiledAuth {
             global_users,
             groups,
             tokens_by_hash,
+            portal_users,
+            portal_providers,
+            portal_invites,
+            portal_invites_by_hash,
             dummy_bcrypt_hash,
         })
     }
@@ -1791,6 +2272,178 @@ snapshot_schedule = "off"
         assert_eq!(
             compiled2.groups["friend"].snapshot_retention.as_deref(),
             Some("7d:14,30d:6")
+        );
+    }
+
+    #[test]
+    fn portal_schema_validation_and_secret_generators() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = bcrypt::hash("pw-portal", 4).unwrap();
+
+        let (tok_a, tok_a_hash) = generate_capability_token();
+        let (tok_b, tok_b_hash) = generate_capability_token();
+        assert!(tok_a.starts_with("mr1_"));
+        assert!(tok_b.starts_with("mr1_"));
+        assert_ne!(tok_a, tok_b);
+        assert_eq!(tok_a_hash, hex::encode(Sha256::digest(tok_a.as_bytes())));
+
+        let (inv_a, inv_a_hash) = generate_portal_invite_secret();
+        let (inv_b, _) = generate_portal_invite_secret();
+        assert!(inv_a.starts_with("mri1_"));
+        assert!(inv_b.starts_with("mri1_"));
+        assert_ne!(inv_a, inv_b);
+        assert_eq!(inv_a_hash, hex::encode(Sha256::digest(inv_a.as_bytes())));
+
+        // Valid config with OIDC + Google + GitHub providers, portal_users, and portal_invites
+        let valid_toml = format!(
+            r#"
+[groups.friends]
+
+[[groups.friends.tokens]]
+id = "cap-1"
+token_hash = "{tok_a_hash}"
+
+[[portal_providers]]
+id = "authentik"
+kind = "oidc"
+display_name = "Homelab SSO"
+issuer = "https://auth.example.com/application/o/megarest/"
+client_id = "cid-oidc"
+client_secret_env = "OIDC_SECRET"
+groups_claim = "groups"
+group_prefix = "backup-"
+
+[[portal_providers]]
+id = "google"
+kind = "google"
+client_id = "cid-google"
+client_secret = "gsec"
+
+[[portal_providers]]
+id = "github"
+kind = "github"
+client_id = "cid-gh"
+
+[[portal_users]]
+username = "  Alice  "
+password_hash = "{h}"
+groups = ["friends", "friends"]
+identities = ["Google:Alice@Example.com", "github:alice-gh"]
+pinned_identities = ["github:id:12345"]
+
+[[portal_invites]]
+id = "inv-1"
+token_hash = "{inv_a_hash}"
+username = "friend1"
+groups = ["friends"]
+expires_unix = 1900000000
+"#
+        );
+        let doc = AuthConfigFile::parse(&valid_toml).unwrap();
+        let compiled = CompiledAuth::from_file_doc(&doc, dir.path(), DEFAULT_PACK_TARGET_SIZE).unwrap();
+        assert_eq!(compiled.portal_providers.len(), 3);
+        assert_eq!(compiled.portal_providers["authentik"].display_name, "Homelab SSO");
+        assert_eq!(compiled.portal_providers["google"].display_name, "Google");
+        assert_eq!(compiled.portal_providers["github"].display_name, "GitHub");
+        assert_eq!(
+            compiled.portal_providers["authentik"].secret_source,
+            PortalSecretSource::Env("OIDC_SECRET".into())
+        );
+
+        let pu = &compiled.portal_users["alice"];
+        assert_eq!(pu.canonical_username, "alice");
+        assert_eq!(pu.groups, vec!["friends".to_string()]);
+        assert_eq!(
+            pu.identities,
+            vec!["google:alice@example.com".to_string(), "github:alice-gh".to_string()]
+        );
+        assert_eq!(pu.pinned_identities, vec!["github:id:12345".to_string()]);
+        assert_eq!(compiled.portal_invites.len(), 1);
+        let inv_hash_arr: [u8; 32] = hex::decode(&inv_a_hash).unwrap().try_into().unwrap();
+        assert!(compiled.portal_invites_by_hash.contains_key(&inv_hash_arr));
+
+        let expect_err = |toml_str: &str, substr: &str| {
+            let parsed = AuthConfigFile::parse(toml_str);
+            match parsed {
+                Err(e) => assert!(e.contains(substr), "parse err {e:?} missing {substr:?}"),
+                Ok(d) => {
+                    let e = CompiledAuth::from_file_doc(&d, dir.path(), DEFAULT_PACK_TARGET_SIZE)
+                        .expect_err("expected validation failure");
+                    assert!(e.contains(substr), "compile err {e:?} missing {substr:?}");
+                }
+            }
+        };
+
+        // Invalid provider id
+        expect_err(
+            "[groups.g]\n[[portal_providers]]\nid = \"Bad/ID\"\nkind = \"github\"\nclient_id = \"c\"\n",
+            "invalid portal provider id",
+        );
+        // Duplicate provider id
+        expect_err(
+            "[groups.g]\n[[portal_providers]]\nid = \"gh\"\nkind = \"github\"\nclient_id = \"c\"\n\
+             [[portal_providers]]\nid = \"gh\"\nkind = \"github\"\nclient_id = \"c2\"\n",
+            "duplicate portal provider id",
+        );
+        // OIDC missing issuer
+        expect_err(
+            "[groups.g]\n[[portal_providers]]\nid = \"sso\"\nkind = \"oidc\"\nclient_id = \"c\"\n",
+            "issuer is required",
+        );
+        // Google with issuer or groups_claim rejected
+        expect_err(
+            "[groups.g]\n[[portal_providers]]\nid = \"g\"\nkind = \"google\"\nclient_id = \"c\"\nissuer = \"https://accounts.google.com\"\n",
+            "issuer is disallowed",
+        );
+        expect_err(
+            "[groups.g]\n[[portal_providers]]\nid = \"gh\"\nkind = \"github\"\nclient_id = \"c\"\ngroups_claim = \"teams\"\n",
+            "groups_claim and group_prefix are rejected",
+        );
+        // Mutually exclusive secret sources
+        expect_err(
+            "[groups.g]\n[[portal_providers]]\nid = \"gh\"\nkind = \"github\"\nclient_id = \"c\"\nclient_secret = \"a\"\nclient_secret_env = \"B\"\n",
+            "mutually exclusive",
+        );
+        // Duplicate portal user case-insensitively
+        expect_err(
+            "[groups.g]\n[[portal_users]]\nusername = \"Alice\"\ngroups = [\"g\"]\n\
+             [[portal_users]]\nusername = \"alice\"\ngroups = [\"g\"]\n",
+            "duplicate portal username",
+        );
+        // Undeclared group on portal user
+        expect_err(
+            "[groups.g]\n[[portal_users]]\nusername = \"alice\"\ngroups = [\"missing\"]\n",
+            "undeclared group",
+        );
+        // Invalid identity & pinned_identity formatting
+        expect_err(
+            "[groups.g]\n[[portal_users]]\nusername = \"alice\"\ngroups = [\"g\"]\nidentities = [\"no-colon\"]\n",
+            "invalid portal identity",
+        );
+        expect_err(
+            "[groups.g]\n[[portal_users]]\nusername = \"alice\"\ngroups = [\"g\"]\npinned_identities = [\"gh:email:foo\"]\n",
+            "expected 'sub' or 'id'",
+        );
+        // Invite validations: duplicate id, duplicate hash with capability token, expires_unix = 0
+        expect_err(
+            &format!(
+                "[groups.g]\n[[portal_invites]]\nid = \"i1\"\ntoken_hash = \"{inv_a_hash}\"\nusername = \"u\"\ngroups = [\"g\"]\nexpires_unix = 1\n\
+                 [[portal_invites]]\nid = \"i1\"\ntoken_hash = \"{tok_b_hash}\"\nusername = \"u2\"\ngroups = [\"g\"]\nexpires_unix = 1\n"
+            ),
+            "duplicate portal invite id",
+        );
+        expect_err(
+            &format!(
+                "[groups.g]\n[[groups.g.tokens]]\nid = \"t1\"\ntoken_hash = \"{tok_a_hash}\"\n\
+                 [[portal_invites]]\nid = \"i1\"\ntoken_hash = \"{tok_a_hash}\"\nusername = \"u\"\ngroups = [\"g\"]\nexpires_unix = 1\n"
+            ),
+            "duplicate token_hash",
+        );
+        expect_err(
+            &format!(
+                "[groups.g]\n[[portal_invites]]\nid = \"i1\"\ntoken_hash = \"{inv_a_hash}\"\nusername = \"u\"\ngroups = [\"g\"]\nexpires_unix = 0\n"
+            ),
+            "expires_unix must be greater than zero",
         );
     }
 }

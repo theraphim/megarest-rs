@@ -1,0 +1,172 @@
+<div class="row g-3 mb-4">
+  <div class="col-md-3">
+    <div class="card h-100">
+      <div class="card-body">
+        <div class="text-body-secondary small">Cluster Role &amp; Epoch</div>
+        <div class="fs-5 fw-semibold">
+          {% if !data.replication_enabled %}
+          <span class="badge text-bg-secondary">Standalone (Disabled)</span>
+          {% else if data.standalone_mode %}
+          <span class="badge text-bg-warning">Break-Glass Standalone</span>
+          {% else %}
+          <span class="badge text-bg-primary">Active-Backup Peer</span>
+          {% endif %}
+        </div>
+        <div class="small text-body-secondary mt-1 tabular-nums">
+          Local Epoch: <strong>{{ data.cluster_epoch }}</strong>
+          {% if let Some(pe) = data.peer_epoch %}
+          | Peer Epoch: <strong>{{ pe }}</strong>
+          {% endif %}
+        </div>
+        <div class="small text-body-secondary">Active Syncs: <span class="tabular-nums">{{ data.active_sync_repos }}</span></div>
+      </div>
+    </div>
+  </div>
+  <div class="col-md-3">
+    <div class="card h-100">
+      <div class="card-body">
+        <div class="text-body-secondary small">QUIC PQC Link</div>
+        <div class="fs-5 fw-semibold">
+          {% if data.connection_state == "connected" %}
+          <span class="badge text-bg-success">Connected</span>
+          {% else if data.connection_state == "needs_rebootstrap" %}
+          <span class="badge text-bg-danger">Needs Rebootstrap</span>
+          {% else if data.connection_state == "disconnected" %}
+          <span class="badge text-bg-warning">Disconnected</span>
+          {% else %}
+          <span class="badge text-bg-secondary">Disabled</span>
+          {% endif %}
+        </div>
+        <div class="small text-body-secondary mt-1">
+          RTT: <span class="tabular-nums">{{ data.rtt_human }}</span>
+          {% if data.remote_free_bytes.is_some() %}
+          | Peer Free: <span class="tabular-nums">{{ data.remote_free_human }}</span>
+          {% endif %}
+        </div>
+        {% if let Some(err) = data.last_error %}
+        <div class="small text-danger mt-1 text-truncate" title="{{ err }}">{{ err }}</div>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+  <div class="col-md-3">
+    <div class="card h-100">
+      <div class="card-body">
+        <div class="text-body-secondary small">Replication Lag</div>
+        <div class="fs-5 fw-semibold tabular-nums">{{ data.total_lag_ops }} ops</div>
+        <div class="small text-body-secondary mt-1 tabular-nums">Unsynced: {{ data.total_lag_human }}</div>
+        <div class="small text-body-secondary tabular-nums">Tracked Repos: {{ data.repos.len() }}</div>
+      </div>
+    </div>
+  </div>
+  <div class="col-md-3">
+    <div class="card h-100">
+      <div class="card-body">
+        <div class="text-body-secondary small">Replicated Config &amp; UI Users</div>
+        <div class="small mt-1 tabular-nums">
+          <code>config.toml</code> v{{ data.config_epoch }}
+          {% if let Some(pv) = data.peer_config_epoch %}(peer v{{ pv }}){% endif %}
+          {% if data.config_conflict %}
+          <span class="badge text-bg-danger ms-1">CONFLICT</span>
+          {% endif %}
+        </div>
+        <div class="small mt-1 tabular-nums">
+          <code>ui-users.toml</code> v{{ data.ui_users_epoch }}
+          {% if let Some(pv) = data.peer_ui_users_epoch %}(peer v{{ pv }}){% endif %}
+          {% if data.ui_users_conflict %}
+          <span class="badge text-bg-danger ms-1">CONFLICT</span>
+          {% endif %}
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="card mb-4">
+  <div class="card-header fw-semibold">Node &amp; Peer PQC mTLS Identity</div>
+  <div class="card-body small">
+    <div class="row g-2">
+      <div class="col-lg-6">
+        <div><strong>Local Node ID:</strong> <code>{{ data.node_id_hex }}</code></div>
+        <div><strong>QUIC Listeners:</strong>
+          {% if data.local_addrs.is_empty() %}
+          <span class="text-body-secondary">-</span>
+          {% else %}
+          {% for addr in data.local_addrs %}<code>{{ addr }}</code> {% endfor %}
+          {% endif %}
+        </div>
+        <div><strong>Local Cert:</strong> <code>{{ data.local_cert_subject }}</code> (expires <code>{{ data.local_cert_expires }}</code>)</div>
+      </div>
+      <div class="col-lg-6">
+        <div><strong>Peer URL:</strong> <code>{% if let Some(u) = data.peer_url %}{{ u }}{% else %}-{% endif %}</code>
+          {% if let Some(ra) = data.remote_addr %}(remote <code>{{ ra }}</code>){% endif %}
+        </div>
+        <div><strong>Peer Node ID:</strong> <code>{% if let Some(id) = data.peer_node_id_hex %}{{ id }}{% else %}-{% endif %}</code></div>
+        <div><strong>Connected Since:</strong> <span class="tabular-nums">{{ data.connected_since_rfc3339 }}</span> | <strong>Last Ping:</strong> <span class="tabular-nums">{{ data.last_ping_rfc3339 }}</span></div>
+        {% if let Some(ps) = data.peer_cert_subject %}
+        <div><strong>Peer Cert:</strong> <code>{{ ps }}</code> (expires <code>{% if let Some(pe) = data.peer_cert_expires %}{{ pe }}{% else %}-{% endif %}</code>)</div>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="card mb-4">
+  <div class="card-header fw-semibold d-flex justify-content-between align-items-center">
+    <span>Per-Repository Replication Cursors &amp; Lag</span>
+    <span class="small text-body-secondary tabular-nums">{{ data.repos.len() }} tracked</span>
+  </div>
+  <div class="table-responsive">
+    <table class="table table-sm table-striped align-middle mb-0 tabular-nums">
+      <thead>
+        <tr>
+          <th>Repository</th>
+          <th>State</th>
+          <th class="text-end">Pulled Seq</th>
+          <th class="text-end">Acked Seq</th>
+          <th class="text-end">Peer Known Seq</th>
+          <th class="text-end">Lag Ops</th>
+          <th class="text-end">Lag Bytes</th>
+          <th>Last Sync</th>
+          <th>Last Reconcile</th>
+          <th class="text-end">Action</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% if data.repos.is_empty() %}
+        <tr><td colspan="10" class="text-body-secondary text-center py-3">No replicated repository cursors recorded yet.</td></tr>
+        {% else %}
+        {% for r in data.repos %}
+        <tr>
+          <td><a href="{{ r.detail_url }}"><code>{{ r.group }}/{{ r.repo }}</code></a></td>
+          <td>
+            {% if r.state == "synced" %}
+            <span class="badge text-bg-success">Synced</span>
+            {% else if r.state == "catching_up" %}
+            <span class="badge text-bg-warning">Catching Up</span>
+            {% else if r.state == "bootstrapping" %}
+            <span class="badge text-bg-info">Bootstrapping</span>
+            {% else %}
+            <span class="badge text-bg-danger">Needs Rebootstrap</span>
+            {% endif %}
+          </td>
+          <td class="text-end">{{ r.peer_pulled_seq }}</td>
+          <td class="text-end">{{ r.peer_acked_seq }}</td>
+          <td class="text-end">{{ r.peer_known_max_local_seq }}</td>
+          <td class="text-end">{{ r.replication_lag_ops }}</td>
+          <td class="text-end">{{ r.replication_lag_human }}</td>
+          <td>{{ r.last_sync_rfc3339 }}</td>
+          <td>{{ r.last_full_reconcile_rfc3339 }}</td>
+          <td class="text-end">
+            <form method="post" action="{{ data.resync_action }}" class="d-inline">
+              <input type="hidden" name="repo" value="{{ r.group }}/{{ r.repo }}">
+              <button type="submit" class="btn btn-sm btn-outline-primary">Resync</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>

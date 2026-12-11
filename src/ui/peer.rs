@@ -1,0 +1,761 @@
+//! Admin UI Tab 6 (`/peer`) — Cluster status, replication lag, SSE updates,
+//! manual resync, break-glass fencing, rebootstrap, and conflict resolution.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use askama::Template;
+use bytes::Bytes;
+use http::header::HeaderMap;
+use http::{Method, Request, Response, StatusCode};
+use serde::{Deserialize, Serialize};
+
+use crate::config::human_bytes;
+use crate::http::handlers::{AppState, MegaBody};
+use crate::http::telemetry::{ListenerPolicy, PeerInfo};
+use crate::peer::PeerConnectionState;
+use crate::peer::replicator::RepoReplicationMetrics;
+use crate::storage::ObjectRepo;
+use crate::storage::peer_state::{PeerRepoCursor, RepoSyncState};
+
+use super::auth::{SessionUser, encode_query_value, is_htmx_request};
+use super::flash::FlashStore;
+use super::handlers::{
+    LayoutData, UiHandlerRef, build_layout, error_response, fmt_unix_or_dash,
+    form_confirm, form_first, json_response, method_not_allowed, parse_form_urlencoded,
+    redirect_see_other, render_template,
+};
+use super::proxy::ProxyMeta;
+use super::sse::stream_html_sse;
+
+pub const CONFIRM_CLEAR_CONFLICT: &str = "CLEAR CONFLICT";
+pub const CONFIRM_BREAK_GLASS: &str = "ENABLE STANDALONE MODE";
+pub const CONFIRM_REBOOTSTRAP: &str = "REBOOTSTRAP FROM PEER";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerRepoLagRow {
+    pub group: String,
+    pub repo: String,
+    pub detail_url: String,
+    pub state: String,
+    pub peer_pulled_seq: u64,
+    pub peer_acked_seq: u64,
+    pub peer_known_max_local_seq: u64,
+    pub replication_lag_ops: u64,
+    pub replication_lag_bytes: u64,
+    pub replication_lag_human: String,
+    pub last_sync_unix: u64,
+    pub last_sync_rfc3339: String,
+    pub last_full_reconcile_unix: u64,
+    pub last_full_reconcile_rfc3339: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerView {
+    pub replication_enabled: bool,
+    pub role: String,
+    pub standalone_mode: bool,
+    pub cluster_epoch: u64,
+    pub peer_epoch: Option<u64>,
+    pub node_id_hex: String,
+    pub peer_node_id_hex: Option<String>,
+    pub peer_url: Option<String>,
+    pub connection_state: String,
+    pub local_addrs: Vec<String>,
+    pub remote_addr: Option<String>,
+    pub local_cert_subject: String,
+    pub local_cert_expires: String,
+    pub peer_cert_subject: Option<String>,
+    pub peer_cert_expires: Option<String>,
+    pub connected_since_rfc3339: String,
+    pub last_ping_rfc3339: String,
+    pub rtt_ms: Option<f64>,
+    pub rtt_human: String,
+    pub remote_free_bytes: Option<u64>,
+    pub remote_free_human: String,
+    pub last_error: Option<String>,
+    pub total_lag_ops: u64,
+    pub total_lag_bytes: u64,
+    pub total_lag_human: String,
+    pub config_epoch: u64,
+    pub peer_config_epoch: Option<u64>,
+    pub config_conflict: bool,
+    pub ui_users_epoch: u64,
+    pub peer_ui_users_epoch: Option<u64>,
+    pub ui_users_conflict: bool,
+    pub active_sync_repos: usize,
+    pub resync_action: String,
+    pub repos: Vec<PeerRepoLagRow>,
+}
+
+#[derive(Template)]
+#[template(path = "peer.html")]
+struct PeerTemplate {
+    layout: LayoutData,
+    data: PeerView,
+}
+
+#[derive(Template)]
+#[template(path = "peer_body.html")]
+struct PeerBodyTemplate {
+    data: PeerView,
+}
+
+fn sync_state_str(st: RepoSyncState) -> &'static str {
+    match st {
+        RepoSyncState::Synced => "synced",
+        RepoSyncState::CatchingUp => "catching_up",
+        RepoSyncState::Bootstrapping => "bootstrapping",
+        RepoSyncState::NeedsRebootstrap => "needs_rebootstrap",
+    }
+}
+
+fn conn_state_str(st: PeerConnectionState) -> &'static str {
+    match st {
+        PeerConnectionState::Disconnected => "disconnected",
+        PeerConnectionState::Connected => "connected",
+        PeerConnectionState::NeedsRebootstrap => "needs_rebootstrap",
+    }
+}
+
+pub fn build_peer_view(state: &AppState, proxy: &ProxyMeta) -> PeerView {
+    let resync_action = proxy.prefixed("/peer/resync");
+    let Some(ref repl) = state.peer_replicator else {
+        return PeerView {
+            replication_enabled: false,
+            role: "standalone".to_string(),
+            standalone_mode: true,
+            cluster_epoch: 0,
+            peer_epoch: None,
+            node_id_hex: "-".to_string(),
+            peer_node_id_hex: None,
+            peer_url: None,
+            connection_state: "disabled".to_string(),
+            local_addrs: Vec::new(),
+            remote_addr: None,
+            local_cert_subject: "-".to_string(),
+            local_cert_expires: "-".to_string(),
+            peer_cert_subject: None,
+            peer_cert_expires: None,
+            connected_since_rfc3339: "-".to_string(),
+            last_ping_rfc3339: "-".to_string(),
+            rtt_ms: None,
+            rtt_human: "-".to_string(),
+            remote_free_bytes: None,
+            remote_free_human: "-".to_string(),
+            last_error: None,
+            total_lag_ops: 0,
+            total_lag_bytes: 0,
+            total_lag_human: human_bytes(0),
+            config_epoch: 0,
+            peer_config_epoch: None,
+            config_conflict: false,
+            ui_users_epoch: 0,
+            peer_ui_users_epoch: None,
+            ui_users_conflict: false,
+            active_sync_repos: 0,
+            resync_action,
+            repos: Vec::new(),
+        };
+    };
+
+    let meta = repl.peer_state().meta();
+    let transport = repl.transport();
+    let link_opt = transport.as_ref().map(|t| t.status());
+    let active_sync_repos = transport
+        .as_ref()
+        .map(|t| t.active_sync_repos_counter().load(Ordering::Relaxed))
+        .unwrap_or(0);
+
+    let cursors = repl.peer_state().list_cursors().unwrap_or_default();
+    let metrics = repl.metrics_snapshot();
+
+    let mut merged: BTreeMap<(String, String), (Option<PeerRepoCursor>, Option<RepoReplicationMetrics>)> =
+        BTreeMap::new();
+    for (g, r, c) in cursors {
+        merged.entry((g, r)).or_default().0 = Some(c);
+    }
+    for m in metrics.repos {
+        let key = (m.group.clone(), m.repo.clone());
+        merged.entry(key).or_default().1 = Some(m);
+    }
+
+    let mut total_lag_ops = 0u64;
+    let mut total_lag_bytes = 0u64;
+    let mut repos = Vec::with_capacity(merged.len());
+    for ((group, repo), (cur_opt, met_opt)) in merged {
+        let pulled = met_opt
+            .as_ref()
+            .map(|m| m.peer_pulled_seq)
+            .or_else(|| cur_opt.as_ref().map(|c| c.peer_pulled_seq))
+            .unwrap_or(0);
+        let acked = met_opt
+            .as_ref()
+            .map(|m| m.peer_acked_seq)
+            .or_else(|| cur_opt.as_ref().map(|c| c.peer_acked_seq))
+            .unwrap_or(0);
+        let known_max = met_opt
+            .as_ref()
+            .map(|m| m.peer_known_max_local_seq)
+            .unwrap_or(pulled);
+        let lag_ops = met_opt.as_ref().map(|m| m.lag_seqs).unwrap_or(0);
+        let lag_bytes = met_opt.as_ref().map(|m| m.unsynced_bytes).unwrap_or(0);
+        let st = met_opt
+            .as_ref()
+            .map(|m| m.state)
+            .or_else(|| cur_opt.as_ref().map(|c| c.state))
+            .unwrap_or(RepoSyncState::Synced);
+        let last_sync = cur_opt.as_ref().map(|c| c.last_sync_unix).unwrap_or(0);
+        let last_reconcile = cur_opt
+            .as_ref()
+            .map(|c| c.last_full_reconcile_unix)
+            .unwrap_or(0);
+
+        total_lag_ops = total_lag_ops.saturating_add(lag_ops);
+        total_lag_bytes = total_lag_bytes.saturating_add(lag_bytes);
+        repos.push(PeerRepoLagRow {
+            detail_url: proxy.prefixed(&format!(
+                "/groups/{}/repos/{}",
+                encode_query_value(&group),
+                encode_query_value(&repo)
+            )),
+            group,
+            repo,
+            state: sync_state_str(st).to_string(),
+            peer_pulled_seq: pulled,
+            peer_acked_seq: acked,
+            peer_known_max_local_seq: known_max,
+            replication_lag_ops: lag_ops,
+            replication_lag_bytes: lag_bytes,
+            replication_lag_human: human_bytes(lag_bytes),
+            last_sync_unix: last_sync,
+            last_sync_rfc3339: fmt_unix_or_dash(last_sync),
+            last_full_reconcile_unix: last_reconcile,
+            last_full_reconcile_rfc3339: fmt_unix_or_dash(last_reconcile),
+        });
+    }
+
+    let role = if meta.standalone_mode {
+        "standalone"
+    } else {
+        "peer"
+    };
+
+    if let Some(link) = link_opt {
+        PeerView {
+            replication_enabled: true,
+            role: role.to_string(),
+            standalone_mode: meta.standalone_mode,
+            cluster_epoch: meta.cluster_epoch,
+            peer_epoch: link.peer_cluster_epoch,
+            node_id_hex: link.node_id_hex,
+            peer_node_id_hex: link.peer_node_id_hex,
+            peer_url: link.configured_endpoint,
+            connection_state: conn_state_str(link.state).to_string(),
+            local_addrs: link.local_addrs,
+            remote_addr: link.remote_addr,
+            local_cert_subject: link.local_cert.subject,
+            local_cert_expires: link.local_cert.not_after_rfc3339,
+            peer_cert_subject: link.peer_cert.as_ref().map(|c| c.subject.clone()),
+            peer_cert_expires: link
+                .peer_cert
+                .as_ref()
+                .map(|c| c.not_after_rfc3339.clone()),
+            connected_since_rfc3339: fmt_unix_or_dash(link.connected_since_unix.unwrap_or(0)),
+            last_ping_rfc3339: fmt_unix_or_dash(link.last_ping_unix.unwrap_or(0)),
+            rtt_ms: link.rtt_ms,
+            rtt_human: link
+                .rtt_ms
+                .map(|v| format!("{v:.1} ms"))
+                .unwrap_or_else(|| "-".to_string()),
+            remote_free_bytes: link.remote_free_bytes,
+            remote_free_human: link
+                .remote_free_bytes
+                .map(human_bytes)
+                .unwrap_or_else(|| "-".to_string()),
+            last_error: link.last_error,
+            total_lag_ops,
+            total_lag_bytes,
+            total_lag_human: human_bytes(total_lag_bytes),
+            config_epoch: meta.config_version,
+            peer_config_epoch: link.peer_config_meta.map(|m| m.version),
+            config_conflict: meta.config_conflict,
+            ui_users_epoch: meta.ui_users_version,
+            peer_ui_users_epoch: link.peer_ui_users_meta.map(|m| m.version),
+            ui_users_conflict: meta.ui_users_conflict,
+            active_sync_repos,
+            resync_action,
+            repos,
+        }
+    } else {
+        PeerView {
+            replication_enabled: true,
+            role: role.to_string(),
+            standalone_mode: meta.standalone_mode,
+            cluster_epoch: meta.cluster_epoch,
+            peer_epoch: None,
+            node_id_hex: hex::encode(meta.node_id),
+            peer_node_id_hex: None,
+            peer_url: None,
+            connection_state: "disconnected".to_string(),
+            local_addrs: Vec::new(),
+            remote_addr: None,
+            local_cert_subject: "-".to_string(),
+            local_cert_expires: "-".to_string(),
+            peer_cert_subject: None,
+            peer_cert_expires: None,
+            connected_since_rfc3339: "-".to_string(),
+            last_ping_rfc3339: "-".to_string(),
+            rtt_ms: None,
+            rtt_human: "-".to_string(),
+            remote_free_bytes: None,
+            remote_free_human: "-".to_string(),
+            last_error: None,
+            total_lag_ops,
+            total_lag_bytes,
+            total_lag_human: human_bytes(total_lag_bytes),
+            config_epoch: meta.config_version,
+            peer_config_epoch: None,
+            config_conflict: meta.config_conflict,
+            ui_users_epoch: meta.ui_users_version,
+            peer_ui_users_epoch: None,
+            ui_users_conflict: meta.ui_users_conflict,
+            active_sync_repos,
+            resync_action,
+            repos,
+        }
+    }
+}
+
+fn redirect_peer_with_flash(proxy: &ProxyMeta, level: &str, msg: &str) -> Response<MegaBody> {
+    let mut resp = redirect_see_other(&proxy.prefixed("/peer"));
+    FlashStore::set(resp.headers_mut(), proxy, level, msg);
+    resp
+}
+
+impl UiHandlerRef {
+    pub(super) async fn handle_peer(
+        &self,
+        state: &Arc<AppState>,
+        method: &Method,
+        req_headers: &HeaderMap,
+        is_json: bool,
+        proxy: &ProxyMeta,
+        session: &SessionUser,
+    ) -> Response<MegaBody> {
+        if *method != Method::GET && *method != Method::HEAD {
+            return method_not_allowed("GET, HEAD");
+        }
+        let data = build_peer_view(state, proxy);
+        if is_json {
+            return json_response(method, StatusCode::OK, &data);
+        }
+        if is_htmx_request(req_headers) {
+            return render_template(method, StatusCode::OK, PeerBodyTemplate { data });
+        }
+        let mut layout = build_layout(
+            proxy,
+            session,
+            "Peer Replication",
+            "peer",
+            Some(proxy.prefixed("/peer")),
+            "#peer-live-body",
+            true,
+        );
+        let mut temp_resp = Response::new(MegaBody::empty());
+        layout.flash = FlashStore::pop(req_headers, temp_resp.headers_mut(), proxy);
+        let mut resp = render_template(
+            method,
+            StatusCode::OK,
+            PeerTemplate { layout, data },
+        );
+        resp.headers_mut().extend(temp_resp.headers().clone());
+        resp
+    }
+
+    pub(super) async fn handle_peer_events(
+        &self,
+        state: &Arc<AppState>,
+        method: &Method,
+        proxy: &ProxyMeta,
+        peer: PeerInfo,
+        policy: ListenerPolicy,
+        req_id: &str,
+    ) -> Response<MegaBody> {
+        let guard = state
+            .http_telemetry
+            .begin_sse_stream("/peer/events", peer, policy, req_id);
+        let st = Arc::clone(state);
+        let px = proxy.clone();
+        stream_html_sse(
+            method,
+            self.sse_timings,
+            vec![Arc::clone(&self.ui_notify)],
+            state.shutdown_rx.clone(),
+            Some(guard),
+            move || {
+                let st = Arc::clone(&st);
+                let px = px.clone();
+                async move {
+                    let data = build_peer_view(&st, &px);
+                    PeerBodyTemplate { data }
+                        .render()
+                        .map_err(|e| format!("render peer body: {e}"))
+                }
+            },
+        )
+    }
+
+    pub(super) async fn handle_peer_resync(
+        &self,
+        state: &Arc<AppState>,
+        req: &Request<Bytes>,
+        method: &Method,
+        is_json: bool,
+        proxy: &ProxyMeta,
+        session: &SessionUser,
+    ) -> Response<MegaBody> {
+        if *method != Method::POST {
+            return method_not_allowed("POST");
+        }
+        let Some(ref repl) = state.peer_replicator else {
+            if is_json {
+                return error_response(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    true,
+                    "peer replication is not enabled",
+                );
+            }
+            return redirect_peer_with_flash(
+                proxy,
+                "danger",
+                "Peer replication is not enabled on this node.",
+            );
+        };
+
+        let form = parse_form_urlencoded(req.body());
+        let repo_spec = form_first(&form, "repo").unwrap_or("").trim();
+        let target_repo = if repo_spec.is_empty() {
+            None
+        } else {
+            let Some((g, r)) = repo_spec.split_once('/') else {
+                return error_response(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    is_json,
+                    "invalid repo target: expected GROUP/REPO",
+                );
+            };
+            if g.is_empty()
+                || r.is_empty()
+                || r.contains('/')
+                || crate::storage::validate_repo_or_group_name(g).is_err()
+                || crate::storage::validate_repo_or_group_name(r).is_err()
+            {
+                return error_response(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    is_json,
+                    "invalid repo target: expected GROUP/REPO",
+                );
+            }
+            Some(ObjectRepo {
+                group: g.to_string(),
+                repo: r.to_string(),
+            })
+        };
+
+        tracing::warn!(
+            actor = %session.username,
+            client_ip = %proxy.client_ip,
+            action = "peer_resync",
+            target = ?target_repo.as_ref().map(|r| r.to_string()),
+            "Admin UI triggered manual peer resync"
+        );
+
+        let report = match target_repo {
+            Some(rk) => repl
+                .bootstrap_repo(&rk, false)
+                .await
+                .map_err(|e| e.to_string()),
+            None => repl.reconcile_all_now().await,
+        };
+        match report {
+            Ok(rep) => {
+                self.notify_ui();
+                if is_json {
+                    return json_response(method, StatusCode::OK, &rep);
+                }
+                redirect_peer_with_flash(
+                    proxy,
+                    "success",
+                    &format!(
+                        "Peer resync completed ({} checked, {} bootstrapped, {} blobs / {}).",
+                        rep.repos_checked,
+                        rep.repos_bootstrapped,
+                        rep.blobs_fetched,
+                        human_bytes(rep.bytes_fetched),
+                    ),
+                )
+            }
+            Err(e) => {
+                if is_json {
+                    error_response(method, StatusCode::BAD_GATEWAY, true, &e)
+                } else {
+                    redirect_peer_with_flash(proxy, "danger", &format!("Peer resync failed: {e}"))
+                }
+            }
+        }
+    }
+
+    pub(super) async fn handle_peer_break_glass(
+        &self,
+        state: &Arc<AppState>,
+        req: &Request<Bytes>,
+        method: &Method,
+        is_json: bool,
+        proxy: &ProxyMeta,
+        session: &SessionUser,
+    ) -> Response<MegaBody> {
+        if *method != Method::POST {
+            return method_not_allowed("POST");
+        }
+        let form = parse_form_urlencoded(req.body());
+        let confirm = form_confirm(&form);
+        if confirm != CONFIRM_BREAK_GLASS {
+            return error_response(
+                method,
+                StatusCode::BAD_REQUEST,
+                is_json,
+                &format!("typed confirmation mismatch: expected {CONFIRM_BREAK_GLASS:?}"),
+            );
+        }
+        let Some(ref repl) = state.peer_replicator else {
+            if is_json {
+                return error_response(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    true,
+                    "peer replication is not enabled",
+                );
+            }
+            return redirect_peer_with_flash(
+                proxy,
+                "danger",
+                "Peer replication is not enabled on this node.",
+            );
+        };
+
+        tracing::warn!(
+            actor = %session.username,
+            client_ip = %proxy.client_ip,
+            action = "peer_break_glass",
+            "Admin UI enabled break-glass standalone mode"
+        );
+
+        match repl.enable_break_glass_standalone().await {
+            Ok(meta) => {
+                self.notify_ui();
+                if is_json {
+                    return json_response(
+                        method,
+                        StatusCode::OK,
+                        &serde_json::json!({
+                            "ok": true,
+                            "cluster_epoch": meta.cluster_epoch,
+                            "standalone_mode": meta.standalone_mode,
+                        }),
+                    );
+                }
+                redirect_peer_with_flash(
+                    proxy,
+                    "warning",
+                    &format!(
+                        "Break-glass standalone mode enabled (cluster_epoch={}).",
+                        meta.cluster_epoch
+                    ),
+                )
+            }
+            Err(e) => error_response(
+                method,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                is_json,
+                &e.to_string(),
+            ),
+        }
+    }
+
+    pub(super) async fn handle_peer_rebootstrap(
+        &self,
+        state: &Arc<AppState>,
+        req: &Request<Bytes>,
+        method: &Method,
+        is_json: bool,
+        proxy: &ProxyMeta,
+        session: &SessionUser,
+    ) -> Response<MegaBody> {
+        if *method != Method::POST {
+            return method_not_allowed("POST");
+        }
+        let form = parse_form_urlencoded(req.body());
+        let confirm = form_confirm(&form);
+        if confirm != CONFIRM_REBOOTSTRAP {
+            return error_response(
+                method,
+                StatusCode::BAD_REQUEST,
+                is_json,
+                &format!("typed confirmation mismatch: expected {CONFIRM_REBOOTSTRAP:?}"),
+            );
+        }
+        let epoch = match form_first(&form, "epoch").map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(raw) => match raw.parse::<u64>() {
+                Ok(v) if v > 0 => Some(v),
+                _ => {
+                    return error_response(
+                        method,
+                        StatusCode::BAD_REQUEST,
+                        is_json,
+                        "invalid epoch: expected a positive integer",
+                    );
+                }
+            },
+        };
+        let Some(ref repl) = state.peer_replicator else {
+            if is_json {
+                return error_response(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    true,
+                    "peer replication is not enabled",
+                );
+            }
+            return redirect_peer_with_flash(
+                proxy,
+                "danger",
+                "Peer replication is not enabled on this node.",
+            );
+        };
+
+        tracing::warn!(
+            actor = %session.username,
+            client_ip = %proxy.client_ip,
+            action = "peer_rebootstrap",
+            target_epoch = ?epoch,
+            "Admin UI triggered peer rebootstrap"
+        );
+
+        match repl.rebootstrap_from_peer(epoch).await {
+            Ok(rep) => {
+                self.notify_ui();
+                if is_json {
+                    return json_response(method, StatusCode::OK, &rep);
+                }
+                redirect_peer_with_flash(
+                    proxy,
+                    "success",
+                    &format!(
+                        "Rebootstrap complete ({} repos bootstrapped, {} blobs / {}).",
+                        rep.repos_bootstrapped,
+                        rep.blobs_fetched,
+                        human_bytes(rep.bytes_fetched),
+                    ),
+                )
+            }
+            Err(e) => {
+                if is_json {
+                    error_response(method, StatusCode::BAD_GATEWAY, true, &e)
+                } else {
+                    redirect_peer_with_flash(proxy, "danger", &format!("Rebootstrap failed: {e}"))
+                }
+            }
+        }
+    }
+
+    pub(super) async fn handle_peer_conflicts_clear(
+        &self,
+        state: &Arc<AppState>,
+        req: &Request<Bytes>,
+        method: &Method,
+        is_json: bool,
+        proxy: &ProxyMeta,
+        session: &SessionUser,
+    ) -> Response<MegaBody> {
+        if *method != Method::POST {
+            return method_not_allowed("POST");
+        }
+        let form = parse_form_urlencoded(req.body());
+        let target = form_first(&form, "target").unwrap_or("").trim();
+        if target != "config" && target != "ui_users" {
+            return error_response(
+                method,
+                StatusCode::BAD_REQUEST,
+                is_json,
+                "invalid target: expected \"config\" or \"ui_users\"",
+            );
+        }
+        let confirm = form_confirm(&form);
+        if confirm != CONFIRM_CLEAR_CONFLICT {
+            return error_response(
+                method,
+                StatusCode::BAD_REQUEST,
+                is_json,
+                &format!("typed confirmation mismatch: expected {CONFIRM_CLEAR_CONFLICT:?}"),
+            );
+        }
+        let Some(ref repl) = state.peer_replicator else {
+            if is_json {
+                return error_response(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    true,
+                    "peer replication is not enabled",
+                );
+            }
+            return redirect_peer_with_flash(
+                proxy,
+                "danger",
+                "Peer replication is not enabled on this node.",
+            );
+        };
+
+        tracing::warn!(
+            actor = %session.username,
+            client_ip = %proxy.client_ip,
+            action = "peer_clear_conflict",
+            target = target,
+            "Admin UI cleared replication config conflict flag"
+        );
+
+        match repl.peer_state().clear_config_conflict(target == "ui_users") {
+            Ok(meta) => {
+                self.notify_ui();
+                if is_json {
+                    return json_response(
+                        method,
+                        StatusCode::OK,
+                        &serde_json::json!({
+                            "ok": true,
+                            "target": target,
+                            "config_conflict": meta.config_conflict,
+                            "ui_users_conflict": meta.ui_users_conflict,
+                        }),
+                    );
+                }
+                redirect_peer_with_flash(
+                    proxy,
+                    "success",
+                    &format!("Cleared replication conflict flag for {target}."),
+                )
+            }
+            Err(e) => error_response(
+                method,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                is_json,
+                &e.to_string(),
+            ),
+        }
+    }
+}

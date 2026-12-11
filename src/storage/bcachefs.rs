@@ -2314,7 +2314,7 @@ fn clone_directory_tree_into(src_root: &Path, dst_root: &Path) -> io::Result<(u6
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use std::time::Duration;
@@ -2334,7 +2334,7 @@ mod tests {
     use crate::storage::peer_state::PeerStateStore;
     use crate::storage::{ObjectId, ObjectKind};
 
-    struct MockBcachefsBackend {
+    pub(crate) struct MockBcachefsBackend {
         is_bch: bool,
         free_now: Option<u64>,
         ioctl_calls: AtomicU64,
@@ -2348,7 +2348,7 @@ mod tests {
     }
 
     impl MockBcachefsBackend {
-        fn new(is_bch: bool, free_now: Option<u64>) -> Arc<Self> {
+        pub(crate) fn new(is_bch: bool, free_now: Option<u64>) -> Arc<Self> {
             Arc::new(Self {
                 is_bch,
                 free_now,
@@ -2363,11 +2363,11 @@ mod tests {
             })
         }
 
-        fn ioctl_count(&self) -> u64 {
+        pub(crate) fn ioctl_count(&self) -> u64 {
             self.ioctl_calls.load(Ordering::Acquire)
         }
 
-        fn set_fixed_leaf_sectors(&self, sectors: Option<u64>) {
+        pub(crate) fn set_fixed_leaf_sectors(&self, sectors: Option<u64>) {
             *self.fixed_leaf_sectors.lock() = sectors;
         }
     }

@@ -1,4 +1,4 @@
-//! Embedded 5-tab Troubleshooting & Admin Web UI (`megarest::ui`).
+//! Embedded 6-tab Troubleshooting & Admin Web UI (`megarest::ui`).
 
 pub mod assets;
 pub mod auth;
@@ -6,6 +6,8 @@ pub mod csrf;
 pub mod flash;
 pub mod handlers;
 pub mod limiter;
+pub mod manage;
+pub mod peer;
 pub mod proxy;
 pub mod sse;
 pub mod users;

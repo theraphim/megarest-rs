@@ -1,9 +1,11 @@
-//! CLI subcommand implementations (`hash`, `migrate-config`, `config`, `copy`, `reindex`, `verify`).
+//! CLI subcommand implementations (`hash`, `migrate-config`, `config`, `ui-user`, `snapshot`, `copy`, `reindex`, `verify`, `peer`).
 
 pub mod cfgtool;
 pub mod copy;
 pub mod hash;
 pub mod peer;
+pub mod snapshot;
+pub mod ui_user;
 
 #[cfg(test)]
 mod tests;

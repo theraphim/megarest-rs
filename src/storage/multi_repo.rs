@@ -1181,11 +1181,17 @@ impl StorageManager {
                 let c = child.clone();
                 let s = Arc::clone(&sem);
                 handles.push(tokio::spawn(async move {
-                    let Ok(_permit) = s.acquire_owned().await else {
-                        return;
+                    let permit = tokio::select! {
+                        _ = c.cancelled() => return,
+                        res = s.acquire_owned() => match res {
+                            Ok(p) => p,
+                            Err(_) => return,
+                        },
                     };
-                    if !c.is_cancelled() {
-                        let _ = client.warm_group_stats(c).await;
+                    let _permit = permit;
+                    tokio::select! {
+                        _ = c.cancelled() => {}
+                        _ = client.warm_group_stats(c.clone()) => {}
                     }
                 }));
             }

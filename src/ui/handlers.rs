@@ -112,17 +112,17 @@ impl UiRouter for UiHandler {
 }
 
 #[derive(Clone)]
-struct UiHandlerRef {
-    users: Arc<UiUsersStore>,
-    auth: Arc<UiAuthManager>,
-    ui_notify: Arc<Notify>,
-    sse_timings: SseTimings,
+pub(super) struct UiHandlerRef {
+    pub(super) users: Arc<UiUsersStore>,
+    pub(super) auth: Arc<UiAuthManager>,
+    pub(super) ui_notify: Arc<Notify>,
+    pub(super) sse_timings: SseTimings,
     compact_jobs: Arc<Mutex<HashMap<ObjectRepo, JobProgressState>>>,
     verify_jobs: Arc<Mutex<HashMap<ObjectRepo, JobProgressState>>>,
 }
 
 impl UiHandlerRef {
-    fn notify_ui(&self) {
+    pub(super) fn notify_ui(&self) {
         self.ui_notify.notify_waiters();
     }
 
@@ -246,6 +246,11 @@ impl UiHandlerRef {
                 .handle_groups(state, method, req.headers(), is_json, proxy, session)
                 .await;
         }
+        if path == "/groups/create" {
+            return self
+                .handle_group_create(state, req, method, is_json, proxy, session)
+                .await;
+        }
         if let Some(rest) = path.strip_prefix("/groups/") {
             return self
                 .dispatch_groups(
@@ -296,6 +301,103 @@ impl UiHandlerRef {
         if path == "/tools/s3/rescan" {
             return self
                 .handle_tools_s3_rescan(state, method, proxy, session)
+                .await;
+        }
+        if path == "/tools/users/add" {
+            return self
+                .handle_tools_user_add(state, req, method, is_json, proxy, session)
+                .await;
+        }
+        if path == "/tools/users/passwd" {
+            return self
+                .handle_tools_user_passwd(state, req, method, is_json, proxy, session)
+                .await;
+        }
+        if path == "/tools/users/remove" {
+            return self
+                .handle_tools_user_remove(state, req, method, is_json, proxy, session)
+                .await;
+        }
+        if path == "/tools/portal/users/add" {
+            return self
+                .handle_tools_portal_user_add(state, req, method, is_json, proxy, session)
+                .await;
+        }
+        if path == "/tools/portal/users/update" {
+            return self
+                .handle_tools_portal_user_update(state, req, method, is_json, proxy, session)
+                .await;
+        }
+        if path == "/tools/portal/users/remove" {
+            return self
+                .handle_tools_portal_user_remove(state, req, method, is_json, proxy, session)
+                .await;
+        }
+        if path == "/tools/portal/invites/add" {
+            return self
+                .handle_tools_portal_invite_add(state, req, method, is_json, proxy, session)
+                .await;
+        }
+        if path == "/tools/portal/invites/revoke" {
+            return self
+                .handle_tools_portal_invite_revoke(state, req, method, is_json, proxy, session)
+                .await;
+        }
+        if path == "/tools/portal/providers/add" {
+            return self
+                .handle_tools_portal_provider_add(state, req, method, is_json, proxy, session)
+                .await;
+        }
+        if path == "/tools/portal/providers/remove" {
+            return self
+                .handle_tools_portal_provider_remove(state, req, method, is_json, proxy, session)
+                .await;
+        }
+        if path == "/tools/ui-users/add" {
+            return self
+                .handle_tools_ui_user_add(state, req, method, is_json, proxy, session)
+                .await;
+        }
+        if path == "/tools/ui-users/passwd" {
+            return self
+                .handle_tools_ui_user_passwd(state, req, method, is_json, proxy, session)
+                .await;
+        }
+        if path == "/tools/ui-users/remove" {
+            return self
+                .handle_tools_ui_user_remove(state, req, method, is_json, proxy, session)
+                .await;
+        }
+
+        // Tab 6: Peer Replication
+        if path == "/peer" {
+            return self
+                .handle_peer(state, method, req.headers(), is_json, proxy, session)
+                .await;
+        }
+        if path == "/peer/events" {
+            return self
+                .handle_peer_events(state, method, proxy, peer, policy, req_id)
+                .await;
+        }
+        if path == "/peer/resync" {
+            return self
+                .handle_peer_resync(state, req, method, is_json, proxy, session)
+                .await;
+        }
+        if path == "/peer/break-glass" {
+            return self
+                .handle_peer_break_glass(state, req, method, is_json, proxy, session)
+                .await;
+        }
+        if path == "/peer/rebootstrap" {
+            return self
+                .handle_peer_rebootstrap(state, req, method, is_json, proxy, session)
+                .await;
+        }
+        if path == "/peer/conflicts/clear" {
+            return self
+                .handle_peer_conflicts_clear(state, req, method, is_json, proxy, session)
                 .await;
         }
 
@@ -795,15 +897,20 @@ impl UiHandlerRef {
         if is_json {
             return json_response(method, StatusCode::OK, &groups);
         }
+        let policies = super::manage::build_groups_policy_view(state, proxy);
+        let mut layout = build_layout(proxy, session, "Groups", "groups", None, "", false);
+        let mut temp_resp = Response::new(MegaBody::empty());
+        layout.flash = FlashStore::pop(req_headers, temp_resp.headers_mut(), proxy);
         let mut resp = render_template(
             method,
             StatusCode::OK,
             GroupsTemplate {
-                layout: build_layout(proxy, session, "Groups", "groups", None, "", false),
+                layout,
                 groups,
+                policies,
             },
         );
-        let _ = FlashStore::pop(req_headers, resp.headers_mut(), proxy);
+        resp.headers_mut().extend(temp_resp.headers().clone());
         resp
     }
 
@@ -839,6 +946,104 @@ impl UiHandlerRef {
             return self
                 .handle_group_events(state, method, group, proxy, peer, policy, req_id)
                 .await;
+        }
+        if second == Some("settings") && segs.next().is_none() {
+            return self
+                .handle_group_settings(state, req, method, group, is_json, proxy, session)
+                .await;
+        }
+        if second == Some("delete") && segs.next().is_none() {
+            return self
+                .handle_group_delete(state, req, method, group, is_json, proxy, session)
+                .await;
+        }
+        if second == Some("users") {
+            let third = segs.next();
+            if segs.next().is_none() {
+                match third {
+                    Some("add") => {
+                        return self
+                            .handle_group_user_add(state, req, method, group, is_json, proxy, session)
+                            .await;
+                    }
+                    Some("passwd") => {
+                        return self
+                            .handle_group_user_passwd(
+                                state, req, method, group, is_json, proxy, session,
+                            )
+                            .await;
+                    }
+                    Some("remove") => {
+                        return self
+                            .handle_group_user_remove(
+                                state, req, method, group, is_json, proxy, session,
+                            )
+                            .await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if second == Some("tokens") {
+            let third = segs.next();
+            if segs.next().is_none() {
+                match third {
+                    Some("add") => {
+                        return self
+                            .handle_group_token_add(
+                                state, req, method, group, is_json, proxy, session,
+                            )
+                            .await;
+                    }
+                    Some("revoke") => {
+                        return self
+                            .handle_group_token_revoke(
+                                state, req, method, group, is_json, proxy, session,
+                            )
+                            .await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if second == Some("snapshots") {
+            let third = segs.next();
+            if (third.is_none() || third == Some("")) && segs.next().is_none() {
+                return self
+                    .handle_group_snapshots(state, method, group, is_json, proxy)
+                    .await;
+            }
+            if segs.next().is_none() {
+                match third {
+                    Some("init") => {
+                        return self
+                            .handle_group_snapshot_init(state, method, group, is_json, proxy, session)
+                            .await;
+                    }
+                    Some("create") => {
+                        return self
+                            .handle_group_snapshot_create(
+                                state, method, group, is_json, proxy, session,
+                            )
+                            .await;
+                    }
+                    Some("restore") => {
+                        return self
+                            .handle_group_snapshot_restore(
+                                state, req, method, group, is_json, proxy, session,
+                            )
+                            .await;
+                    }
+                    Some("delete") => {
+                        return self
+                            .handle_group_snapshot_delete(
+                                state, req, method, group, is_json, proxy, session,
+                            )
+                            .await;
+                    }
+                    _ => {}
+                }
+            }
         }
         if second == Some("repos") {
             let Some(repo) = segs.next().filter(|s| !s.is_empty()) else {
@@ -915,7 +1120,7 @@ impl UiHandlerRef {
         error_response(method, StatusCode::NOT_FOUND, is_json, "not found")
     }
 
-    async fn resolve_group_kind(&self, state: &Arc<AppState>, group: &str) -> Option<(bool, u64)> {
+    pub(super) async fn resolve_group_kind(&self, state: &Arc<AppState>, group: &str) -> Option<(bool, u64)> {
         let auth_snap = state.auth.snapshot();
         if let Some(g) = auth_snap.groups.get(group) {
             return match &g.backend {
@@ -1001,7 +1206,7 @@ impl UiHandlerRef {
         if *method != Method::GET && *method != Method::HEAD {
             return method_not_allowed("GET, HEAD");
         }
-        let Some((is_s3, _)) = self.resolve_group_kind(state, group).await else {
+        let Some((is_s3, pack_target)) = self.resolve_group_kind(state, group).await else {
             return error_response(method, StatusCode::NOT_FOUND, is_json, "group not found");
         };
         let repos = self.build_group_body(state, group, is_s3, proxy).await;
@@ -1023,6 +1228,15 @@ impl UiHandlerRef {
         let mut resp = if super::auth::is_htmx_request(req_headers) {
             render_template(method, StatusCode::OK, GroupBodyTemplate { repos })
         } else {
+            let repo_names: Vec<String> = repos.iter().map(|r| r.repo.clone()).collect();
+            let manage = super::manage::build_group_manage_view(
+                state,
+                group,
+                is_s3,
+                pack_target,
+                &repo_names,
+            )
+            .await;
             render_template(
                 method,
                 StatusCode::OK,
@@ -1033,6 +1247,7 @@ impl UiHandlerRef {
                     json_url: proxy.prefixed(&format!("/groups/{group}?format=json")),
                     events_url: proxy.prefixed(&format!("/groups/{group}/events")),
                     repos,
+                    manage,
                 },
             )
         };
@@ -2371,13 +2586,19 @@ impl UiHandlerRef {
         let ui_users_count = ui_users.len();
         let cache = state.storage.cache().detailed_stats();
         let s3_groups_count = state.storage.s3_groups_snapshot().len();
+        let manage = super::manage::build_tools_manage_view(state);
 
         if is_json {
             let payload = serde_json::json!({
                 "config": state.redacted_config.as_deref(),
+                "config_backend": manage.config_backend,
                 "reload": reload,
                 "ui_users_count": ui_users_count,
                 "ui_users": ui_users,
+                "global_users": manage.global_users,
+                "portal_users": manage.portal_users,
+                "portal_invites": manage.portal_invites,
+                "portal_providers": manage.portal_providers,
                 "ephemeral_session_secret": self.auth.ephemeral_secret(),
                 "cache": cache,
                 "s3_groups_count": s3_groups_count,
@@ -2400,6 +2621,7 @@ impl UiHandlerRef {
                 ephemeral_session_secret: self.auth.ephemeral_secret(),
                 cache,
                 s3_groups_count,
+                manage,
             },
         );
         resp.headers_mut().extend(temp_resp.headers().clone());
@@ -2525,7 +2747,7 @@ impl LayoutData {
     }
 }
 
-fn build_layout(
+pub(super) fn build_layout(
     proxy: &ProxyMeta,
     session: &SessionUser,
     title: &str,
@@ -2638,6 +2860,7 @@ struct GroupSummaryView {
 struct GroupsTemplate {
     layout: LayoutData,
     groups: Vec<GroupSummaryView>,
+    policies: Vec<super::manage::GroupPolicyRowView>,
 }
 
 #[derive(Serialize)]
@@ -2673,6 +2896,7 @@ struct GroupDetailTemplate {
     json_url: String,
     events_url: String,
     repos: Vec<RepoRowView>,
+    manage: super::manage::GroupManageView,
 }
 
 #[derive(Template)]
@@ -2848,6 +3072,7 @@ struct ToolsTemplate {
     ephemeral_session_secret: bool,
     cache: CacheDetailedStats,
     s3_groups_count: usize,
+    manage: super::manage::ToolsManageView,
 }
 
 // =============================================================================
@@ -2887,7 +3112,7 @@ fn render_login_page(
     resp
 }
 
-fn render_template<T: Template>(
+pub(super) fn render_template<T: Template>(
     method: &Method,
     status: StatusCode,
     tmpl: T,
@@ -2918,7 +3143,7 @@ fn render_template<T: Template>(
     }
 }
 
-fn json_response<T: Serialize>(
+pub(super) fn json_response<T: Serialize>(
     method: &Method,
     status: StatusCode,
     val: &T,
@@ -2942,7 +3167,7 @@ fn json_response<T: Serialize>(
     }
 }
 
-fn error_response(
+pub(super) fn error_response(
     method: &Method,
     status: StatusCode,
     is_json: bool,
@@ -2970,7 +3195,7 @@ fn error_response(
         .unwrap()
 }
 
-fn redirect_see_other(location: &str) -> Response<MegaBody> {
+pub(super) fn redirect_see_other(location: &str) -> Response<MegaBody> {
     Response::builder()
         .status(StatusCode::SEE_OTHER)
         .header(LOCATION, location)
@@ -2979,7 +3204,7 @@ fn redirect_see_other(location: &str) -> Response<MegaBody> {
         .unwrap()
 }
 
-fn method_not_allowed(allowed: &'static str) -> Response<MegaBody> {
+pub(super) fn method_not_allowed(allowed: &'static str) -> Response<MegaBody> {
     Response::builder()
         .status(StatusCode::METHOD_NOT_ALLOWED)
         .header(ALLOW, allowed)
@@ -3014,7 +3239,7 @@ fn parse_vol_id(s: &str) -> Option<u64> {
     }
 }
 
-fn fmt_unix_or_dash(ts_secs: u64) -> String {
+pub(super) fn fmt_unix_or_dash(ts_secs: u64) -> String {
     if ts_secs == 0 {
         "-".to_string()
     } else {
@@ -3022,25 +3247,13 @@ fn fmt_unix_or_dash(ts_secs: u64) -> String {
     }
 }
 
-fn human_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let mut val = bytes as f64;
-    let mut idx = 0;
-    while val >= 1024.0 && idx + 1 < UNITS.len() {
-        val /= 1024.0;
-        idx += 1;
-    }
-    format!("{val:.2} {}", UNITS[idx])
-}
+pub(super) use crate::config::human_bytes;
 
-fn parse_query(raw: Option<&str>) -> HashMap<String, Vec<String>> {
+pub(super) fn parse_query(raw: Option<&str>) -> HashMap<String, Vec<String>> {
     parse_kv_pairs(raw.unwrap_or("").as_bytes(), false)
 }
 
-fn parse_form_urlencoded(body: &[u8]) -> HashMap<String, Vec<String>> {
+pub(super) fn parse_form_urlencoded(body: &[u8]) -> HashMap<String, Vec<String>> {
     parse_kv_pairs(body, true)
 }
 
@@ -3074,11 +3287,11 @@ fn query_first<'a>(map: &'a HashMap<String, Vec<String>>, key: &str) -> Option<&
     map.get(key).and_then(|v| v.first()).map(String::as_str)
 }
 
-fn form_first<'a>(map: &'a HashMap<String, Vec<String>>, key: &str) -> Option<&'a str> {
+pub(super) fn form_first<'a>(map: &'a HashMap<String, Vec<String>>, key: &str) -> Option<&'a str> {
     query_first(map, key)
 }
 
-fn form_confirm<'a>(map: &'a HashMap<String, Vec<String>>) -> &'a str {
+pub(super) fn form_confirm<'a>(map: &'a HashMap<String, Vec<String>>) -> &'a str {
     form_first(map, "confirm")
         .or_else(|| form_first(map, "confirmation"))
         .unwrap_or("")

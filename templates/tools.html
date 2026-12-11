@@ -80,4 +80,300 @@
   </div>
 </div>
 {% endif %}
+<hr class="my-4">
+
+<div class="small text-body-secondary mb-3">
+  Active ConfigStore backend: <span class="badge text-bg-info">{{ manage.config_backend }}</span>
+</div>
+
+<div class="card mb-4" id="global-users">
+  <div class="card-header fw-semibold">Global Backup Users ({{ manage.global_users.len() }})</div>
+  <div class="card-body">
+    <div class="table-responsive mb-3">
+      <table class="table table-sm table-striped align-middle mb-0">
+        <thead><tr><th>Username</th><th>Permissions</th><th class="text-end">Remove</th></tr></thead>
+        <tbody>
+          {% if manage.global_users.is_empty() %}
+          <tr><td colspan="3" class="text-body-secondary text-center">No global <code>[[users]]</code> configured.</td></tr>
+          {% else %}
+          {% for u in manage.global_users %}
+          <tr>
+            <td><code>{{ u.name }}</code></td>
+            <td class="small">
+              {% if u.can_delete %}<span class="badge text-bg-warning">can_delete</span>{% endif %}
+              {% if u.can_delete_repo %}<span class="badge text-bg-danger">can_delete_repo</span>{% endif %}
+            </td>
+            <td class="text-end">
+              <form method="post" action="{{ layout.p("/tools/users/remove") }}" class="d-inline-flex gap-1">
+                <input type="hidden" name="username" value="{{ u.name }}">
+                <input name="confirm" class="form-control form-control-sm" style="width:9rem" placeholder="{{ u.name }}" required>
+                <button type="submit" class="btn btn-sm btn-outline-danger">Remove</button>
+              </form>
+            </td>
+          </tr>
+          {% endfor %}
+          {% endif %}
+        </tbody>
+      </table>
+    </div>
+    <form method="post" action="{{ layout.p("/tools/users/add") }}" class="row g-2 align-items-end">
+      <div class="col-md-3">
+        <label class="form-label small" for="tu-name">Username</label>
+        <input id="tu-name" name="username" class="form-control form-control-sm" required>
+      </div>
+      <div class="col-md-3">
+        <label class="form-label small" for="tu-pw">Password</label>
+        <input id="tu-pw" name="password" type="password" class="form-control form-control-sm" required>
+      </div>
+      <div class="col-md-6">
+        <div class="form-check form-check-inline small">
+          <input class="form-check-input" type="checkbox" id="tu-del" name="can_delete" value="1">
+          <label class="form-check-label" for="tu-del">can_delete</label>
+        </div>
+        <div class="form-check form-check-inline small">
+          <input class="form-check-input" type="checkbox" id="tu-delrepo" name="can_delete_repo" value="1">
+          <label class="form-check-label" for="tu-delrepo">can_delete_repo</label>
+        </div>
+        <button type="submit" class="btn btn-sm btn-primary">Add Global User</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="card mb-4" id="portal">
+  <div class="card-header fw-semibold">Self-Service Portal Users, Invites &amp; Providers</div>
+  <div class="card-body">
+    <h6 class="fw-semibold">Portal Users ({{ manage.portal_users.len() }})</h6>
+    <div class="table-responsive mb-3">
+      <table class="table table-sm table-striped align-middle mb-0">
+        <thead><tr><th>Username</th><th>Password</th><th>Groups</th><th>Identities</th><th>Pinned</th><th class="text-end">Remove</th></tr></thead>
+        <tbody>
+          {% if manage.portal_users.is_empty() %}
+          <tr><td colspan="6" class="text-body-secondary text-center">No <code>[[portal_users]]</code> configured.</td></tr>
+          {% else %}
+          {% for pu in manage.portal_users %}
+          <tr>
+            <td><code>{{ pu.username }}</code></td>
+            <td>{% if pu.has_password %}<span class="badge text-bg-success">set</span>{% else %}<span class="badge text-bg-secondary">sso-only</span>{% endif %}</td>
+            <td><code>{{ pu.groups_joined }}</code></td>
+            <td><code>{{ pu.identities_joined }}</code></td>
+            <td><code>{{ pu.pinned_joined }}</code></td>
+            <td class="text-end">
+              <form method="post" action="{{ layout.p("/tools/portal/users/remove") }}" class="d-inline-flex gap-1">
+                <input type="hidden" name="username" value="{{ pu.username }}">
+                <input name="confirm" class="form-control form-control-sm" style="width:9rem" placeholder="{{ pu.username }}" required>
+                <button type="submit" class="btn btn-sm btn-outline-danger">Remove</button>
+              </form>
+            </td>
+          </tr>
+          {% endfor %}
+          {% endif %}
+        </tbody>
+      </table>
+    </div>
+    <form method="post" action="{{ layout.p("/tools/portal/users/add") }}" class="row g-2 align-items-end mb-4">
+      <div class="col-md-2">
+        <label class="form-label small" for="pu-name">Username</label>
+        <input id="pu-name" name="username" class="form-control form-control-sm" required placeholder="alice">
+      </div>
+      <div class="col-md-2">
+        <label class="form-label small" for="pu-pw">Password (opt)</label>
+        <input id="pu-pw" name="password" type="password" class="form-control form-control-sm">
+      </div>
+      <div class="col-md-3">
+        <label class="form-label small" for="pu-groups">Groups (CSV)</label>
+        <input id="pu-groups" name="groups" class="form-control form-control-sm" placeholder="friends">
+      </div>
+      <div class="col-md-3">
+        <label class="form-label small" for="pu-ids">SSO Identities (CSV)</label>
+        <input id="pu-ids" name="identities" class="form-control form-control-sm" placeholder="github:octocat">
+      </div>
+      <div class="col-md-2 d-grid">
+        <button type="submit" class="btn btn-sm btn-primary">Add Portal User</button>
+      </div>
+    </form>
+
+    <hr>
+    <h6 class="fw-semibold">Single-Use Portal Invites ({{ manage.portal_invites.len() }})</h6>
+    <div class="table-responsive mb-3">
+      <table class="table table-sm table-striped align-middle mb-0 tabular-nums">
+        <thead><tr><th>ID</th><th>Target User</th><th>Groups</th><th>Expires</th><th class="text-end">Revoke</th></tr></thead>
+        <tbody>
+          {% if manage.portal_invites.is_empty() %}
+          <tr><td colspan="5" class="text-body-secondary text-center">No active portal invites.</td></tr>
+          {% else %}
+          {% for inv in manage.portal_invites %}
+          <tr>
+            <td><code>{{ inv.id }}</code></td>
+            <td><code>{{ inv.username }}</code></td>
+            <td><code>{{ inv.groups_joined }}</code></td>
+            <td>
+              <code>{{ inv.expires_rfc3339 }}</code>
+              {% if inv.expired %}<span class="badge text-bg-danger ms-1">expired</span>{% endif %}
+            </td>
+            <td class="text-end">
+              <form method="post" action="{{ layout.p("/tools/portal/invites/revoke") }}" class="d-inline-flex gap-1">
+                <input type="hidden" name="id" value="{{ inv.id }}">
+                <input name="confirm" class="form-control form-control-sm" style="width:9rem" placeholder="{{ inv.id }}" required>
+                <button type="submit" class="btn btn-sm btn-outline-danger">Revoke</button>
+              </form>
+            </td>
+          </tr>
+          {% endfor %}
+          {% endif %}
+        </tbody>
+      </table>
+    </div>
+    <form method="post" action="{{ layout.p("/tools/portal/invites/add") }}" class="row g-2 align-items-end mb-4">
+      <div class="col-md-2">
+        <label class="form-label small" for="pi-id">Invite ID</label>
+        <input id="pi-id" name="id" class="form-control form-control-sm" placeholder="auto">
+      </div>
+      <div class="col-md-3">
+        <label class="form-label small" for="pi-user">Username</label>
+        <input id="pi-user" name="username" class="form-control form-control-sm" required placeholder="friend1">
+      </div>
+      <div class="col-md-3">
+        <label class="form-label small" for="pi-groups">Groups (CSV)</label>
+        <input id="pi-groups" name="groups" class="form-control form-control-sm" placeholder="friends">
+      </div>
+      <div class="col-md-2">
+        <label class="form-label small" for="pi-ttl">TTL</label>
+        <input id="pi-ttl" name="ttl" class="form-control form-control-sm" value="72h">
+      </div>
+      <div class="col-md-2 d-grid">
+        <button type="submit" class="btn btn-sm btn-primary">Create Invite</button>
+      </div>
+    </form>
+
+    <hr>
+    <h6 class="fw-semibold">SSO / OIDC Providers ({{ manage.portal_providers.len() }})</h6>
+    <div class="table-responsive mb-3">
+      <table class="table table-sm table-striped align-middle mb-0">
+        <thead><tr><th>ID</th><th>Kind</th><th>Display</th><th>Issuer</th><th>Client ID</th><th>Secret Source</th><th class="text-end">Remove</th></tr></thead>
+        <tbody>
+          {% if manage.portal_providers.is_empty() %}
+          <tr><td colspan="7" class="text-body-secondary text-center">No <code>[[portal_providers]]</code> configured.</td></tr>
+          {% else %}
+          {% for pp in manage.portal_providers %}
+          <tr>
+            <td><code>{{ pp.id }}</code></td>
+            <td><code>{{ pp.kind }}</code></td>
+            <td>{{ pp.display_name }}</td>
+            <td><code>{{ pp.issuer }}</code></td>
+            <td><code>{{ pp.client_id }}</code></td>
+            <td><code>{{ pp.secret_source_kind }}</code></td>
+            <td class="text-end">
+              <form method="post" action="{{ layout.p("/tools/portal/providers/remove") }}" class="d-inline-flex gap-1">
+                <input type="hidden" name="id" value="{{ pp.id }}">
+                <input name="confirm" class="form-control form-control-sm" style="width:8rem" placeholder="{{ pp.id }}" required>
+                <button type="submit" class="btn btn-sm btn-outline-danger">Remove</button>
+              </form>
+            </td>
+          </tr>
+          {% endfor %}
+          {% endif %}
+        </tbody>
+      </table>
+    </div>
+    <form method="post" action="{{ layout.p("/tools/portal/providers/add") }}" class="row g-2 align-items-end">
+      <div class="col-md-2">
+        <label class="form-label small" for="pp-id">Provider ID</label>
+        <input id="pp-id" name="id" class="form-control form-control-sm" required placeholder="github">
+      </div>
+      <div class="col-md-2">
+        <label class="form-label small" for="pp-kind">Kind</label>
+        <select id="pp-kind" name="kind" class="form-select form-select-sm">
+          <option value="github">github</option>
+          <option value="google">google</option>
+          <option value="oidc">oidc</option>
+        </select>
+      </div>
+      <div class="col-md-2">
+        <label class="form-label small" for="pp-disp">Display Name</label>
+        <input id="pp-disp" name="display_name" class="form-control form-control-sm" placeholder="GitHub">
+      </div>
+      <div class="col-md-2">
+        <label class="form-label small" for="pp-cid">Client ID</label>
+        <input id="pp-cid" name="client_id" class="form-control form-control-sm" required>
+      </div>
+      <div class="col-md-2">
+        <label class="form-label small" for="pp-sec">Secret (or env/file)</label>
+        <input id="pp-sec" name="client_secret" type="password" class="form-control form-control-sm" placeholder="inline secret">
+      </div>
+      <div class="col-md-2 d-grid">
+        <button type="submit" class="btn btn-sm btn-primary">Add Provider</button>
+      </div>
+      <div class="col-md-4">
+        <label class="form-label small" for="pp-iss">OIDC Issuer URL (required for oidc)</label>
+        <input id="pp-iss" name="issuer" class="form-control form-control-sm" placeholder="https://auth.example.com/application/o/megarest/">
+      </div>
+      <div class="col-md-4">
+        <label class="form-label small" for="pp-env">Or Secret Env Var</label>
+        <input id="pp-env" name="client_secret_env" class="form-control form-control-sm" placeholder="OAUTH_CLIENT_SECRET">
+      </div>
+      <div class="col-md-4">
+        <label class="form-label small" for="pp-file">Or Secret File Path</label>
+        <input id="pp-file" name="client_secret_file" class="form-control form-control-sm" placeholder="/etc/megarest/oidc.secret">
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="card mb-4" id="ui-users">
+  <div class="card-header fw-semibold">Manage UI Operators (<code>ui-users.toml</code>)</div>
+  <div class="card-body">
+    <div class="table-responsive mb-3">
+      <table class="table table-sm table-striped align-middle mb-0">
+        <thead><tr><th>Operator</th><th class="text-end">Remove</th></tr></thead>
+        <tbody>
+          {% for uu in ui_users %}
+          <tr>
+            <td><code>{{ uu }}</code></td>
+            <td class="text-end">
+              <form method="post" action="{{ layout.p("/tools/ui-users/remove") }}" class="d-inline-flex gap-1">
+                <input type="hidden" name="username" value="{{ uu }}">
+                <input name="confirm" class="form-control form-control-sm" style="width:9rem" placeholder="{{ uu }}" required>
+                <button type="submit" class="btn btn-sm btn-outline-danger">Remove</button>
+              </form>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <div class="row g-3">
+      <div class="col-md-6">
+        <form method="post" action="{{ layout.p("/tools/ui-users/add") }}" class="row g-2 align-items-end">
+          <div class="col-sm-5">
+            <label class="form-label small" for="uu-add-name">Add Operator</label>
+            <input id="uu-add-name" name="username" class="form-control form-control-sm" required placeholder="ops2">
+          </div>
+          <div class="col-sm-4">
+            <label class="form-label small" for="uu-add-pw">Password</label>
+            <input id="uu-add-pw" name="password" type="password" class="form-control form-control-sm" required>
+          </div>
+          <div class="col-sm-3 d-grid">
+            <button type="submit" class="btn btn-sm btn-primary">Add</button>
+          </div>
+        </form>
+      </div>
+      <div class="col-md-6">
+        <form method="post" action="{{ layout.p("/tools/ui-users/passwd") }}" class="row g-2 align-items-end">
+          <div class="col-sm-5">
+            <label class="form-label small" for="uu-pw-name">Rotate Password</label>
+            <input id="uu-pw-name" name="username" class="form-control form-control-sm" required placeholder="admin">
+          </div>
+          <div class="col-sm-4">
+            <label class="form-label small" for="uu-pw-pw">New Password</label>
+            <input id="uu-pw-pw" name="password" type="password" class="form-control form-control-sm" required>
+          </div>
+          <div class="col-sm-3 d-grid">
+            <button type="submit" class="btn btn-sm btn-outline-primary">Update PW</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+</div>
 {% endblock %}

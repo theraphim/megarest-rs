@@ -6,28 +6,40 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
+use object_store::memory::InMemory;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::{AuthConfigFile, AuthStore, CompiledAuth};
-use crate::config::{DurabilityMode, StorageConfig, UiConfig};
+use crate::config::{BcachefsSnapshotMode, DurabilityMode, StorageConfig, UiConfig};
+use crate::config_store::{ConfigStore, ConfigTarget, ConfigValidator};
 use crate::http::handlers::AppState;
 use crate::http::spawn_plain_tcp_listener_with_policy;
 use crate::http::telemetry::{HttpTelemetry, ListenerKind, ListenerPolicy};
 use crate::reload::Reloader;
+use crate::storage::bcachefs::tests::MockBcachefsBackend;
 use crate::storage::fd_cache::FdCache;
 use crate::storage::local_repo::{LocalRepo, LocalRepoConfig};
 use crate::storage::multi_repo::StorageManager;
 use crate::storage::pack_format::{PACK_FILE_HEADER_LEN, pack_filename};
+use crate::storage::peer_state::{PeerRepoCursor, PeerStateStore, RepoSyncState};
 use crate::storage::verify::{reindex_repo_dir, verify_repo_dir_with_concurrency};
 use crate::storage::{ObjectId, ObjectKind, ObjectRepo, StorageError};
+use crate::ui::UiHandler;
+use crate::ui::users::UiUsersStore;
 
-use super::cfgtool::{ConfigArgs, run_config_with_io};
+use super::cfgtool::{ConfigArgs, run_config_with_io, run_config_with_store};
 use super::copy::{CopyOptions, Endpoint, run_copy};
 use super::hash::{read_password_from_reader, run_hash_with_io, validate_bcrypt_cost};
+use super::peer::{
+    CONFIRM_BREAK_GLASS, CONFIRM_REBOOTSTRAP, PeerArgs, PeerCommand, PeerConnArgs,
+    run_peer_async_with_io,
+};
 use super::run_migrate_config_with_io;
+use super::snapshot::{SnapshotArgs, run_snapshot_with_backend};
+use super::ui_user::{UiUserArgs, run_ui_user_with_io, run_ui_user_with_store};
 
 #[derive(Parser)]
 struct TestCfgCli {
@@ -776,4 +788,677 @@ fn peer_cli_keygen_init_and_prometheus_metrics() {
             "missing peer metric `{line}` in:\n{metrics_text}"
         );
     }
+}
+
+#[derive(Parser)]
+struct TestUiUserCli {
+    #[command(flatten)]
+    args: UiUserArgs,
+}
+
+fn parse_ui_user_cli(argv: &[&str]) -> UiUserArgs {
+    TestUiUserCli::try_parse_from(argv).unwrap().args
+}
+
+#[derive(Parser)]
+struct TestSnapshotCli {
+    #[command(flatten)]
+    args: SnapshotArgs,
+}
+
+fn parse_snapshot_cli(argv: &[&str]) -> SnapshotArgs {
+    TestSnapshotCli::try_parse_from(argv).unwrap().args
+}
+
+#[tokio::test]
+async fn config_cli_group_settings_tokens_portal_and_s3_config_store_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    let cfg_s = cfg_path.to_str().unwrap();
+
+    let run_local = |argv: &[&str], pw_in: &[u8]| -> anyhow::Result<String> {
+        let argv_fixed: Vec<&str> = argv
+            .iter()
+            .map(|&s| if s == "--file" { "--config" } else { s })
+            .collect();
+        let mut r = Cursor::new(pw_in.to_vec());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        run_config_with_io(parse_cfg_cli(&argv_fixed), false, false, &mut r, &mut out, &mut err)?;
+        Ok(String::from_utf8(out).unwrap())
+    };
+
+    // Create + update group settings
+    run_local(
+        &[
+            "config",
+            "--file",
+            cfg_s,
+            "group",
+            "create",
+            "friends",
+            "--replicate",
+            "true",
+            "--quota",
+            "2TiB",
+            "--snapshot-schedule",
+            "6h",
+            "--snapshot-retention",
+            "7d:14,30d:6",
+        ],
+        b"",
+    )
+    .unwrap();
+    run_local(
+        &[
+            "config",
+            "--file",
+            cfg_s,
+            "group",
+            "set",
+            "friends",
+            "--quota",
+            "4TiB",
+            "--snapshot-schedule",
+            "12h",
+        ],
+        b"",
+    )
+    .unwrap();
+
+    // Group capability token add + list (secret shown once on add, never in list or config.toml)
+    let tok_out = run_local(
+        &[
+            "config",
+            "--file",
+            cfg_s,
+            "--json",
+            "group",
+            "token",
+            "--group",
+            "friends",
+            "add",
+            "laptop-01",
+            "--repo",
+            "r1",
+            "--can-delete",
+            "--expires-in",
+            "30d",
+            "--public-url",
+            "https://backup.example.com",
+        ],
+        b"",
+    )
+    .unwrap();
+    let tok_json: serde_json::Value = serde_json::from_str(&tok_out).unwrap();
+    let secret = tok_json["token"].as_str().unwrap().to_string();
+    assert!(secret.starts_with("mr1_"));
+    assert!(
+        tok_json["url_template"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("/t/{secret}/"))
+    );
+
+    let list_tok_out = run_local(
+        &["config", "--file", cfg_s, "group", "token", "-g", "friends", "list"],
+        b"",
+    )
+    .unwrap();
+    assert!(list_tok_out.contains("laptop-01"));
+    assert!(!list_tok_out.contains(&secret));
+    let raw_cfg = fs::read_to_string(&cfg_path).unwrap();
+    assert!(!raw_cfg.contains(&secret));
+
+    // Portal provider + portal user + portal invite CRUD
+    run_local(
+        &[
+            "config",
+            "--file",
+            cfg_s,
+            "portal-provider",
+            "add",
+            "authentik",
+            "--kind",
+            "oidc",
+            "--issuer",
+            "https://auth.example.com/application/o/megarest/",
+            "--client-id",
+            "cid-1",
+            "--client-secret",
+            "top-secret-val",
+        ],
+        b"",
+    )
+    .unwrap();
+    let prov_list = run_local(&["config", "--file", cfg_s, "portal-provider", "list"], b"").unwrap();
+    assert!(prov_list.contains("authentik"));
+    assert!(!prov_list.contains("top-secret-val"));
+
+    run_local(
+        &[
+            "config",
+            "--file",
+            cfg_s,
+            "portal-user",
+            "add",
+            "Alice",
+            "--group",
+            "friends",
+            "--identity",
+            "authentik:alice@example.com",
+            "--cost",
+            "4",
+        ],
+        b"portal-pw1\n",
+    )
+    .unwrap();
+    run_local(
+        &[
+            "config",
+            "--file",
+            cfg_s,
+            "portal-user",
+            "set",
+            "alice",
+            "--add-identity",
+            "authentik:ali@example.com",
+        ],
+        b"",
+    )
+    .unwrap();
+
+    let inv_json_str = run_local(
+        &[
+            "config",
+            "--file",
+            cfg_s,
+            "--json",
+            "portal-invite",
+            "create",
+            "bob",
+            "--group",
+            "friends",
+            "--id",
+            "inv-bob",
+            "--ttl",
+            "24h",
+        ],
+        b"",
+    )
+    .unwrap();
+    let inv_json: serde_json::Value = serde_json::from_str(&inv_json_str).unwrap();
+    let inv_sec = inv_json["invite_secret"].as_str().unwrap().to_string();
+    assert!(inv_sec.starts_with("mri1_"));
+    let inv_list = run_local(&["config", "--file", cfg_s, "portal-invite", "list"], b"").unwrap();
+    assert!(inv_list.contains("inv-bob"));
+    assert!(!inv_list.contains(&inv_sec));
+
+    // Verify compiled config is 100% valid
+    let doc = AuthConfigFile::load(&cfg_path).unwrap();
+    let compiled = CompiledAuth::from_file_doc(&doc, dir.path(), 1024 * 1024).unwrap();
+    assert!(compiled.groups["friends"].replicate);
+    assert_eq!(compiled.groups["friends"].quota_bytes, Some(4 * (1u64 << 40)));
+    assert_eq!(compiled.groups["friends"].tokens.len(), 1);
+    assert!(compiled.portal_providers.contains_key("authentik"));
+    assert!(compiled.portal_users.contains_key("alice"));
+    assert_eq!(compiled.portal_invites.len(), 1);
+
+    // Revoke token & invite, remove portal-user & provider
+    run_local(
+        &["config", "--file", cfg_s, "group", "token", "-g", "friends", "revoke", "laptop-01"],
+        b"",
+    )
+    .unwrap();
+    run_local(
+        &["config", "--file", cfg_s, "portal-invite", "revoke", "inv-bob"],
+        b"",
+    )
+    .unwrap();
+    run_local(
+        &["config", "--file", cfg_s, "portal-user", "remove", "alice"],
+        b"",
+    )
+    .unwrap();
+    run_local(
+        &["config", "--file", cfg_s, "portal-provider", "remove", "authentik"],
+        b"",
+    )
+    .unwrap();
+
+    // S3 ConfigStore-backed `megarest config` parity
+    let mem = Arc::new(InMemory::new());
+    let base_s3 = dir.path().join("s3data");
+    fs::create_dir_all(&base_s3).unwrap();
+    let store = ConfigStore::s3_from_object_store(
+        mem,
+        "_cfg".to_string(),
+        "test-bkt".to_string(),
+        Duration::from_secs(5),
+        ConfigValidator::new(base_s3, 1024 * 1024, None),
+    );
+    let mut r_empty = Cursor::new(Vec::<u8>::new());
+    let mut out_s3 = Vec::new();
+    let mut err_s3 = Vec::new();
+    run_config_with_store(
+        parse_cfg_cli(&["config", "group", "create", "cloudgrp", "--replicate", "false"]),
+        &store,
+        false,
+        false,
+        &mut r_empty,
+        &mut out_s3,
+        &mut err_s3,
+    )
+    .await
+    .unwrap();
+    let mut out_list = Vec::new();
+    run_config_with_store(
+        parse_cfg_cli(&["config", "--json", "group", "list"]),
+        &store,
+        false,
+        false,
+        &mut Cursor::new(Vec::<u8>::new()),
+        &mut out_list,
+        &mut err_s3,
+    )
+    .await
+    .unwrap();
+    let s3_list_s = String::from_utf8(out_list).unwrap();
+    assert!(s3_list_s.contains("cloudgrp"));
+}
+
+#[tokio::test]
+async fn ui_user_cli_local_0640_and_s3_config_store_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let ui_path = dir.path().join("ui-users.toml");
+    let ui_s = ui_path.to_str().unwrap();
+
+    let run_local = |argv: &[&str], pw_in: &[u8]| -> anyhow::Result<String> {
+        let mut r = Cursor::new(pw_in.to_vec());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        run_ui_user_with_io(parse_ui_user_cli(argv), false, false, &mut r, &mut out, &mut err)?;
+        Ok(String::from_utf8(out).unwrap())
+    };
+
+    run_local(&["ui-user", "--file", ui_s, "add", "ops1", "--cost", "4"], b"secret1\n").unwrap();
+    run_local(&["ui-user", "--file", ui_s, "add", "ops2", "--cost", "4"], b"secret2\n").unwrap();
+    let list_json: serde_json::Value = serde_json::from_str(
+        &run_local(&["ui-user", "--file", ui_s, "--json", "list"], b"").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(list_json.as_array().unwrap().len(), 2);
+
+    let mode = fs::metadata(&ui_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o640);
+
+    run_local(&["ui-user", "--file", ui_s, "passwd", "ops1", "--cost", "4"], b"rotated1\n").unwrap();
+    let store_tbl = UiUsersStore::load(&ui_path).unwrap();
+    assert_eq!(store_tbl.verify("ops1", "rotated1").await.unwrap().as_deref(), Some("ops1"));
+    assert_eq!(store_tbl.verify("ops1", "secret1").await.unwrap(), None);
+
+    run_local(&["ui-user", "--file", ui_s, "remove", "ops2"], b"").unwrap();
+    let store_tbl2 = UiUsersStore::load(&ui_path).unwrap();
+    assert_eq!(store_tbl2.snapshot().len(), 1);
+
+    // S3 ConfigStore mode
+    let mem = Arc::new(InMemory::new());
+    let s3_store = ConfigStore::s3_from_object_store(
+        mem,
+        "_cfg".to_string(),
+        "bkt".to_string(),
+        Duration::from_secs(5),
+        ConfigValidator::new(dir.path().to_path_buf(), 1024 * 1024, None),
+    );
+    let mut err_buf = Vec::new();
+    let mut out_buf = Vec::new();
+    run_ui_user_with_store(
+        parse_ui_user_cli(&["ui-user", "add", "cloudadmin", "--cost", "4"]),
+        &s3_store,
+        false,
+        false,
+        &mut Cursor::new(b"cloudpw\n".to_vec()),
+        &mut out_buf,
+        &mut err_buf,
+    )
+    .await
+    .unwrap();
+    let snap = s3_store.load(ConfigTarget::UiUsers).await.unwrap();
+    let parsed = UiUsersStore::new(crate::ui::users::UiUsersTable::parse(&snap.raw_toml).unwrap());
+    assert_eq!(parsed.verify("cloudadmin", "cloudpw").await.unwrap().as_deref(), Some("cloudadmin"));
+}
+
+#[tokio::test]
+async fn snapshot_cli_init_create_list_restore_delete_with_mock_backend() {
+    let dir = tempfile::tempdir().unwrap();
+    let base_path = dir.path().join("data");
+    fs::create_dir_all(&base_path).unwrap();
+    let mock = MockBcachefsBackend::new(true, Some(10 * 1024 * 1024 * 1024));
+
+    // Create plain group repo first so init-group migrates & snapshot captures it.
+    let mgr = Arc::new(
+        StorageManager::open_with_bcachefs_backend(
+            StorageConfig {
+                base_path: base_path.clone(),
+                pack_target_size: 4096,
+                bcachefs_snapshots: BcachefsSnapshotMode::Enabled,
+                ..StorageConfig::default()
+            },
+            CancellationToken::new(),
+            Arc::clone(&mock) as Arc<dyn crate::storage::bcachefs::BcachefsBackend>,
+        )
+        .unwrap(),
+    );
+    let rk = ObjectRepo {
+        group: "friends".to_string(),
+        repo: "host01".to_string(),
+    };
+    mgr.local().create_repo(&rk, 4096).await.unwrap();
+    {
+        let g = mgr.local().open_repo(&rk, 4096).await.unwrap();
+        g.put_blob_bytes(ObjectId::config(), b"snap-test-cfg").await.unwrap();
+    }
+    mgr.shutdown().await;
+
+    let bp_s = base_path.to_str().unwrap();
+
+    let mut out_init = Vec::new();
+    run_snapshot_with_backend(
+        parse_snapshot_cli(&["snapshot", "--base-path", bp_s, "--json", "init-group", "friends"]),
+        BcachefsSnapshotMode::Enabled,
+        4096,
+        Arc::clone(&mock) as Arc<dyn crate::storage::bcachefs::BcachefsBackend>,
+        false,
+        &mut out_init,
+    )
+    .await
+    .unwrap();
+
+    let mut out_create = Vec::new();
+    run_snapshot_with_backend(
+        parse_snapshot_cli(&["snapshot", "--base-path", bp_s, "--json", "create", "friends"]),
+        BcachefsSnapshotMode::Enabled,
+        4096,
+        Arc::clone(&mock) as Arc<dyn crate::storage::bcachefs::BcachefsBackend>,
+        false,
+        &mut out_create,
+    )
+    .await
+    .unwrap();
+    let created: serde_json::Value = serde_json::from_slice(&out_create).unwrap();
+    let snap_name = created["name"].as_str().unwrap().to_string();
+
+    let mut out_list = Vec::new();
+    run_snapshot_with_backend(
+        parse_snapshot_cli(&["snapshot", "--base-path", bp_s, "--json", "list", "friends"]),
+        BcachefsSnapshotMode::Enabled,
+        4096,
+        Arc::clone(&mock) as Arc<dyn crate::storage::bcachefs::BcachefsBackend>,
+        false,
+        &mut out_list,
+    )
+    .await
+    .unwrap();
+    let list_val: serde_json::Value = serde_json::from_slice(&out_list).unwrap();
+    assert!(list_val["is_subvolume"].as_bool().unwrap());
+    assert_eq!(list_val["snapshots"].as_array().unwrap().len(), 1);
+
+    let mut out_restore = Vec::new();
+    run_snapshot_with_backend(
+        parse_snapshot_cli(&[
+            "snapshot",
+            "--base-path",
+            bp_s,
+            "--json",
+            "restore",
+            "friends",
+            &snap_name,
+            "host01",
+            "--target",
+            "host01-restored",
+        ]),
+        BcachefsSnapshotMode::Enabled,
+        4096,
+        Arc::clone(&mock) as Arc<dyn crate::storage::bcachefs::BcachefsBackend>,
+        false,
+        &mut out_restore,
+    )
+    .await
+    .unwrap();
+    assert!(base_path.join("friends/host01-restored/packs").is_dir());
+
+    let mut out_del = Vec::new();
+    run_snapshot_with_backend(
+        parse_snapshot_cli(&[
+            "snapshot",
+            "--base-path",
+            bp_s,
+            "--json",
+            "delete",
+            "friends",
+            &snap_name,
+        ]),
+        BcachefsSnapshotMode::Enabled,
+        4096,
+        Arc::clone(&mock) as Arc<dyn crate::storage::bcachefs::BcachefsBackend>,
+        false,
+        &mut out_del,
+    )
+    .await
+    .unwrap();
+    let mut out_list2 = Vec::new();
+    run_snapshot_with_backend(
+        parse_snapshot_cli(&["snapshot", "--base-path", bp_s, "--json", "list", "friends"]),
+        BcachefsSnapshotMode::Enabled,
+        4096,
+        Arc::clone(&mock) as Arc<dyn crate::storage::bcachefs::BcachefsBackend>,
+        false,
+        &mut out_list2,
+    )
+    .await
+    .unwrap();
+    let list_val2: serde_json::Value = serde_json::from_slice(&out_list2).unwrap();
+    assert_eq!(list_val2["snapshots"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn peer_cli_status_break_glass_rebootstrap_and_live_admin_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let base_path = dir.path().join("data");
+    fs::create_dir_all(&base_path).unwrap();
+
+    // Seed .peer-state.redb + one cursor
+    let store = PeerStateStore::init_on_base_path(&base_path).unwrap();
+    store
+        .set_cursor(
+            "friends",
+            "host01",
+            &PeerRepoCursor {
+                peer_pulled_seq: 42,
+                peer_acked_seq: 40,
+                last_full_reconcile_unix: 1_700_000_000,
+                last_sync_unix: 1_700_000_010,
+                state: RepoSyncState::CatchingUp,
+            },
+        )
+        .unwrap();
+    drop(store);
+
+    let call_peer = |cmd: PeerCommand| async {
+        let mut r = Cursor::new(Vec::<u8>::new());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        run_peer_async_with_io(
+            PeerArgs { command: cmd },
+            false,
+            false,
+            &mut r,
+            &mut out,
+            &mut err,
+        )
+        .await
+        .map(|()| String::from_utf8(out).unwrap())
+    };
+
+    // Offline status JSON
+    let st_s = call_peer(PeerCommand::Status {
+        conn: PeerConnArgs {
+            base_path: base_path.clone(),
+            json: true,
+            ..PeerConnArgs::default()
+        },
+    })
+    .await
+    .unwrap();
+    let st_v: serde_json::Value = serde_json::from_str(&st_s).unwrap();
+    assert_eq!(st_v["mode"], "offline");
+    assert_eq!(st_v["cluster_epoch"], 1);
+    assert_eq!(st_v["cursors"][0]["peer_pulled_seq"], 42);
+
+    // Offline break-glass: wrong confirm fails, right confirm bumps epoch + standalone_mode
+    assert!(
+        call_peer(PeerCommand::BreakGlass {
+            confirm: "wrong".into(),
+            conn: PeerConnArgs {
+                base_path: base_path.clone(),
+                ..PeerConnArgs::default()
+            },
+        })
+        .await
+        .is_err()
+    );
+    let bg_s = call_peer(PeerCommand::BreakGlass {
+        confirm: CONFIRM_BREAK_GLASS.into(),
+        conn: PeerConnArgs {
+            base_path: base_path.clone(),
+            json: true,
+            ..PeerConnArgs::default()
+        },
+    })
+    .await
+    .unwrap();
+    let bg_v: serde_json::Value = serde_json::from_str(&bg_s).unwrap();
+    assert_eq!(bg_v["cluster_epoch"], 2);
+    assert_eq!(bg_v["standalone_mode"], true);
+
+    // Offline rebootstrap: resets cursors + updates epoch & clears standalone_mode
+    assert!(
+        call_peer(PeerCommand::Rebootstrap {
+            confirm: "nope".into(),
+            epoch: Some(5),
+            offline: true,
+            conn: PeerConnArgs {
+                base_path: base_path.clone(),
+                ..PeerConnArgs::default()
+            },
+        })
+        .await
+        .is_err()
+    );
+    let rb_s = call_peer(PeerCommand::Rebootstrap {
+        confirm: CONFIRM_REBOOTSTRAP.into(),
+        epoch: Some(5),
+        offline: true,
+        conn: PeerConnArgs {
+            base_path: base_path.clone(),
+            json: true,
+            ..PeerConnArgs::default()
+        },
+    })
+    .await
+    .unwrap();
+    let rb_v: serde_json::Value = serde_json::from_str(&rb_s).unwrap();
+    assert_eq!(rb_v["cluster_epoch"], 5);
+    assert_eq!(rb_v["standalone_mode"], false);
+    let reopened = PeerStateStore::open_existing(&base_path).unwrap();
+    let cursors = reopened.list_cursors().unwrap();
+    assert_eq!(cursors[0].2.state, RepoSyncState::Bootstrapping);
+    assert_eq!(cursors[0].2.peer_pulled_seq, 0);
+
+    // Live `--admin-url` test against an in-process Admin UI HTTP listener
+    let cfg_path = dir.path().join("config.toml");
+    let ui_users_path = dir.path().join("ui-users.toml");
+    fs::write(&cfg_path, "[groups.g]\n").unwrap();
+    let ui_hash = bcrypt::hash("admin-pw", 4).unwrap();
+    fs::write(
+        &ui_users_path,
+        format!("[[users]]\nusername = \"admin\"\npassword_hash = \"{ui_hash}\"\n"),
+    )
+    .unwrap();
+    let compiled = CompiledAuth::from_file_doc(
+        &AuthConfigFile::load(&cfg_path).unwrap(),
+        &base_path,
+        1024 * 1024,
+    )
+    .unwrap();
+    let auth = Arc::new(AuthStore::new(compiled, Duration::from_secs(60)));
+    let storage = Arc::new(
+        StorageManager::open(
+            StorageConfig {
+                base_path: base_path.clone(),
+                min_free_bytes: 0,
+                ..StorageConfig::default()
+            },
+            CancellationToken::new(),
+        )
+        .unwrap(),
+    );
+    let reloader = Arc::new(Reloader::new(
+        Arc::clone(&auth),
+        Arc::clone(&storage),
+        cfg_path,
+        1024 * 1024,
+        None,
+    ));
+    let ui_users = Arc::new(UiUsersStore::load(&ui_users_path).unwrap());
+    let ui_handler = Arc::new(UiHandler::new(
+        ui_users,
+        Some(b"cli-peer-test-session-secret-32b"),
+        Duration::from_secs(3600),
+    ));
+    let tl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ui_addr = tl.local_addr().unwrap();
+    let (shut_tx, shut_rx) = watch::channel(false);
+    let app = Arc::new(
+        AppState::new(
+            Arc::clone(&storage),
+            auth,
+            reloader,
+            Arc::new(HttpTelemetry::default()),
+            Arc::new(UiConfig {
+                enabled: true,
+                users_file: ui_users_path,
+                ..UiConfig::default()
+            }),
+            Vec::new(),
+            shut_rx.clone(),
+            None,
+        )
+        .with_ui_router(ui_handler),
+    );
+    let srv_h = spawn_plain_tcp_listener_with_policy(
+        tl,
+        app,
+        shut_rx,
+        ListenerPolicy::ui_only(ListenerKind::UiHttp),
+    );
+
+    let live_s = call_peer(PeerCommand::Status {
+        conn: PeerConnArgs {
+            admin_url: Some(format!("http://{ui_addr}")),
+            admin_user: "admin".into(),
+            admin_password: Some("admin-pw".into()),
+            json: true,
+            ..PeerConnArgs::default()
+        },
+    })
+    .await
+    .unwrap();
+    let live_v: serde_json::Value = serde_json::from_str(&live_s).unwrap();
+    assert_eq!(live_v["replication_enabled"], false);
+    assert_eq!(live_v["connection_state"], "disabled");
+
+    let _ = shut_tx.send(true);
+    let _ = srv_h.await;
+    storage.shutdown().await;
 }

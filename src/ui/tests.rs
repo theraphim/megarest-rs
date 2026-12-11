@@ -22,6 +22,15 @@ use crate::http::spawn_plain_tcp_listener_with_policy;
 use crate::http::telemetry::{HttpTelemetry, ListenerDescription, ListenerKind, ListenerPolicy, PeerInfo};
 use crate::reload::Reloader;
 use crate::storage::multi_repo::StorageManager;
+use base64::Engine as _;
+use crate::config::{BcachefsSnapshotMode, PeerConfig};
+use crate::config_store::{ConfigStore, ConfigStoreError, ConfigTarget, ConfigValidator};
+use crate::peer::{
+    PeerKeyAlg, PeerReplicationEngine, PeerRpcHandler, PeerTransport,
+    generate_self_signed_peer_cert, write_peer_cert_files,
+};
+use crate::storage::bcachefs::tests::MockBcachefsBackend;
+use crate::storage::peer_state::PeerStateStore;
 use crate::storage::s3_repo::S3GroupClient;
 use crate::storage::{ObjectId, ObjectKind, ObjectRepo};
 
@@ -30,6 +39,7 @@ use super::auth::SESSION_COOKIE_NAME;
 use super::limiter::LoginLimiterOptions;
 use super::proxy::ProxyMeta;
 use super::sse::SseTimings;
+use super::users::UiUsersTable;
 use super::{UiHandler, UiUsersStore};
 
 struct UiHarness {
@@ -734,4 +744,1161 @@ async fn ui_end_to_end_tabs_security_sse_confirmations_and_actions() {
     }
 
     h.shutdown().await;
+}
+
+fn find_cookie(hdrs: &HeaderMap, name: &str) -> Option<String> {
+    let prefix = format!("{name}=");
+    for v in hdrs.get_all("set-cookie") {
+        if let Ok(s) = v.to_str()
+            && let Some(kv) = s.split(';').next()
+            && kv.trim_start().starts_with(&prefix)
+        {
+            return Some(kv.trim().to_string());
+        }
+    }
+    None
+}
+
+async fn ui_login(ui_addr: SocketAddr, user: &str, pw: &str) -> Result<String, StatusCode> {
+    let (st, hdrs, _) = send(
+        ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/login")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Full::new(Bytes::from(format!(
+                "username={user}&password={pw}"
+            ))))
+            .unwrap(),
+    )
+    .await;
+    if st != StatusCode::SEE_OTHER {
+        return Err(st);
+    }
+    find_cookie(&hdrs, SESSION_COOKIE_NAME).ok_or(StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+async fn pop_flash_page(ui_addr: SocketAddr, session_cookie: &str, post_hdrs: &HeaderMap, get_uri: &str) -> String {
+    let mut parts = vec![session_cookie.to_string()];
+    for v in post_hdrs.get_all("set-cookie") {
+        if let Ok(s) = v.to_str()
+            && let Some(kv) = s.split(';').next()
+            && !kv.trim().is_empty()
+        {
+            parts.push(kv.trim().to_string());
+        }
+    }
+    let combined = parts.join("; ");
+    let (st, _, body) = send(
+        ui_addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri(get_uri)
+            .header("cookie", combined)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    String::from_utf8(body.to_vec()).unwrap()
+}
+
+fn extract_token_prefixed(haystack: &str, prefix: &str) -> String {
+    let idx = haystack
+        .find(prefix)
+        .unwrap_or_else(|| panic!("expected token prefix {prefix:?} in:\n{haystack}"));
+    haystack[idx..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect()
+}
+
+struct PeerUiNode {
+    ui_addr: SocketAddr,
+    main_addr: SocketAddr,
+    auth: Arc<AuthStore>,
+    peer_state: Arc<PeerStateStore>,
+    storage: Arc<StorageManager>,
+    repl: Arc<PeerReplicationEngine>,
+    transport: Arc<PeerTransport>,
+    shut_tx: watch::Sender<bool>,
+    cancel: CancellationToken,
+    _dir: tempfile::TempDir,
+}
+
+impl PeerUiNode {
+    async fn start(
+        cfg_toml: &str,
+        ui_toml: &str,
+        bind_udp: std::net::UdpSocket,
+        endpoint: Option<String>,
+        cert_dir: std::path::PathBuf,
+        peer_sha: [u8; 32],
+    ) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let ui_users_path = dir.path().join("ui-users.toml");
+        std::fs::write(&cfg_path, cfg_toml).unwrap();
+        std::fs::write(&ui_users_path, ui_toml).unwrap();
+
+        let peer_state = Arc::new(PeerStateStore::init_on_base_path(&data_dir).unwrap());
+        let validator = ConfigValidator::new(data_dir.clone(), 1024 * 1024, None);
+        let config_store = ConfigStore::local_with_peer(
+            cfg_path.clone(),
+            ui_users_path.clone(),
+            Arc::clone(&peer_state),
+            validator,
+        );
+        let cfg_snap = config_store.load(ConfigTarget::Config).await.unwrap();
+        let ui_snap = config_store.load(ConfigTarget::UiUsers).await.unwrap();
+        config_store
+            .sync_startup_peer_meta(ConfigTarget::Config, Some(&cfg_snap))
+            .unwrap();
+        config_store
+            .sync_startup_peer_meta(ConfigTarget::UiUsers, Some(&ui_snap))
+            .unwrap();
+
+        let compiled = config_store
+            .compile_auth_from_str(&cfg_snap.raw_toml)
+            .unwrap();
+        let auth = Arc::new(AuthStore::new(compiled, Duration::from_secs(60)));
+        let ui_users = Arc::new(UiUsersStore::new(
+            UiUsersTable::parse(&ui_snap.raw_toml).unwrap(),
+        ));
+
+        let storage_cfg = StorageConfig {
+            base_path: data_dir,
+            pack_target_size: 4096,
+            group_commit_window: Duration::ZERO,
+            min_free_bytes: 0,
+            ..StorageConfig::default()
+        };
+        let cancel = CancellationToken::new();
+        let storage = Arc::new(StorageManager::open(storage_cfg, cancel.clone()).unwrap());
+        storage.sync_groups(&auth.snapshot(), false).await.unwrap();
+
+        bind_udp.set_nonblocking(true).unwrap();
+        let peer_cfg = PeerConfig {
+            enabled: true,
+            listen_quic: Vec::new(),
+            endpoint,
+            tls_cert_file: Some(cert_dir.join("peer.crt")),
+            tls_key_file: Some(cert_dir.join("peer.key")),
+            cert_sha256: Some(peer_sha),
+            concurrency: 2,
+            max_bandwidth_bytes_per_sec: 0,
+            sync_timeout: Duration::from_secs(5),
+            reconcile_interval: Duration::ZERO,
+        };
+
+        let reloader = Arc::new(Reloader::with_config_store(
+            Arc::clone(&auth),
+            Arc::clone(&storage),
+            Arc::clone(&config_store),
+            None,
+        ));
+        let hook_cs = Arc::clone(&config_store);
+        let hook_u = Arc::clone(&ui_users);
+        reloader.register_async_hook(
+            "ui_users",
+            Arc::new(move || {
+                let cs = Arc::clone(&hook_cs);
+                let u = Arc::clone(&hook_u);
+                Box::pin(async move {
+                    match cs.load(ConfigTarget::UiUsers).await {
+                        Ok(s) => Ok(format!("loaded {}", u.reload_from_str(&s.raw_toml)?)),
+                        Err(ConfigStoreError::NotFound(_)) => {
+                            u.replace(UiUsersTable::default());
+                            Ok("cleared".to_string())
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                })
+            }),
+        );
+        config_store.attach_reloader(&reloader);
+
+        let repl = PeerReplicationEngine::new(
+            Arc::clone(&storage),
+            Arc::clone(&auth),
+            Arc::clone(&peer_state),
+            peer_cfg.clone(),
+            cancel.child_token(),
+        );
+        repl.attach_config_sync(&config_store, &reloader);
+        config_store.attach_peer_replicator(&repl);
+
+        let free_st = Arc::clone(&storage);
+        let grp_auth = Arc::clone(&auth);
+        let transport = PeerTransport::start(
+            peer_cfg,
+            Arc::clone(&peer_state),
+            vec![bind_udp],
+            Arc::new(move || free_st.cached_free_bytes()),
+            Arc::new(move || {
+                grp_auth
+                    .snapshot()
+                    .groups
+                    .values()
+                    .filter(|g| g.replicate)
+                    .map(|g| g.name.clone())
+                    .collect()
+            }),
+            Arc::clone(&repl) as Arc<dyn PeerRpcHandler>,
+            cancel.child_token(),
+        )
+        .unwrap();
+        repl.attach_transport(&transport);
+        repl.spawn_background_tasks().await;
+
+        let handler = Arc::new(
+            UiHandler::new(
+                Arc::clone(&ui_users),
+                Some(b"cluster-ui-session-secret-32-by!"),
+                Duration::from_secs(3600),
+            )
+            .with_sse_timings(SseTimings {
+                poll_interval: Duration::from_millis(25),
+                min_interval: Duration::from_millis(5),
+                keepalive_interval: Duration::from_secs(5),
+            }),
+        );
+
+        let ui_tl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ui_addr = ui_tl.local_addr().unwrap();
+        let main_tl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let main_addr = main_tl.local_addr().unwrap();
+
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let app = Arc::new(
+            AppState::new(
+                Arc::clone(&storage),
+                Arc::clone(&auth),
+                reloader,
+                Arc::new(HttpTelemetry::default()),
+                Arc::new(UiConfig {
+                    enabled: true,
+                    users_file: ui_users_path,
+                    ..UiConfig::default()
+                }),
+                vec![ListenerDescription {
+                    address: ui_addr.to_string(),
+                    kind: ListenerKind::UiHttp,
+                    policy: ListenerPolicy::ui_only(ListenerKind::UiHttp),
+                }],
+                shut_rx.clone(),
+                None,
+            )
+            .with_ui_router(handler)
+            .with_peer_replicator(Arc::clone(&repl)),
+        );
+
+        spawn_plain_tcp_listener_with_policy(
+            ui_tl,
+            Arc::clone(&app),
+            shut_rx.clone(),
+            ListenerPolicy::ui_only(ListenerKind::UiHttp),
+        );
+        spawn_plain_tcp_listener_with_policy(
+            main_tl,
+            app,
+            shut_rx,
+            ListenerPolicy::main_storage(ListenerKind::Http, false),
+        );
+
+        Self {
+            ui_addr,
+            main_addr,
+            auth,
+            peer_state,
+            storage,
+            repl,
+            transport,
+            shut_tx,
+            cancel,
+            _dir: dir,
+        }
+    }
+
+    async fn shutdown(self) {
+        let _ = self.shut_tx.send(true);
+        self.repl.shutdown().await;
+        self.transport.shutdown().await;
+        self.cancel.cancel();
+        self.storage.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn ui_peer_single_node_tab_and_sse() {
+    let h = UiHarness::start().await;
+    let cookie = ui_login(h.ui_addr, "op", "ui-secret-123").await.unwrap();
+
+    let (st, _, html_b) = send(
+        h.ui_addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/peer")
+            .header("cookie", &cookie)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let html = String::from_utf8(html_b.to_vec()).unwrap();
+    assert!(html.contains("Peer Replication"));
+    assert!(html.contains("MEGAREST_PEER_ENABLED=false"));
+
+    let (st, _, json_b) = send(
+        h.ui_addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/peer?format=json")
+            .header("cookie", &cookie)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let j: serde_json::Value = serde_json::from_slice(&json_b).unwrap();
+    assert_eq!(j["replication_enabled"], false);
+    assert_eq!(j["connection_state"], "disabled");
+    assert_eq!(j["role"], "standalone");
+
+    // Disabled peer actions fail cleanly with 400 on ?format=json
+    let (st, _, _) = send(
+        h.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/peer/resync?format=json")
+            .header("cookie", &cookie)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // /peer/events streams SSE frames cleanly on shutdown
+    let shut = h.shut_tx.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = shut.send(true);
+    });
+    let (st, hdr, sse_b) = send(
+        h.ui_addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/peer/events")
+            .header("cookie", &cookie)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hdr.get("content-type").unwrap(), "text/event-stream");
+    let sse_s = String::from_utf8_lossy(&sse_b);
+    assert!(sse_s.contains("data:"));
+    assert!(sse_s.contains("Standalone (Disabled)"));
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn ui_two_node_peer_actions_in_ui_config_tokens_portal_ui_users_and_quic_push() {
+    let certs_dir = tempfile::tempdir().unwrap();
+    let dir_a = certs_dir.path().join("a");
+    let dir_b = certs_dir.path().join("b");
+    let c_a = generate_self_signed_peer_cert(PeerKeyAlg::MlDsa65, "node-a", 365).unwrap();
+    let c_b = generate_self_signed_peer_cert(PeerKeyAlg::MlDsa65, "node-b", 365).unwrap();
+    write_peer_cert_files(&dir_a, &c_a, true).unwrap();
+    write_peer_cert_files(&dir_b, &c_b, true).unwrap();
+    let sha_a = hex::decode(&c_a.sha256_hex).unwrap().try_into().unwrap();
+    let sha_b = hex::decode(&c_b.sha256_hex).unwrap().try_into().unwrap();
+
+    let sock_a = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sock_b = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr_b = sock_b.local_addr().unwrap();
+
+    let base_pw = bcrypt::hash("initial-pw", 4).unwrap();
+    let init_cfg = format!(
+        "[[users]]\nname = \"seed\"\npassword_hash = \"{base_pw}\"\n\n[groups.seedgrp]\nreplicate = true\n"
+    );
+    let ui_pw = bcrypt::hash("ui-pass-123", 4).unwrap();
+    let init_ui = format!(
+        "[[users]]\nusername = \"op\"\npassword_hash = \"{ui_pw}\"\n"
+    );
+
+    let node_b = PeerUiNode::start(&init_cfg, &init_ui, sock_b, None, dir_b, sha_a).await;
+    let node_a = PeerUiNode::start(
+        &init_cfg,
+        &init_ui,
+        sock_a,
+        Some(addr_b.to_string()),
+        dir_a,
+        sha_b,
+    )
+    .await;
+
+    // Wait for PQC mTLS QUIC connection to establish
+    assert!(node_a.transport.wait_connected(Duration::from_secs(5)).await);
+    assert!(node_b.transport.wait_connected(Duration::from_secs(5)).await);
+
+    let cookie_a = ui_login(node_a.ui_addr, "op", "ui-pass-123").await.unwrap();
+    let cookie_b = ui_login(node_b.ui_addr, "op", "ui-pass-123").await.unwrap();
+
+    // 1. Live Tab 6 /peer JSON & resync
+    let (st, _, pj) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/peer?format=json")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pv: serde_json::Value = serde_json::from_slice(&pj).unwrap();
+    assert_eq!(pv["replication_enabled"], true);
+    assert_eq!(pv["connection_state"], "connected");
+    assert_eq!(pv["cluster_epoch"], 1);
+    assert!(pv["peer_node_id_hex"].as_str().is_some());
+
+    let (st, _, resync_b) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/peer/resync?format=json")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rep: serde_json::Value = serde_json::from_slice(&resync_b).unwrap();
+    assert!(rep.get("repos_checked").is_some());
+
+    // 2. Conflict flag visibility + typed confirmation clearing
+    node_a
+        .peer_state
+        .update_meta(|m| {
+            m.config_conflict = true;
+            Ok(())
+        })
+        .unwrap();
+    let (st, _, _) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/peer/conflicts/clear")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::from_static(b"target=config&confirm=WRONG")))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _, _) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/peer/conflicts/clear")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::from_static(
+                b"target=config&confirm=CLEAR+CONFLICT",
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert!(!node_a.peer_state.meta().config_conflict);
+
+    // 3. In-UI Group Create, Settings, Group Users, Capability Tokens & QUIC ConfigPush convergence
+    let (st, _, _) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/groups/create")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::from_static(
+                b"name=friends&backend=local&replicate=true&quota=1GiB&snapshot_schedule=6h&snapshot_retention=7d%3A14",
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert!(node_a.auth.snapshot().groups.contains_key("friends"));
+    assert!(node_a.auth.snapshot().groups["friends"].replicate);
+
+    let (st, _, _) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/groups/friends/settings")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::from_static(
+                b"replicate=true&quota=2GiB&snapshot_schedule=12h&snapshot_retention=14d",
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert_eq!(
+        node_a.auth.snapshot().groups["friends"].quota_bytes,
+        Some(2 * 1024 * 1024 * 1024)
+    );
+
+    // Group user add -> verify HTTP Basic Auth on main storage listener & Node B QUIC ConfigPush!
+    let (st, _, _) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/groups/friends/users/add")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::from_static(
+                b"username=friend1&password=friendpw1&can_delete=1",
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    let basic = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("friend1:friendpw1")
+    );
+    let (st, _, _) = send(
+        node_a.main_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/backup/friends/r1/?create=true")
+            .header("authorization", &basic)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Node B converged via QUIC ConfigPush!
+    let (st, _, _) = send(
+        node_b.main_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/backup/friends/r1b/?create=true")
+            .header("authorization", &basic)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Group user remove typed confirm check
+    let (st, _, _) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/groups/friends/users/remove")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::from_static(b"username=friend1&confirm=nope")))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _, _) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/groups/friends/users/remove")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::from_static(
+                b"username=friend1&confirm=friend1",
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+
+    // Capability token generate -> one-time flash -> works on /t/{mr1_...}/r2/ on Node A & B -> never re-displayed -> revoke
+    let (st, hdr, _) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/groups/friends/tokens/add")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::from_static(
+                b"id=laptop01&repos=r2&can_delete=1&expires_in=30d",
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    let flash_html = pop_flash_page(node_a.ui_addr, &cookie_a, &hdr, "/groups/friends").await;
+    let cap_secret = extract_token_prefixed(&flash_html, "mr1_");
+    // Second GET without flash never contains plaintext capability secret!
+    let (st, _, clean_html) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/groups/friends")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let clean_s = String::from_utf8(clean_html.to_vec()).unwrap();
+    assert!(clean_s.contains("laptop01"));
+    assert!(!clean_s.contains(&cap_secret));
+
+    // Create r2 via capability token on Node A (sync-created on Node B too), then verify /t/{secret}/r2/locks
+    // succeeds on BOTH Node A and Node B (via QUIC ConfigPush), while /r1/ is blocked (404)!
+    let (st_create, _, _) = send(
+        node_a.main_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/t/{cap_secret}/r2/?create=true"))
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_create, StatusCode::OK);
+
+    for addr in [node_a.main_addr, node_b.main_addr] {
+        let (st_ok, _, _) = send(
+            addr,
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/t/{cap_secret}/r2/locks/"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK);
+
+        let (st_denied, _, _) = send(
+            addr,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/t/{cap_secret}/r1/?create=true"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_denied, StatusCode::NOT_FOUND);
+    }
+
+    // Revoke capability token -> /t/{secret}/r2/ immediately rejected
+    let (st, _, _) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/groups/friends/tokens/revoke")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::from_static(
+                b"id=laptop01&confirm=laptop01",
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    let (st, _, _) = send(
+        node_a.main_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/t/{cap_secret}/r2/?create=true"))
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 4. Global users + Portal providers/users/invites + UI operators CRUD via /tools/*
+    let (st, _, _) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/tools/users/add")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::from_static(
+                b"username=guser&password=gpw",
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert!(node_a.auth.snapshot().global_users.contains_key("guser"));
+    let (st, _, _) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/tools/users/remove")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::from_static(
+                b"username=guser&confirm=guser",
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+
+    // Portal provider add -> redacted on /tools
+    let (st, _, _) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/tools/portal/providers/add")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::from_static(
+                b"id=authentik&kind=oidc&issuer=https%3A%2F%2Fauth.example.com%2F&client_id=cid1&client_secret=super-oauth-secret",
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    let (st, _, tools_b) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/tools")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let tools_s = String::from_utf8(tools_b.to_vec()).unwrap();
+    assert!(tools_s.contains("inline(redacted)"));
+    assert!(!tools_s.contains("super-oauth-secret"));
+
+    // Portal user add + update + invite create (one-time secret) + revoke + clean up
+    let (st, _, _) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/tools/portal/users/add")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::from_static(
+                b"username=Alice&password=ppw1&groups=friends&identities=authentik%3Aalice%40example.com",
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    let (st, _, _) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/tools/portal/users/update")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::from_static(
+                b"username=alice&groups=friends%2Cseedgrp",
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert_eq!(node_a.auth.snapshot().portal_users["alice"].groups.len(), 2);
+
+    let (st, inv_hdr, _) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/tools/portal/invites/add")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::from_static(
+                b"id=inv-u1&username=bob&groups=friends&ttl=48h",
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    let inv_flash = pop_flash_page(node_a.ui_addr, &cookie_a, &inv_hdr, "/tools").await;
+    let inv_secret = extract_token_prefixed(&inv_flash, "mri1_");
+    let (_, _, tools_clean) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/tools")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert!(!String::from_utf8(tools_clean.to_vec()).unwrap().contains(&inv_secret));
+
+    for (uri, body) in [
+        ("/tools/portal/invites/revoke", "id=inv-u1&confirm=inv-u1"),
+        ("/tools/portal/users/remove", "username=alice&confirm=alice"),
+        ("/tools/portal/providers/remove", "id=authentik&confirm=authentik"),
+    ] {
+        let (st, _, _) = send(
+            node_a.ui_addr,
+            Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header("cookie", &cookie_a)
+                .body(Full::new(Bytes::from_static(body.as_bytes())))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SEE_OTHER, "uri={uri}");
+    }
+
+    // UI operators CRUD: add ops2 -> login works on both Node A & Node B (via QUIC ConfigPush) -> passwd -> remove -> prevent last removal
+    let (st, _, _) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/tools/ui-users/add")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::from_static(b"username=ops2&password=op2pw1")))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert!(ui_login(node_a.ui_addr, "ops2", "op2pw1").await.is_ok());
+    assert!(ui_login(node_b.ui_addr, "ops2", "op2pw1").await.is_ok());
+
+    let (st, _, _) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/tools/ui-users/passwd")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::from_static(b"username=ops2&password=op2pw2")))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert!(ui_login(node_a.ui_addr, "ops2", "op2pw2").await.is_ok());
+    assert!(ui_login(node_a.ui_addr, "ops2", "op2pw1").await.is_err());
+
+    let (st, _, _) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/tools/ui-users/remove")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::from_static(b"username=ops2&confirm=ops2")))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+
+    // Cannot remove the last remaining UI operator (`op`)
+    let (st, _, _) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/tools/ui-users/remove")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::from_static(b"username=op&confirm=op")))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Group delete from config
+    let (st, _, _) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/groups/friends/delete")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::from_static(b"confirm=friends")))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert!(!node_a.auth.snapshot().groups.contains_key("friends"));
+
+    // 5. Break-glass standalone mode on Node A + Rebootstrap from Node A on Node B!
+    let (st, _, _) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/peer/break-glass")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::from_static(b"confirm=WRONG")))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _, _) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/peer/break-glass")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::from_static(
+                b"confirm=ENABLE+STANDALONE+MODE",
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert_eq!(node_a.peer_state.meta().cluster_epoch, 2);
+    assert!(node_a.peer_state.meta().standalone_mode);
+
+    // Wrong confirm 400 on Node B rebootstrap
+    let (st, _, _) = send(
+        node_b.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/peer/rebootstrap")
+            .header("cookie", &cookie_b)
+            .body(Full::new(Bytes::from_static(b"confirm=NOPE")))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Clear standalone_mode on Node A cleanly so QUIC reconnects at epoch 2, then rebootstrap Node B!
+    node_a.repl.exit_standalone_mode().unwrap();
+    let (st, _, rb_json) = send(
+        node_b.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/peer/rebootstrap?format=json")
+            .header("cookie", &cookie_b)
+            .body(Full::new(Bytes::from_static(
+                b"confirm=REBOOTSTRAP+FROM+PEER&epoch=2",
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "body={}", String::from_utf8_lossy(&rb_json));
+    assert_eq!(node_b.peer_state.meta().cluster_epoch, 2);
+
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn ui_group_bcachefs_snapshots_init_create_restore_409_and_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let base_path = dir.path().join("data");
+    std::fs::create_dir_all(&base_path).unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    let ui_users_path = dir.path().join("ui-users.toml");
+    std::fs::write(&cfg_path, "[groups.localgrp]\nbackend = \"local\"\n").unwrap();
+    let ui_hash = bcrypt::hash("ui-secret-123", 4).unwrap();
+    std::fs::write(
+        &ui_users_path,
+        format!("[[users]]\nusername = \"op\"\npassword_hash = \"{ui_hash}\"\n"),
+    )
+    .unwrap();
+
+    let validator = ConfigValidator::new(base_path.clone(), 1024 * 1024, None);
+    let config_store =
+        ConfigStore::local(cfg_path.clone(), ui_users_path.clone(), validator);
+    let doc = AuthConfigFile::load(&cfg_path).unwrap();
+    let compiled = CompiledAuth::from_file_doc(&doc, &base_path, 1024 * 1024).unwrap();
+    let auth = Arc::new(AuthStore::new(compiled, Duration::from_secs(60)));
+    let ui_users = Arc::new(UiUsersStore::load(&ui_users_path).unwrap());
+
+    let mock = MockBcachefsBackend::new(true, Some(10 * 1024 * 1024 * 1024));
+    let storage = Arc::new(
+        StorageManager::open_with_bcachefs_backend(
+            StorageConfig {
+                base_path: base_path.clone(),
+                pack_target_size: 4096,
+                bcachefs_snapshots: BcachefsSnapshotMode::Enabled,
+                min_free_bytes: 0,
+                ..StorageConfig::default()
+            },
+            CancellationToken::new(),
+            Arc::clone(&mock) as Arc<dyn crate::storage::bcachefs::BcachefsBackend>,
+        )
+        .unwrap(),
+    );
+
+    let rk = ObjectRepo {
+        group: "localgrp".to_string(),
+        repo: "host01".to_string(),
+    };
+    storage.local().create_repo(&rk, 4096).await.unwrap();
+    {
+        let g = storage.local().open_repo(&rk, 4096).await.unwrap();
+        g.put_blob_bytes(ObjectId::config(), b"snap-ui-cfg").await.unwrap();
+    }
+
+    let reloader = Arc::new(Reloader::with_config_store(
+        Arc::clone(&auth),
+        Arc::clone(&storage),
+        Arc::clone(&config_store),
+        None,
+    ));
+    config_store.attach_reloader(&reloader);
+
+    let handler = Arc::new(UiHandler::new(
+        ui_users,
+        Some(b"snap-ui-session-secret-32bytes!"),
+        Duration::from_secs(3600),
+    ));
+    let ui_tl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ui_addr = ui_tl.local_addr().unwrap();
+    let (shut_tx, shut_rx) = watch::channel(false);
+    let app = Arc::new(
+        AppState::new(
+            Arc::clone(&storage),
+            auth,
+            reloader,
+            Arc::new(HttpTelemetry::default()),
+            Arc::new(UiConfig {
+                enabled: true,
+                users_file: ui_users_path,
+                ..UiConfig::default()
+            }),
+            Vec::new(),
+            shut_rx.clone(),
+            None,
+        )
+        .with_ui_router(handler),
+    );
+    let h_srv = spawn_plain_tcp_listener_with_policy(
+        ui_tl,
+        app,
+        shut_rx,
+        ListenerPolicy::ui_only(ListenerKind::UiHttp),
+    );
+
+    let cookie = ui_login(ui_addr, "op", "ui-secret-123").await.unwrap();
+
+    // Init bcachefs group subvolume
+    let (st, _, _) = send(
+        ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/groups/localgrp/snapshots/init")
+            .header("cookie", &cookie)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+
+    // Create snapshot
+    let (st, _, _) = send(
+        ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/groups/localgrp/snapshots/create")
+            .header("cookie", &cookie)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+
+    // JSON snapshot status endpoint lists 1 snapshot containing host01
+    let (st, _, sj) = send(
+        ui_addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/groups/localgrp/snapshots?format=json")
+            .header("cookie", &cookie)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let snap_v: serde_json::Value = serde_json::from_slice(&sj).unwrap();
+    assert_eq!(snap_v["enabled"], true);
+    assert_eq!(snap_v["is_subvolume"], true);
+    let snap_name = snap_v["snapshots"][0]["name"].as_str().unwrap().to_string();
+    assert_eq!(snap_v["snapshots"][0]["repos"][0], "host01");
+
+    // Existing GET /groups/localgrp?format=json still returns Vec<RepoRowView>
+    let (st, _, gj) = send(
+        ui_addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/groups/localgrp?format=json")
+            .header("cookie", &cookie)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let g_arr: serde_json::Value = serde_json::from_slice(&gj).unwrap();
+    assert!(g_arr.is_array());
+
+    // Restore snapshot -> host01-restored -> repeat returns 409 Conflict!
+    let restore_body = format!("snapshot={snap_name}&source_repo=host01&target_repo=host01-restored");
+    let (st, _, _) = send(
+        ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/groups/localgrp/snapshots/restore")
+            .header("cookie", &cookie)
+            .body(Full::new(Bytes::from(restore_body.clone())))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert!(base_path.join("localgrp/host01-restored/packs").is_dir());
+
+    let (st, _, _) = send(
+        ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/groups/localgrp/snapshots/restore")
+            .header("cookie", &cookie)
+            .body(Full::new(Bytes::from(restore_body)))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Delete snapshot typed confirm: wrong -> 400, match -> 303 & removed
+    let (st, _, _) = send(
+        ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/groups/localgrp/snapshots/delete")
+            .header("cookie", &cookie)
+            .body(Full::new(Bytes::from(format!(
+                "snapshot={snap_name}&confirm=wrong"
+            ))))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _, _) = send(
+        ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/groups/localgrp/snapshots/delete")
+            .header("cookie", &cookie)
+            .body(Full::new(Bytes::from(format!(
+                "snapshot={snap_name}&confirm={snap_name}"
+            ))))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+
+    let (st, _, sj2) = send(
+        ui_addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/groups/localgrp/snapshots?format=json")
+            .header("cookie", &cookie)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&sj2).unwrap()["snapshots"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let _ = shut_tx.send(true);
+    let _ = h_srv.await;
+    storage.shutdown().await;
 }

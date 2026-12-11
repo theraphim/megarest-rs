@@ -92,7 +92,7 @@ pub struct ReplicationMetricsSnapshot {
     pub repos: Vec<RepoReplicationMetrics>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReconcileReport {
     pub repos_checked: usize,
     pub repos_bootstrapped: usize,

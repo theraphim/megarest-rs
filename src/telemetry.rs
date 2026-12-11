@@ -156,6 +156,18 @@ fn describe_all_metrics() {
         "megarest_config_store_sync_total",
         "ConfigStore write and poll sync operations by backend and result"
     );
+    metrics::describe_counter!(
+        "megarest_portal_logins_total",
+        "User Portal login attempts by authentication method and result"
+    );
+    metrics::describe_counter!(
+        "megarest_portal_invites_total",
+        "User Portal single-use invite lifecycle events by result"
+    );
+    metrics::describe_counter!(
+        "megarest_portal_actions_total",
+        "User Portal self-service actions by action and result"
+    );
     metrics::describe_gauge!(
         "megarest_bcachefs_snapshots_count",
         "Number of managed read-only bcachefs subvolume snapshots per group"
@@ -589,6 +601,31 @@ pub fn record_config_store_sync(backend: &'static str, result: &'static str) {
     metrics::counter!(
         "megarest_config_store_sync_total",
         "backend" => backend,
+        "result" => result
+    )
+    .increment(1);
+}
+
+pub fn record_portal_login(method: &str, result: &str) {
+    let _ = init_prometheus();
+    metrics::counter!(
+        "megarest_portal_logins_total",
+        "method" => method.to_string(),
+        "result" => result.to_string()
+    )
+    .increment(1);
+}
+
+pub fn record_portal_invite(result: &'static str) {
+    let _ = init_prometheus();
+    metrics::counter!("megarest_portal_invites_total", "result" => result).increment(1);
+}
+
+pub fn record_portal_action(action: &'static str, result: &'static str) {
+    let _ = init_prometheus();
+    metrics::counter!(
+        "megarest_portal_actions_total",
+        "action" => action,
         "result" => result
     )
     .increment(1);

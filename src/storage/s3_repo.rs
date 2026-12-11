@@ -971,10 +971,14 @@ impl S3GroupClient {
 
         let mut per_repo: HashMap<String, RepoStats> = HashMap::new();
         let mut stream = self.store.list(list_prefix.as_ref());
-        while let Some(item) = stream.next().await {
-            if cancel.is_cancelled() {
-                return Err(StorageError::Cancelled);
-            }
+        loop {
+            let next = tokio::select! {
+                _ = cancel.cancelled() => return Err(StorageError::Cancelled),
+                item = stream.next() => item,
+            };
+            let Some(item) = next else {
+                break;
+            };
             let meta = item.map_err(|e| {
                 self.counters.list_err.fetch_add(1, Ordering::Relaxed);
                 StorageError::Other(format!("s3 warm list failed: {e}"))

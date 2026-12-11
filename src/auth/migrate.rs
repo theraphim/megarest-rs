@@ -187,6 +187,9 @@ pub fn migrate_go_config(go_toml: &str) -> Result<MigrationReport, String> {
         config: AuthConfigFile {
             meta: None,
             users,
+            portal_users: Vec::new(),
+            portal_providers: Vec::new(),
+            portal_invites: Vec::new(),
             default,
             groups,
         },

@@ -81,8 +81,12 @@ enum Command {
         #[arg(long, short = 'j', default_value_t = 1)]
         concurrency: usize,
     },
-    /// Manage PQC peer mTLS identities and cluster state
+    /// Manage PQC peer mTLS identities, status, resync, and recovery
     Peer(megarest::cli::peer::PeerArgs),
+    /// Manage UI operator accounts (ui-users.toml or S3 ConfigStore)
+    UiUser(megarest::cli::ui_user::UiUserArgs),
+    /// Manage bcachefs group subvolumes and read-only snapshots
+    Snapshot(megarest::cli::snapshot::SnapshotArgs),
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -166,6 +170,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::Peer(args) => {
             megarest::cli::peer::run_peer(args)?;
+        }
+        Command::UiUser(args) => {
+            megarest::cli::ui_user::run_ui_user(args)?;
+        }
+        Command::Snapshot(args) => {
+            megarest::cli::snapshot::run_snapshot(args)?;
         }
     }
 
