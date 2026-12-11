@@ -11,6 +11,8 @@ pub struct TlsCertInfo {
     pub subject: String,
     pub issuer: String,
     pub serial_hex: String,
+    pub sig_alg: String,
+    pub key_alg: String,
     pub not_before_epoch: i64,
     pub not_after_epoch: i64,
     pub not_before_rfc3339: String,
@@ -58,7 +60,8 @@ pub fn parse_x509_leaf(der: &[u8], chain_len: usize) -> Result<TlsCertInfo, Stri
     cur = rest;
 
     // signature AlgorithmIdentifier
-    let (_, rest) = expect_tag(cur, 0x30, "signature AlgorithmIdentifier")?;
+    let (sig_alg_raw, rest) = expect_tag(cur, 0x30, "signature AlgorithmIdentifier")?;
+    let sig_alg = parse_sig_algorithm_id(sig_alg_raw)?;
     cur = rest;
 
     // issuer Name
@@ -83,7 +86,8 @@ pub fn parse_x509_leaf(der: &[u8], chain_len: usize) -> Result<TlsCertInfo, Stri
     cur = rest;
 
     // subjectPublicKeyInfo
-    let (_, rest) = expect_tag(cur, 0x30, "subjectPublicKeyInfo")?;
+    let (spki_raw, rest) = expect_tag(cur, 0x30, "subjectPublicKeyInfo")?;
+    let key_alg = parse_spki_key_algorithm(spki_raw)?;
     cur = rest;
 
     let mut sans = Vec::new();
@@ -107,6 +111,8 @@ pub fn parse_x509_leaf(der: &[u8], chain_len: usize) -> Result<TlsCertInfo, Stri
         subject,
         issuer,
         serial_hex,
+        sig_alg,
+        key_alg,
         not_before_epoch,
         not_after_epoch,
         not_before_rfc3339,
@@ -115,6 +121,58 @@ pub fn parse_x509_leaf(der: &[u8], chain_len: usize) -> Result<TlsCertInfo, Stri
         chain_len,
         sha256_fingerprint: fingerprint,
     })
+}
+
+fn common_alg_oid_name(oid: &[u8]) -> Option<&'static str> {
+    match oid {
+        [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11] => Some("ML-DSA-44"),
+        [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12] => Some("ML-DSA-65"),
+        [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13] => Some("ML-DSA-87"),
+        [0x2B, 0x65, 0x70] => Some("Ed25519"),
+        [0x2B, 0x65, 0x71] => Some("Ed448"),
+        _ => None,
+    }
+}
+
+fn parse_sig_algorithm_id(alg_body: &[u8]) -> Result<String, String> {
+    let (oid, _params) = expect_tag(alg_body, 0x06, "AlgorithmIdentifier.algorithm")?;
+    if let Some(common) = common_alg_oid_name(oid) {
+        return Ok(common.to_string());
+    }
+    let name = match oid {
+        [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02] => "ECDSA-SHA256",
+        [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03] => "ECDSA-SHA384",
+        [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x04] => "ECDSA-SHA512",
+        [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B] => "RSA-SHA256",
+        [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C] => "RSA-SHA384",
+        [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D] => "RSA-SHA512",
+        [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A] => "RSA-PSS",
+        _ => return Ok(format_oid(oid)),
+    };
+    Ok(name.to_string())
+}
+
+fn parse_spki_key_algorithm(spki_body: &[u8]) -> Result<String, String> {
+    let (alg_seq, _pub_key_rest) = expect_tag(spki_body, 0x30, "SPKI.algorithm")?;
+    let (oid, params) = expect_tag(alg_seq, 0x06, "SPKI.algorithm.oid")?;
+    if let Some(common) = common_alg_oid_name(oid) {
+        return Ok(common.to_string());
+    }
+    if oid == [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01] {
+        if let Ok((0x06, curve_oid, _)) = read_tlv(params) {
+            return Ok(match curve_oid {
+                [0x2B, 0x81, 0x04, 0x00, 0x22] => "ECDSA-P384".to_string(),
+                [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07] => "ECDSA-P256".to_string(),
+                [0x2B, 0x81, 0x04, 0x00, 0x23] => "ECDSA-P521".to_string(),
+                _ => "ECDSA".to_string(),
+            });
+        }
+        return Ok("ECDSA".to_string());
+    }
+    if oid == [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01] {
+        return Ok("RSA".to_string());
+    }
+    Ok(format_oid(oid))
 }
 
 fn read_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), String> {
@@ -422,7 +480,7 @@ mod tests {
 
     #[test]
     fn parses_subject_o_ou_cn_ipv6_san_and_generalized_time() {
-        crate::http::install_ring_provider();
+        crate::http::install_crypto_provider();
         let dir = tempfile::tempdir().unwrap();
         let cert = dir.path().join("multi.pem");
         let key = dir.path().join("multi.key.pem");
@@ -479,6 +537,8 @@ mod tests {
             "O=MegaRest Org, OU=Storage Team, CN=megarest.example.org"
         );
         assert_eq!(info.issuer, info.subject);
+        assert_eq!(info.sig_alg, "Ed25519");
+        assert_eq!(info.key_alg, "Ed25519");
         assert!(info.not_after_rfc3339.starts_with("205"));
         assert_eq!(
             info.sans,
@@ -489,6 +549,44 @@ mod tests {
                 "IP:::1".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn parses_p384_signature_and_curve_algorithms() {
+        crate::http::install_crypto_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let cert = dir.path().join("p384.pem");
+        let key = dir.path().join("p384.key.pem");
+        let st = Command::new("/usr/bin/openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:secp384r1",
+                "-keyout",
+                key.to_str().unwrap(),
+                "-out",
+                cert.to_str().unwrap(),
+                "-nodes",
+                "-days",
+                "30",
+                "-subj",
+                "/CN=p384.example.org",
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        let ck = load_certified_key_from_pem(&cert, &key).unwrap();
+        let info = from_certified_key(&ck).unwrap();
+        assert!(
+            info.sig_alg.starts_with("ECDSA-SHA"),
+            "unexpected sig_alg: {}",
+            info.sig_alg
+        );
+        assert_eq!(info.key_alg, "ECDSA-P384");
     }
 
     #[test]

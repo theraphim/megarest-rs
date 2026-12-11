@@ -100,6 +100,26 @@ fn describe_all_metrics() {
         "megarest_quota_rejections_total",
         "Upload quota and free-space rejections by reason"
     );
+    metrics::describe_gauge!(
+        "megarest_peer_connected",
+        "Whether PQC QUIC peer transport is currently connected (1 or 0)"
+    );
+    metrics::describe_gauge!(
+        "megarest_peer_rtt_seconds",
+        "Latest peer QUIC ping round-trip time in seconds"
+    );
+    metrics::describe_gauge!(
+        "megarest_peer_cluster_epoch",
+        "Current cluster fencing epoch from .peer-state.redb"
+    );
+    metrics::describe_gauge!(
+        "megarest_peer_standalone_mode",
+        "Whether node is operating in fenced break-glass standalone mode (1 or 0)"
+    );
+    metrics::describe_gauge!(
+        "megarest_peer_needs_rebootstrap",
+        "Whether peer transport requires rebootstrap due to cluster epoch mismatch (1 or 0)"
+    );
 
     metrics::describe_gauge!(
         "megarest_repo_disk_bytes",
@@ -430,4 +450,26 @@ pub fn record_auth_token_request(result: &'static str) {
 pub fn record_quota_rejection(reason: &'static str) {
     let _ = init_prometheus();
     metrics::counter!("megarest_quota_rejections_total", "reason" => reason).increment(1);
+}
+
+/// Synchronizes memory-only peer replication gauges from a cached [`crate::peer::PeerLinkStatus`].
+pub fn refresh_peer_metrics(status: &crate::peer::PeerLinkStatus) {
+    use crate::peer::PeerConnectionState;
+    let _ = init_prometheus();
+    let connected = if status.state == PeerConnectionState::Connected {
+        1.0
+    } else {
+        0.0
+    };
+    let needs_rebootstrap = if status.state == PeerConnectionState::NeedsRebootstrap {
+        1.0
+    } else {
+        0.0
+    };
+    metrics::gauge!("megarest_peer_connected").set(connected);
+    metrics::gauge!("megarest_peer_rtt_seconds").set(status.rtt_ms.unwrap_or(0.0) / 1000.0);
+    metrics::gauge!("megarest_peer_cluster_epoch").set(status.cluster_epoch as f64);
+    metrics::gauge!("megarest_peer_standalone_mode")
+        .set(if status.standalone_mode { 1.0 } else { 0.0 });
+    metrics::gauge!("megarest_peer_needs_rebootstrap").set(needs_rebootstrap);
 }

@@ -1,0 +1,13 @@
+# Optional QUIC UDP listener for 2-node PQC peer replication (FileDescriptorName=peer-quic).
+# Instantiate per-address or per-port, e.g.:
+#   systemctl enable --now megarest-peer@18443.socket
+[Unit]
+Description=MegaRest PQC Peer Replication QUIC UDP Socket (%I)
+
+[Socket]
+ListenDatagram=%I
+Service=megarest.service
+FileDescriptorName=peer-quic
+
+[Install]
+WantedBy=sockets.target

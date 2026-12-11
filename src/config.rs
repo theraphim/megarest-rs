@@ -228,6 +228,37 @@ impl Default for UiConfig {
 }
 
 #[derive(Debug, Clone)]
+pub struct PeerConfig {
+    pub enabled: bool,
+    pub listen_quic: Vec<String>,
+    pub endpoint: Option<String>,
+    pub tls_cert_file: Option<PathBuf>,
+    pub tls_key_file: Option<PathBuf>,
+    pub cert_sha256: Option<[u8; 32]>,
+    pub concurrency: usize,
+    pub max_bandwidth_bytes_per_sec: u64,
+    pub sync_timeout: Duration,
+    pub reconcile_interval: Duration,
+}
+
+impl Default for PeerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen_quic: Vec::new(),
+            endpoint: None,
+            tls_cert_file: None,
+            tls_key_file: None,
+            cert_sha256: None,
+            concurrency: 4,
+            max_bandwidth_bytes_per_sec: 0,
+            sync_timeout: Duration::from_secs(5),
+            reconcile_interval: Duration::from_secs(24 * 3600),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Config {
     pub storage: StorageConfig,
     pub auth_config_file: PathBuf,
@@ -239,7 +270,7 @@ pub struct Config {
     pub tls_cert_file: Option<PathBuf>,
     pub tls_key_file: Option<PathBuf>,
     pub ui: UiConfig,
-    pub peer_enabled: bool,
+    pub peer: PeerConfig,
     pub log_level: String,
 }
 
@@ -256,7 +287,7 @@ impl Default for Config {
             tls_cert_file: None,
             tls_key_file: None,
             ui: UiConfig::default(),
-            peer_enabled: false,
+            peer: PeerConfig::default(),
             log_level: "info".to_string(),
         }
     }
@@ -300,6 +331,20 @@ pub struct RedactedUiConfig {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct RedactedPeerConfig {
+    pub enabled: bool,
+    pub listen_quic: Vec<String>,
+    pub endpoint: Option<String>,
+    pub tls_cert_file: Option<String>,
+    pub tls_key_file: Option<String>,
+    pub cert_sha256_hex: Option<String>,
+    pub concurrency: usize,
+    pub max_bandwidth_bytes_per_sec: u64,
+    pub sync_timeout_secs: u64,
+    pub reconcile_interval_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct RedactedConfigSummary {
     pub storage: RedactedStorageConfig,
     pub auth_config_file: String,
@@ -311,7 +356,7 @@ pub struct RedactedConfigSummary {
     pub tls_cert_file: Option<String>,
     pub tls_key_file: Option<String>,
     pub ui: RedactedUiConfig,
-    pub peer_enabled: bool,
+    pub peer: RedactedPeerConfig,
     pub log_level: String,
 }
 
@@ -480,7 +525,68 @@ impl Config {
             cfg.storage.s3_stats_refresh_interval = parse_duration(v)?;
         }
 
-        cfg.peer_enabled = parse_bool_opt(get("MEGAREST_PEER_ENABLED"), false)?;
+        cfg.peer.enabled = parse_bool_opt(get("MEGAREST_PEER_ENABLED"), false)?;
+        if let Some(v) = get("MEGAREST_LISTEN_PEER_QUIC") {
+            cfg.peer.listen_quic = split_csv(v);
+        }
+        if let Some(v) = get("MEGAREST_PEER_ENDPOINT") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.peer.endpoint = Some(trimmed.to_string());
+            }
+        }
+        cfg.peer.tls_cert_file = get("MEGAREST_PEER_TLS_CERT_FILE").map(PathBuf::from);
+        cfg.peer.tls_key_file = get("MEGAREST_PEER_TLS_KEY_FILE").map(PathBuf::from);
+        if let Some(v) = get("MEGAREST_PEER_CERT_SHA256") {
+            let normalized = v.trim().to_ascii_lowercase();
+            let digest = crate::storage::parse_hex_sha256(&normalized)
+                .map_err(|e| format!("invalid MEGAREST_PEER_CERT_SHA256: {e}"))?;
+            cfg.peer.cert_sha256 = Some(digest);
+        }
+        if let Some(v) = get("MEGAREST_PEER_CONCURRENCY") {
+            let c: usize = v
+                .parse()
+                .map_err(|e| format!("invalid MEGAREST_PEER_CONCURRENCY {v:?}: {e}"))?;
+            if c == 0 {
+                return Err("MEGAREST_PEER_CONCURRENCY must be >= 1".to_string());
+            }
+            cfg.peer.concurrency = c;
+        }
+        if let Some(v) = get("MEGAREST_PEER_MAX_BANDWIDTH") {
+            cfg.peer.max_bandwidth_bytes_per_sec = parse_bandwidth_bytes_per_sec(v)
+                .map_err(|e| format!("invalid MEGAREST_PEER_MAX_BANDWIDTH: {e}"))?;
+        }
+        if let Some(v) = get("MEGAREST_PEER_SYNC_TIMEOUT") {
+            let d = parse_duration(v)?;
+            if d.is_zero() {
+                return Err("MEGAREST_PEER_SYNC_TIMEOUT must be greater than zero".to_string());
+            }
+            cfg.peer.sync_timeout = d;
+        }
+        if let Some(v) = get("MEGAREST_PEER_RECONCILE_INTERVAL") {
+            cfg.peer.reconcile_interval = parse_duration(v)?;
+        }
+
+        if cfg.peer.enabled {
+            if cfg.peer.tls_cert_file.is_none() {
+                return Err(
+                    "MEGAREST_PEER_ENABLED=true requires MEGAREST_PEER_TLS_CERT_FILE to be set"
+                        .to_string(),
+                );
+            }
+            if cfg.peer.tls_key_file.is_none() {
+                return Err(
+                    "MEGAREST_PEER_ENABLED=true requires MEGAREST_PEER_TLS_KEY_FILE to be set"
+                        .to_string(),
+                );
+            }
+            if cfg.peer.cert_sha256.is_none() {
+                return Err(
+                    "MEGAREST_PEER_ENABLED=true requires MEGAREST_PEER_CERT_SHA256 to be set"
+                        .to_string(),
+                );
+            }
+        }
 
         if let Some(v) = get("MEGAREST_LISTEN_HTTP") {
             cfg.listen_http = split_csv(v);
@@ -614,10 +720,45 @@ impl Config {
                     .collect(),
                 slow_request_threshold_ms: self.ui.slow_request_threshold.as_millis() as u64,
             },
-            peer_enabled: self.peer_enabled,
+            peer: RedactedPeerConfig {
+                enabled: self.peer.enabled,
+                listen_quic: self.peer.listen_quic.clone(),
+                endpoint: self.peer.endpoint.clone(),
+                tls_cert_file: self
+                    .peer
+                    .tls_cert_file
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
+                tls_key_file: self
+                    .peer
+                    .tls_key_file
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
+                cert_sha256_hex: self.peer.cert_sha256.map(hex::encode),
+                concurrency: self.peer.concurrency,
+                max_bandwidth_bytes_per_sec: self.peer.max_bandwidth_bytes_per_sec,
+                sync_timeout_secs: self.peer.sync_timeout.as_secs(),
+                reconcile_interval_secs: self.peer.reconcile_interval.as_secs(),
+            },
             log_level: self.log_level.clone(),
         }
     }
+}
+
+fn parse_bandwidth_bytes_per_sec(s: &str) -> Result<u64, String> {
+    let t = s.trim();
+    if t.is_empty() {
+        return Err("empty bandwidth value".to_string());
+    }
+    let lower = t.to_ascii_lowercase();
+    let stripped = if lower.ends_with("/sec") {
+        &t[..t.len() - 4]
+    } else if lower.ends_with("/s") {
+        &t[..t.len() - 2]
+    } else {
+        t
+    };
+    parse_bytes(stripped)
 }
 
 pub fn validate_pack_target_size(bytes: u64) -> Result<(), String> {
@@ -807,6 +948,18 @@ mod tests {
         m.insert("MEGAREST_MIN_FREE_BYTES".into(), "20GiB".into());
         m.insert("MEGAREST_S3_STATS_REFRESH_INTERVAL".into(), "2m".into());
         m.insert("MEGAREST_PEER_ENABLED".into(), "true".into());
+        m.insert("MEGAREST_LISTEN_PEER_QUIC".into(), "0.0.0.0:18443".into());
+        m.insert("MEGAREST_PEER_ENDPOINT".into(), "colo.example.org:18443".into());
+        m.insert("MEGAREST_PEER_TLS_CERT_FILE".into(), "/etc/megarest/peer.crt".into());
+        m.insert("MEGAREST_PEER_TLS_KEY_FILE".into(), "/etc/megarest/peer.key".into());
+        m.insert(
+            "MEGAREST_PEER_CERT_SHA256".into(),
+            "AABBCCDD00112233445566778899AABBCCDDEEFF00112233445566778899AABB".into(),
+        );
+        m.insert("MEGAREST_PEER_CONCURRENCY".into(), "8".into());
+        m.insert("MEGAREST_PEER_MAX_BANDWIDTH".into(), "20MiB/s".into());
+        m.insert("MEGAREST_PEER_SYNC_TIMEOUT".into(), "7s".into());
+        m.insert("MEGAREST_PEER_RECONCILE_INTERVAL".into(), "12h".into());
         m.insert("MEGAREST_AUTH_CACHE_TTL".into(), "30s".into());
         m.insert("MEGAREST_UI_ENABLED".into(), "true".into());
         m.insert("MEGAREST_UI_ON_MAIN".into(), "false".into());
@@ -834,12 +987,22 @@ mod tests {
         assert_eq!(cfg.storage.trash_retention, Duration::from_secs(14 * 86_400));
         assert_eq!(cfg.storage.min_free_bytes, 20 * 1024 * 1024 * 1024);
         assert_eq!(cfg.storage.s3_stats_refresh_interval, Duration::from_secs(120));
-        assert!(cfg.peer_enabled);
+        assert!(cfg.peer.enabled);
+        assert_eq!(cfg.peer.listen_quic, vec!["0.0.0.0:18443"]);
+        assert_eq!(cfg.peer.endpoint.as_deref(), Some("colo.example.org:18443"));
+        assert_eq!(cfg.peer.concurrency, 8);
+        assert_eq!(cfg.peer.max_bandwidth_bytes_per_sec, 20 * 1024 * 1024);
+        assert_eq!(cfg.peer.sync_timeout, Duration::from_secs(7));
+        assert_eq!(cfg.peer.reconcile_interval, Duration::from_secs(12 * 3600));
         assert_eq!(cfg.auth_cache_ttl, Duration::from_secs(30));
 
         let summary = cfg.redacted_summary();
         assert!(summary.ui.has_session_secret);
-        assert!(summary.peer_enabled);
+        assert!(summary.peer.enabled);
+        assert_eq!(
+            summary.peer.cert_sha256_hex.as_deref(),
+            Some("aabbccdd00112233445566778899aabbccddeeff00112233445566778899aabb")
+        );
         assert_eq!(summary.storage.min_free_bytes, 20 * 1024 * 1024 * 1024);
         assert_eq!(summary.storage.s3_stats_refresh_interval_secs, 120);
         let json = serde_json::to_string(&summary).unwrap();
@@ -872,6 +1035,21 @@ mod tests {
         assert_eq!(
             Config::from_map(&conf_dir).unwrap().auth_config_file,
             PathBuf::from("/custom/auth.toml")
+        );
+
+        let mut bad_peer_missing = HashMap::new();
+        bad_peer_missing.insert("MEGAREST_PEER_ENABLED".into(), "true".into());
+        assert!(Config::from_map(&bad_peer_missing).is_err());
+
+        let mut bad_pin = HashMap::new();
+        bad_pin.insert("MEGAREST_PEER_CERT_SHA256".into(), "not-hex".into());
+        assert!(Config::from_map(&bad_pin).is_err());
+
+        let mut bw = HashMap::new();
+        bw.insert("MEGAREST_PEER_MAX_BANDWIDTH".into(), "50MiB/SEC".into());
+        assert_eq!(
+            Config::from_map(&bw).unwrap().peer.max_bandwidth_bytes_per_sec,
+            50 * 1024 * 1024
         );
     }
 }

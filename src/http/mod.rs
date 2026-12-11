@@ -28,9 +28,8 @@ use tokio_rustls::TlsAcceptor;
 use handlers::{AppState, handle_request_with_meta};
 use telemetry::{ListenerKind, ListenerPolicy, PeerInfo};
 
-#[allow(deprecated)]
-pub fn install_ring_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+pub fn install_crypto_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 #[derive(Debug)]
@@ -92,8 +91,7 @@ pub fn load_certified_key_from_pem(
         .map_err(|e| format!("parse key {}: {e}", key_path.display()))?
         .ok_or_else(|| format!("no private key found in {}", key_path.display()))?;
 
-    #[allow(deprecated)]
-    let signing_key = rustls::crypto::ring::sign::any_supported_type(&key_der)
+    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key_der)
         .map_err(|e| format!("unsupported TLS private key {}: {e}", key_path.display()))?;
     Ok(CertifiedKey::new(certs, signing_key))
 }

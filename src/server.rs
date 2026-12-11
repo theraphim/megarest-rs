@@ -18,10 +18,11 @@ use crate::config::{Config, UiConfig};
 use crate::http::handlers::{AppState, UiRouter};
 use crate::http::telemetry::{HttpTelemetry, ListenerDescription, ListenerKind, ListenerPolicy};
 use crate::http::{
-    DynamicCertResolver, build_tls_acceptor, install_ring_provider,
+    DynamicCertResolver, build_tls_acceptor, install_crypto_provider,
     spawn_plain_tcp_listener_with_policy, spawn_tls_tcp_listener_with_policy,
     spawn_unix_listener_with_policy,
 };
+use crate::peer::{DefaultPeerRpcHandler, PeerTransport};
 use crate::reload::{ReloadTrigger, Reloader};
 use crate::storage::fd_cache::statvfs;
 use crate::storage::multi_repo::StorageManager;
@@ -42,6 +43,7 @@ struct CollectedListeners {
     unix: Vec<UnixListener>,
     ui_http: Vec<TcpListener>,
     ui_unix: Vec<UnixListener>,
+    peer_udp: Vec<std::net::UdpSocket>,
     created_unix_paths: Vec<PathBuf>,
 }
 
@@ -69,6 +71,7 @@ fn collect_listeners(cfg: &Config) -> Result<CollectedListeners, String> {
         unix: Vec::new(),
         ui_http: Vec::new(),
         ui_unix: Vec::new(),
+        peer_udp: Vec::new(),
         created_unix_paths: Vec::new(),
     };
 
@@ -85,6 +88,31 @@ fn collect_listeners(cfg: &Config) -> Result<CollectedListeners, String> {
             let addr = sock
                 .local_addr()
                 .map_err(|e| format!("systemd fd {raw_fd} ({fdname}) getsockname: {e}"))?;
+
+            if sock_type == Type::DGRAM {
+                if fdname == "peer-quic" || fdname.is_empty() {
+                    if cfg.peer.enabled {
+                        let std_udp: std::net::UdpSocket = sock.into();
+                        tracing::info!(
+                            fd = raw_fd,
+                            name = %fdname,
+                            local_addr = ?std_udp.local_addr(),
+                            "activated systemd peer QUIC UDP socket"
+                        );
+                        out.peer_udp.push(std_udp);
+                    } else {
+                        tracing::warn!(
+                            fd = raw_fd,
+                            name = %fdname,
+                            "ignoring systemd datagram socket because MEGAREST_PEER_ENABLED=false"
+                        );
+                    }
+                    continue;
+                }
+                return Err(format!(
+                    "unsupported systemd datagram socket {fdname:?} (fd {raw_fd})"
+                ));
+            }
 
             if sock_type != Type::STREAM {
                 return Err(format!(
@@ -193,6 +221,17 @@ fn collect_listeners(cfg: &Config) -> Result<CollectedListeners, String> {
         out.created_unix_paths.push(path.clone());
     }
 
+    if cfg.peer.enabled {
+        for addr_str in &cfg.peer.listen_quic {
+            let std_udp = std::net::UdpSocket::bind(addr_str)
+                .map_err(|e| format!("bind MEGAREST_LISTEN_PEER_QUIC {addr_str}: {e}"))?;
+            std_udp
+                .set_nonblocking(true)
+                .map_err(|e| format!("nonblocking peer UDP {addr_str}: {e}"))?;
+            out.peer_udp.push(std_udp);
+        }
+    }
+
     if out.plain_tcp.is_empty() && out.tls_tcp.is_empty() && out.unix.is_empty() {
         let std_tl = std::net::TcpListener::bind("127.0.0.1:18183")
             .map_err(|e| format!("bind default 127.0.0.1:18183: {e}"))?;
@@ -293,7 +332,7 @@ pub async fn serve(
     config_env_file: Option<&Path>,
     ui_setup: Option<UiSetupFn>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    install_ring_provider();
+    install_crypto_provider();
 
     let cfg = Config::from_env_file_and_env(config_env_file)?;
     telemetry::init_tracing(&cfg.log_level);
@@ -317,7 +356,7 @@ pub async fn serve(
         "loaded auth and group configuration"
     );
 
-    let _peer_state = open_peer_state_if_enabled(&cfg)?;
+    let peer_state = open_peer_state_if_enabled(&cfg)?;
 
     let root_cancel = CancellationToken::new();
     let storage = Arc::new(StorageManager::open(
@@ -329,14 +368,53 @@ pub async fn serve(
     storage.sync_groups(&auth.snapshot(), true).await?;
     storage.spawn_background_tasks().await;
 
+    let mut listeners = collect_listeners(&cfg)?;
+
+    let peer_transport = if let Some(ref ps) = peer_state {
+        let free_storage = Arc::clone(&storage);
+        let free_fn = Arc::new(move || free_storage.cached_free_bytes());
+        let groups_auth = Arc::clone(&auth);
+        let groups_fn = Arc::new(move || {
+            groups_auth
+                .snapshot()
+                .groups
+                .values()
+                .filter(|g| g.replicate)
+                .map(|g| g.name.clone())
+                .collect()
+        });
+        let pt = PeerTransport::start(
+            cfg.peer.clone(),
+            Arc::clone(ps),
+            std::mem::take(&mut listeners.peer_udp),
+            free_fn,
+            groups_fn,
+            Arc::new(DefaultPeerRpcHandler),
+            root_cancel.child_token(),
+        )?;
+        tracing::info!(
+            node_id = %pt.status().node_id_hex,
+            cluster_epoch = pt.status().cluster_epoch,
+            local_addrs = ?pt.local_addrs(),
+            endpoint = ?cfg.peer.endpoint,
+            "started PQC QUIC peer transport"
+        );
+        Some(pt)
+    } else {
+        None
+    };
+
     let upkeep_storage = Arc::clone(&storage);
     let upkeep_auth = Arc::clone(&auth);
+    let upkeep_peer = peer_transport.clone();
     let upkeep_hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         telemetry::refresh_storage_metrics(&upkeep_storage, &upkeep_auth);
+        if let Some(ref pt) = upkeep_peer {
+            telemetry::refresh_peer_metrics(&pt.status());
+        }
     });
     telemetry::register_upkeep_hook(&upkeep_hook);
 
-    let listeners = collect_listeners(&cfg)?;
     let cert_resolver = if !listeners.tls_tcp.is_empty() {
         let cert_p = cfg
             .tls_cert_file
@@ -557,8 +635,11 @@ pub async fn serve(
 
     send_sd_status(&[
         NotifyState::Stopping,
-        NotifyState::Status("Flushing repositories and closing storage..."),
+        NotifyState::Status("Stopping peer transport and flushing storage..."),
     ]);
+    if let Some(pt) = peer_transport {
+        pt.shutdown().await;
+    }
     storage.shutdown().await;
 
     for p in listeners.created_unix_paths {
@@ -572,7 +653,7 @@ pub async fn serve(
 }
 
 fn open_peer_state_if_enabled(cfg: &Config) -> Result<Option<Arc<PeerStateStore>>, String> {
-    if !cfg.peer_enabled {
+    if !cfg.peer.enabled {
         return Ok(None);
     }
     let store = PeerStateStore::open_existing(&cfg.storage.base_path)
@@ -592,15 +673,15 @@ mod tests {
         cfg.storage.base_path = dir.path().to_path_buf();
 
         // Single-node default never opens or creates .peer-state.redb.
-        cfg.peer_enabled = false;
+        cfg.peer.enabled = false;
         assert!(open_peer_state_if_enabled(&cfg).unwrap().is_none());
         assert!(!dir.path().join(PEER_STATE_FILENAME).exists());
 
         // Peer enabled on uninitialized directory fails fast without creating a DB.
-        cfg.peer_enabled = true;
+        cfg.peer.enabled = true;
         let err = open_peer_state_if_enabled(&cfg)
             .err()
-            .expect("peer_enabled=true without .peer-state.redb must fail startup");
+            .expect("peer.enabled=true without .peer-state.redb must fail startup");
         assert!(err.contains("peer init"), "unexpected error: {err}");
         assert!(!dir.path().join(PEER_STATE_FILENAME).exists());
 
@@ -608,6 +689,26 @@ mod tests {
         let init = PeerStateStore::init_on_base_path(dir.path()).unwrap();
         drop(init);
         assert!(open_peer_state_if_enabled(&cfg).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn collect_listeners_binds_peer_udp_only_when_peer_enabled() {
+        let mut cfg = Config {
+            listen_http: vec!["127.0.0.1:0".to_string()],
+            peer: crate::config::PeerConfig {
+                listen_quic: vec!["127.0.0.1:0".to_string()],
+                enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let single = collect_listeners(&cfg).unwrap();
+        assert!(single.peer_udp.is_empty());
+
+        cfg.peer.enabled = true;
+        let peered = collect_listeners(&cfg).unwrap();
+        assert_eq!(peered.peer_udp.len(), 1);
     }
 
     #[test]

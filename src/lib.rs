@@ -3,6 +3,7 @@ pub mod cache;
 pub mod cli;
 pub mod config;
 pub mod http;
+pub mod peer;
 pub mod reload;
 pub mod server;
 pub mod storage;

@@ -27,7 +27,7 @@ use crate::storage::s3_repo::S3GroupClient;
 use super::handlers::AppState;
 use super::telemetry::{HttpTelemetry, ListenerKind, ListenerPolicy};
 use super::{
-    DynamicCertResolver, build_tls_acceptor, install_ring_provider,
+    DynamicCertResolver, build_tls_acceptor, install_crypto_provider,
     spawn_plain_tcp_listener_with_policy, spawn_tls_tcp_listener_with_policy,
 };
 
@@ -656,7 +656,7 @@ async fn restic_http_wire_contract_local_and_s3() {
 
 #[tokio::test]
 async fn tls_listener_accepts_https_h2_or_http1() {
-    install_ring_provider();
+    install_crypto_provider();
     let dir = tempfile::tempdir().unwrap();
     let cert_p = dir.path().join("cert.pem");
     let key_p = dir.path().join("key.pem");

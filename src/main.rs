@@ -81,6 +81,8 @@ enum Command {
         #[arg(long, short = 'j', default_value_t = 1)]
         concurrency: usize,
     },
+    /// Manage PQC peer mTLS identities and cluster state
+    Peer(megarest::cli::peer::PeerArgs),
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -161,6 +163,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             concurrency,
         } => {
             megarest::cli::run_verify(&repo_dir, concurrency)?;
+        }
+        Command::Peer(args) => {
+            megarest::cli::peer::run_peer(args)?;
         }
     }
 

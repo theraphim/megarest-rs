@@ -36,7 +36,17 @@ MEGAREST_DURABILITY="group_commit"
 #MEGAREST_S3_STATS_REFRESH_INTERVAL="5m"
 
 # Peer replication (disabled by default for canonical single-node mode)
+# For systemd UDP socket activation, enable megarest-peer@18443.socket instead of MEGAREST_LISTEN_PEER_QUIC.
 #MEGAREST_PEER_ENABLED="false"
+#MEGAREST_LISTEN_PEER_QUIC=""
+#MEGAREST_PEER_ENDPOINT=""
+#MEGAREST_PEER_TLS_CERT_FILE="/etc/megarest/peer.crt"
+#MEGAREST_PEER_TLS_KEY_FILE="/etc/megarest/peer.key"
+#MEGAREST_PEER_CERT_SHA256=""
+#MEGAREST_PEER_CONCURRENCY="4"
+#MEGAREST_PEER_MAX_BANDWIDTH="0"
+#MEGAREST_PEER_SYNC_TIMEOUT="5s"
+#MEGAREST_PEER_RECONCILE_INTERVAL="24h"
 
 # Logging
 #MEGAREST_LOG_LEVEL="info"

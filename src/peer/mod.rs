@@ -1,0 +1,16 @@
+//! Post-quantum (`ML-DSA` + `ML-KEM`) QUIC peer transport (`megarest-peer-v1`).
+
+pub mod cert;
+pub mod tls;
+pub mod transport;
+pub mod wire;
+
+pub use cert::{
+    GeneratedPeerCert, PeerKeyAlg, generate_self_signed_peer_cert, write_peer_cert_files,
+};
+pub use tls::{PEER_ALPN, PEER_SNI, build_peer_quic_configs, peer_pqc_crypto_provider};
+pub use transport::{
+    DefaultPeerRpcHandler, FreeBytesFn, PeerConnectionState, PeerError, PeerLinkStatus,
+    PeerRpcHandler, PeerTransport, ReplicatedGroupsFn, RpcBoxFuture,
+};
+pub use wire::{PeerOp, WireError};

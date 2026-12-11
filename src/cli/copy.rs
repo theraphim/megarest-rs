@@ -254,7 +254,7 @@ pub async fn run_copy(opts: CopyOptions) -> anyhow::Result<CopySummary> {
         bail!("--concurrency must be >= 1");
     }
 
-    crate::http::install_ring_provider();
+    crate::http::install_crypto_provider();
     let src = Arc::new(Endpoint::parse(
         &opts.source,
         opts.src_pass_env.as_deref(),

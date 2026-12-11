@@ -10,6 +10,7 @@ Source0:	%{name}-%{version}.tar.gz
 Source1:	%{name}.sysusers
 
 BuildRequires:	cargo
+BuildRequires:	gcc
 BuildRequires:	rust
 BuildRequires:	systemd-rpm-macros
 %{?sysusers_requires_compat}
@@ -48,6 +49,7 @@ install -D -m 0644 systemd/megarest.service %{buildroot}%{_unitdir}/megarest.ser
 install -D -m 0644 systemd/megarest.socket %{buildroot}%{_unitdir}/megarest.socket
 install -D -m 0644 systemd/megarest-ui.socket %{buildroot}%{_unitdir}/megarest-ui.socket
 install -D -m 0644 systemd/megarest-tcp@.socket %{buildroot}%{_unitdir}/megarest-tcp@.socket
+install -D -m 0644 systemd/megarest-peer@.socket %{buildroot}%{_unitdir}/megarest-peer@.socket
 install -D -m 0644 -T %{SOURCE1} %{buildroot}%{_sysusersdir}/%{name}.conf
 install -D -m 0640 -T megarest.sysconfig %{buildroot}%{_sysconfdir}/sysconfig/megarest
 install -D -m 0640 -T megarest.config.toml %{buildroot}%{_sysconfdir}/%{name}/config.toml
@@ -61,6 +63,7 @@ install -d -m 0750 %{buildroot}%{_sharedstatedir}/%{name}
 %{_unitdir}/megarest.socket
 %{_unitdir}/megarest-ui.socket
 %{_unitdir}/megarest-tcp@.socket
+%{_unitdir}/megarest-peer@.socket
 %{_sysusersdir}/%{name}.conf
 %attr(0640,root,megarest) %config(noreplace) %{_sysconfdir}/sysconfig/megarest
 %dir %attr(0755,root,root) %{_sysconfdir}/%{name}

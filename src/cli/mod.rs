@@ -3,6 +3,7 @@
 pub mod cfgtool;
 pub mod copy;
 pub mod hash;
+pub mod peer;
 
 #[cfg(test)]
 mod tests;

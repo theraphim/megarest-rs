@@ -628,3 +628,144 @@ async fn copy_command_masks_credentials_rejects_bad_auth_and_is_incremental() {
     let _ = src_srv.shut_tx.send(true);
     let _ = dst_srv.shut_tx.send(true);
 }
+
+#[test]
+fn peer_cli_keygen_init_and_prometheus_metrics() {
+    use super::peer::{PeerArgs, PeerCommand, run_peer_with_io};
+    use crate::peer::{PeerConnectionState, PeerLinkStatus};
+    use crate::storage::peer_state::PEER_STATE_FILENAME;
+    use crate::telemetry;
+
+    let dir = tempfile::tempdir().unwrap();
+    let certs_dir = dir.path().join("certs");
+    let pool_dir = dir.path().join("pool");
+    std::fs::create_dir_all(&pool_dir).unwrap();
+
+    // 1. `megarest peer keygen` (default ML-DSA-65) writes 0600 key & prints pin env line.
+    let mut out1 = Vec::new();
+    run_peer_with_io(
+        PeerArgs {
+            command: PeerCommand::Keygen {
+                out_dir: certs_dir.clone(),
+                alg: "ml-dsa-65".to_string(),
+                cn: "home-box".to_string(),
+                days: 7300,
+                force: false,
+            },
+        },
+        &mut out1,
+    )
+    .unwrap();
+    let txt1 = String::from_utf8(out1).unwrap();
+    assert!(txt1.contains("ML-DSA-65"));
+    assert!(txt1.contains("MEGAREST_PEER_CERT_SHA256="));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(certs_dir.join("peer.key"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Without --force, existing key files fail closed; with --force + ML-DSA-87, overwrites cleanly.
+    assert!(
+        run_peer_with_io(
+            PeerArgs {
+                command: PeerCommand::Keygen {
+                    out_dir: certs_dir.clone(),
+                    alg: "ml-dsa-87".to_string(),
+                    cn: "home-box".to_string(),
+                    days: 3650,
+                    force: false,
+                },
+            },
+            &mut Vec::new(),
+        )
+        .is_err()
+    );
+
+    let mut out2 = Vec::new();
+    run_peer_with_io(
+        PeerArgs {
+            command: PeerCommand::Keygen {
+                out_dir: certs_dir.clone(),
+                alg: "ml-dsa-87".to_string(),
+                cn: "home-box".to_string(),
+                days: 3650,
+                force: true,
+            },
+        },
+        &mut out2,
+    )
+    .unwrap();
+    assert!(String::from_utf8(out2).unwrap().contains("ML-DSA-87"));
+
+    // 2. `megarest peer init` initializes `.peer-state.redb` and rejects duplicates.
+    let mut init_out = Vec::new();
+    run_peer_with_io(
+        PeerArgs {
+            command: PeerCommand::Init {
+                base_path: pool_dir.clone(),
+            },
+        },
+        &mut init_out,
+    )
+    .unwrap();
+    let init_txt = String::from_utf8(init_out).unwrap();
+    assert!(init_txt.contains("cluster_epoch: 1"));
+    assert!(pool_dir.join(PEER_STATE_FILENAME).is_file());
+    assert!(
+        run_peer_with_io(
+            PeerArgs {
+                command: PeerCommand::Init {
+                    base_path: pool_dir,
+                },
+            },
+            &mut Vec::new(),
+        )
+        .is_err()
+    );
+
+    // 3. `refresh_peer_metrics` emits the 5 memory-only peer Prometheus gauges.
+    let ck = crate::http::load_certified_key_from_pem(
+        &certs_dir.join("peer.crt"),
+        &certs_dir.join("peer.key"),
+    )
+    .unwrap();
+    let cert_info = crate::x509::from_certified_key(&ck).unwrap();
+    telemetry::refresh_peer_metrics(&PeerLinkStatus {
+        state: PeerConnectionState::Connected,
+        node_id_hex: "00112233".to_string(),
+        cluster_epoch: 3,
+        standalone_mode: true,
+        local_addrs: vec![],
+        configured_endpoint: None,
+        remote_addr: None,
+        peer_node_id_hex: None,
+        peer_cluster_epoch: Some(3),
+        peer_standalone_mode: Some(false),
+        local_cert: cert_info,
+        peer_cert: None,
+        connected_since_unix: Some(1_700_000_000),
+        last_ping_unix: Some(1_700_000_005),
+        rtt_ms: Some(12.5),
+        remote_free_bytes: Some(1024),
+        last_error: None,
+    });
+    let metrics_text = telemetry::render_metrics();
+    for line in [
+        "megarest_peer_connected 1",
+        "megarest_peer_rtt_seconds 0.0125",
+        "megarest_peer_cluster_epoch 3",
+        "megarest_peer_standalone_mode 1",
+        "megarest_peer_needs_rebootstrap 0",
+    ] {
+        assert!(
+            metrics_text.contains(line),
+            "missing peer metric `{line}` in:\n{metrics_text}"
+        );
+    }
+}
