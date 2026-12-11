@@ -22,7 +22,7 @@ use crate::http::{
     spawn_plain_tcp_listener_with_policy, spawn_tls_tcp_listener_with_policy,
     spawn_unix_listener_with_policy,
 };
-use crate::peer::{DefaultPeerRpcHandler, PeerTransport};
+use crate::peer::{PeerReplicationEngine, PeerRpcHandler, PeerTransport};
 use crate::reload::{ReloadTrigger, Reloader};
 use crate::storage::fd_cache::statvfs;
 use crate::storage::multi_repo::StorageManager;
@@ -370,7 +370,7 @@ pub async fn serve(
 
     let mut listeners = collect_listeners(&cfg)?;
 
-    let peer_transport = if let Some(ref ps) = peer_state {
+    let (peer_transport, peer_replicator) = if let Some(ref ps) = peer_state {
         let free_storage = Arc::clone(&storage);
         let free_fn = Arc::new(move || free_storage.cached_free_bytes());
         let groups_auth = Arc::clone(&auth);
@@ -383,34 +383,47 @@ pub async fn serve(
                 .map(|g| g.name.clone())
                 .collect()
         });
+        let repl = PeerReplicationEngine::new(
+            Arc::clone(&storage),
+            Arc::clone(&auth),
+            Arc::clone(ps),
+            cfg.peer.clone(),
+            root_cancel.child_token(),
+        );
         let pt = PeerTransport::start(
             cfg.peer.clone(),
             Arc::clone(ps),
             std::mem::take(&mut listeners.peer_udp),
             free_fn,
             groups_fn,
-            Arc::new(DefaultPeerRpcHandler),
+            Arc::clone(&repl) as Arc<dyn PeerRpcHandler>,
             root_cancel.child_token(),
         )?;
+        repl.attach_transport(&pt);
+        repl.spawn_background_tasks().await;
         tracing::info!(
             node_id = %pt.status().node_id_hex,
             cluster_epoch = pt.status().cluster_epoch,
             local_addrs = ?pt.local_addrs(),
             endpoint = ?cfg.peer.endpoint,
-            "started PQC QUIC peer transport"
+            "started PQC QUIC peer transport and replication engine"
         );
-        Some(pt)
+        (Some(pt), Some(repl))
     } else {
-        None
+        (None, None)
     };
 
     let upkeep_storage = Arc::clone(&storage);
     let upkeep_auth = Arc::clone(&auth);
     let upkeep_peer = peer_transport.clone();
+    let upkeep_repl = peer_replicator.clone();
     let upkeep_hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         telemetry::refresh_storage_metrics(&upkeep_storage, &upkeep_auth);
         if let Some(ref pt) = upkeep_peer {
             telemetry::refresh_peer_metrics(&pt.status());
+        }
+        if let Some(ref repl) = upkeep_repl {
+            telemetry::refresh_replication_metrics(&repl.metrics_snapshot());
         }
     });
     telemetry::register_upkeep_hook(&upkeep_hook);
@@ -461,6 +474,9 @@ pub async fn serve(
         shut_rx.clone(),
         Some(Arc::new(cfg.redacted_summary())),
     );
+    if let Some(ref repl) = peer_replicator {
+        app_state = app_state.with_peer_replicator(Arc::clone(repl));
+    }
 
     let ui_active = has_dedicated_ui || cfg.ui.enabled;
     if ui_active && let Some(setup_fn) = ui_setup {
@@ -637,6 +653,9 @@ pub async fn serve(
         NotifyState::Stopping,
         NotifyState::Status("Stopping peer transport and flushing storage..."),
     ]);
+    if let Some(repl) = peer_replicator {
+        repl.shutdown().await;
+    }
     if let Some(pt) = peer_transport {
         pt.shutdown().await;
     }

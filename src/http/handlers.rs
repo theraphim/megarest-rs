@@ -11,17 +11,18 @@ use base64::Engine as _;
 use bytes::Bytes;
 use http::header::{
     ACCEPT, ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE,
-    CONTENT_TYPE, RANGE, WWW_AUTHENTICATE,
+    CONTENT_TYPE, RANGE, RETRY_AFTER, WWW_AUTHENTICATE,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use http_body::{Body, Frame};
 use http_body_util::BodyExt;
-use tokio::io::{AsyncRead, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 use crate::auth::{AuthError, AuthStore, EffectiveBackend, RequiredPerm, TokenAuthError};
 use crate::config::{RedactedConfigSummary, UiConfig};
+use crate::peer::{PeerReplicationEngine, SyncOpError};
 use crate::reload::Reloader;
 use crate::storage::fd_cache::statvfs;
 use crate::storage::multi_repo::{RepoGuard, StorageManager};
@@ -65,6 +66,7 @@ pub struct AppState {
     pub shutdown_rx: watch::Receiver<bool>,
     pub ui_router: Option<Arc<dyn UiRouter>>,
     pub redacted_config: Option<Arc<RedactedConfigSummary>>,
+    pub peer_replicator: Option<Arc<PeerReplicationEngine>>,
 }
 
 impl AppState {
@@ -89,11 +91,17 @@ impl AppState {
             shutdown_rx,
             ui_router: None,
             redacted_config,
+            peer_replicator: None,
         }
     }
 
     pub fn with_ui_router(mut self, router: Arc<dyn UiRouter>) -> Self {
         self.ui_router = Some(router);
+        self
+    }
+
+    pub fn with_peer_replicator(mut self, replicator: Arc<PeerReplicationEngine>) -> Self {
+        self.peer_replicator = Some(replicator);
         self
     }
 }
@@ -867,6 +875,7 @@ async fn execute_authenticated_repo_request(
                 state,
                 &repo_key,
                 *pack_target_size,
+                group_cfg.replicate,
                 group_cfg.quota_bytes,
                 method,
                 target,
@@ -914,36 +923,37 @@ async fn execute_authenticated_repo_request(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_local(
     state: &Arc<AppState>,
     repo_key: &ObjectRepo,
     pack_target_size: u64,
+    replicate: bool,
     quota_bytes: Option<u64>,
     method: &Method,
     target: BackupTarget,
     req: Request<hyper::body::Incoming>,
 ) -> (Response<MegaBody>, u64, u64, Option<String>) {
     let local = state.storage.local();
+    let repl = if replicate {
+        state.peer_replicator.as_deref()
+    } else {
+        None
+    };
 
     match target {
         BackupTarget::RepoRoot => match *method {
-            Method::POST => match local.create_repo(repo_key, pack_target_size).await {
-                Ok(()) => (
-                    Response::builder()
-                        .status(StatusCode::OK)
-                        .header(CONTENT_LENGTH, "0")
-                        .body(MegaBody::empty())
-                        .unwrap(),
-                    0,
-                    0,
-                    None,
-                ),
-                Err(e) => map_storage_error(&e, false),
-            },
-            Method::DELETE => match local.delete_repo(repo_key).await {
-                Ok(_) => {
-                    state.storage.invalidate_free_bytes_cache();
-                    (
+            Method::POST => {
+                let res = if let Some(r) = repl {
+                    r.sync_create_repo(repo_key, pack_target_size).await
+                } else {
+                    local
+                        .create_repo(repo_key, pack_target_size)
+                        .await
+                        .map_err(SyncOpError::from)
+                };
+                match res {
+                    Ok(()) => (
                         Response::builder()
                             .status(StatusCode::OK)
                             .header(CONTENT_LENGTH, "0")
@@ -952,10 +962,37 @@ async fn dispatch_local(
                         0,
                         0,
                         None,
-                    )
+                    ),
+                    Err(e) => map_sync_op_error(&e),
                 }
-                Err(e) => map_storage_error(&e, false),
-            },
+            }
+            Method::DELETE => {
+                let res = if let Some(r) = repl {
+                    r.sync_soft_delete_repo(repo_key).await
+                } else {
+                    local
+                        .delete_repo(repo_key)
+                        .await
+                        .map(|_| ())
+                        .map_err(SyncOpError::from)
+                };
+                match res {
+                    Ok(()) => {
+                        state.storage.invalidate_free_bytes_cache();
+                        (
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_LENGTH, "0")
+                                .body(MegaBody::empty())
+                                .unwrap(),
+                            0,
+                            0,
+                            None,
+                        )
+                    }
+                    Err(e) => map_sync_op_error(&e),
+                }
+            }
             _ => (
                 status_text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
                 0,
@@ -971,6 +1008,14 @@ async fn dispatch_local(
             let entries = match guard.list_blobs(kind) {
                 Ok(v) => v,
                 Err(e) => return map_storage_error(&e, false),
+            };
+            drop(guard);
+            let entries = if kind == ObjectKind::Locks
+                && let Some(r) = repl
+            {
+                r.union_lock_list(repo_key, entries).await
+            } else {
+                entries
             };
             respond_list_json(req.headers(), entries)
         }
@@ -998,13 +1043,48 @@ async fn dispatch_local(
                         0,
                         None,
                     ),
+                    Err(e @ StorageError::NotFound(_))
+                        if obj_id.kind == ObjectKind::Locks =>
+                    {
+                        if let Some(r) = repl
+                            && let Some(digest) = obj_id.id
+                            && let Some(bytes) = r.fallback_lock_get(repo_key, digest).await
+                        {
+                            return (
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "application/octet-stream")
+                                    .header(ACCEPT_RANGES, "bytes")
+                                    .header(CONTENT_LENGTH, bytes.len().to_string())
+                                    .body(MegaBody::empty())
+                                    .unwrap(),
+                                0,
+                                0,
+                                None,
+                            );
+                        }
+                        map_storage_error(&e, false)
+                    }
                     Err(e) => map_storage_error(&e, false),
                 },
                 Method::GET => {
-                    let size = match guard.head_blob(&obj_id) {
-                        Ok(s) => s,
+                    let (size, peer_lock_bytes) = match guard.head_blob(&obj_id) {
+                        Ok(s) => (s, None),
+                        Err(e @ StorageError::NotFound(_))
+                            if obj_id.kind == ObjectKind::Locks =>
+                        {
+                            if let Some(r) = repl
+                                && let Some(digest) = obj_id.id
+                                && let Some(bytes) = r.fallback_lock_get(repo_key, digest).await
+                            {
+                                (bytes.len() as u64, Some(bytes))
+                            } else {
+                                return map_storage_error(&e, false);
+                            }
+                        }
                         Err(e) => return map_storage_error(&e, false),
                     };
+
                     let range_hdr = req
                         .headers()
                         .get(RANGE)
@@ -1028,52 +1108,20 @@ async fn dispatch_local(
                         None => RangeOutcome::IgnoreServeFull,
                     };
 
-                    match range_plan {
-                        RangeOutcome::IgnoreServeFull => {
-                            let rx = match guard.stream_blob_range(&obj_id, 0, size).await {
-                                Ok(rx) => rx,
-                                Err(e) => return map_storage_error(&e, false),
-                            };
-                            let resp = Response::builder()
-                                .status(StatusCode::OK)
-                                .header(CONTENT_TYPE, "application/octet-stream")
-                                .header(ACCEPT_RANGES, "bytes")
-                                .header(CONTENT_LENGTH, size.to_string())
-                                .body(MegaBody::Stream {
-                                    rx,
-                                    len_hint: Some(size),
-                                    _repo_guard: Some(guard),
-                                })
-                                .unwrap();
-                            (resp, 0, size, None)
-                        }
-                        RangeOutcome::Partial {
-                            start,
-                            end_inclusive,
-                        } => {
-                            let len = end_inclusive - start + 1;
-                            let rx = match guard.stream_blob_range(&obj_id, start, len).await {
-                                Ok(rx) => rx,
-                                Err(e) => return map_storage_error(&e, false),
-                            };
-                            let resp = Response::builder()
-                                .status(StatusCode::PARTIAL_CONTENT)
-                                .header(CONTENT_TYPE, "application/octet-stream")
-                                .header(ACCEPT_RANGES, "bytes")
-                                .header(CONTENT_LENGTH, len.to_string())
-                                .header(
-                                    CONTENT_RANGE,
-                                    format!("bytes {start}-{end_inclusive}/{size}"),
-                                )
-                                .body(MegaBody::Stream {
-                                    rx,
-                                    len_hint: Some(len),
-                                    _repo_guard: Some(guard),
-                                })
-                                .unwrap();
-                            (resp, 0, len, None)
-                        }
+                    if let Some(bytes) = peer_lock_bytes {
+                        return serve_full_or_partial_bytes(bytes, size, range_plan);
                     }
+
+                    serve_local_blob_get(
+                        repo_key,
+                        pack_target_size,
+                        repl,
+                        guard,
+                        obj_id,
+                        size,
+                        range_plan,
+                    )
+                    .await
                 }
                 Method::POST => {
                     let expected_len = match parse_content_length(req.headers()) {
@@ -1096,6 +1144,87 @@ async fn dispatch_local(
                         return map_storage_error(&e, false);
                     }
                     let bytes_counter = Arc::new(AtomicU64::new(0));
+
+                    if let Some(r) = repl
+                        && matches!(obj_id.kind, ObjectKind::Config | ObjectKind::Locks)
+                    {
+                        drop(guard);
+                        let max_bytes = if obj_id.kind == ObjectKind::Locks {
+                            state.storage.storage_cfg().max_upload_size.min(16 * 1024 * 1024)
+                        } else {
+                            state.storage.storage_cfg().max_upload_size
+                        };
+                        let data = match read_incoming_body_limited(
+                            req.into_body(),
+                            expected_len,
+                            max_bytes,
+                            &bytes_counter,
+                        )
+                        .await
+                        {
+                            Ok(b) => b,
+                            Err(e) => {
+                                let bytes_in = bytes_counter.load(Ordering::Relaxed);
+                                let (resp, _, _, msg) = map_storage_error(&e, false);
+                                return (resp, bytes_in, 0, msg);
+                            }
+                        };
+                        let bytes_in = bytes_counter.load(Ordering::Relaxed);
+
+                        if obj_id.kind == ObjectKind::Config {
+                            match r.sync_put_config(repo_key, pack_target_size, &data).await {
+                                Ok(()) => {
+                                    return (
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header(CONTENT_LENGTH, "0")
+                                            .body(MegaBody::empty())
+                                            .unwrap(),
+                                        bytes_in,
+                                        0,
+                                        None,
+                                    );
+                                }
+                                Err(e) => {
+                                    let (resp, _, _, msg) = map_sync_op_error(&e);
+                                    return (resp, bytes_in, 0, msg);
+                                }
+                            }
+                        }
+
+                        // `Locks` on replicated repo: commit locally, then best-effort 2s peer mirror.
+                        let guard2 = match local.open_repo(repo_key, pack_target_size).await {
+                            Ok(g) => g,
+                            Err(e) => {
+                                let (resp, _, _, msg) = map_storage_error(&e, false);
+                                return (resp, bytes_in, 0, msg);
+                            }
+                        };
+                        match guard2.put_blob_bytes(obj_id, &data).await {
+                            Ok(()) => {
+                                drop(guard2);
+                                state.storage.invalidate_free_bytes_cache();
+                                if let Some(digest) = obj_id.id {
+                                    r.mirror_lock_put(repo_key, digest, &data).await;
+                                }
+                                return (
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(CONTENT_LENGTH, "0")
+                                        .body(MegaBody::empty())
+                                        .unwrap(),
+                                    bytes_in,
+                                    0,
+                                    None,
+                                );
+                            }
+                            Err(e) => {
+                                let (resp, _, _, msg) = map_storage_error(&e, false);
+                                return (resp, bytes_in, 0, msg);
+                            }
+                        }
+                    }
+
                     let reader =
                         IncomingBodyReader::new(req.into_body(), Arc::clone(&bytes_counter));
                     let res = guard
@@ -1105,6 +1234,12 @@ async fn dispatch_local(
                     match res {
                         Ok(()) => {
                             state.storage.invalidate_free_bytes_cache();
+                            if obj_id.kind != ObjectKind::Locks
+                                && let Some(r) = repl
+                            {
+                                let max_local = guard.max_local_seq().unwrap_or(0);
+                                r.notify_local_write(repo_key.clone(), max_local);
+                            }
                             (
                                 Response::builder()
                                     .status(StatusCode::OK)
@@ -1122,22 +1257,81 @@ async fn dispatch_local(
                         }
                     }
                 }
-                Method::DELETE => match guard.delete_blob(&obj_id).await {
-                    Ok(_) => {
-                        state.storage.invalidate_free_bytes_cache();
-                        (
-                            Response::builder()
-                                .status(StatusCode::OK)
-                                .header(CONTENT_LENGTH, "0")
-                                .body(MegaBody::empty())
-                                .unwrap(),
-                            0,
-                            0,
-                            None,
-                        )
+                Method::DELETE => {
+                    if let Some(r) = repl {
+                        if obj_id.kind == ObjectKind::Locks {
+                            let local_res = guard.delete_blob(&obj_id).await;
+                            drop(guard);
+                            let peer_deleted = if let Some(digest) = obj_id.id {
+                                r.mirror_lock_delete(repo_key, digest).await
+                            } else {
+                                false
+                            };
+                            match local_res {
+                                Ok(_) => {
+                                    state.storage.invalidate_free_bytes_cache();
+                                    return (
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header(CONTENT_LENGTH, "0")
+                                            .body(MegaBody::empty())
+                                            .unwrap(),
+                                        0,
+                                        0,
+                                        None,
+                                    );
+                                }
+                                Err(StorageError::NotFound(_)) if peer_deleted => {
+                                    state.storage.invalidate_free_bytes_cache();
+                                    return (
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header(CONTENT_LENGTH, "0")
+                                            .body(MegaBody::empty())
+                                            .unwrap(),
+                                        0,
+                                        0,
+                                        None,
+                                    );
+                                }
+                                Err(e) => return map_storage_error(&e, false),
+                            }
+                        } else {
+                            drop(guard);
+                            return match r.sync_delete_blob(repo_key, pack_target_size, &obj_id).await
+                            {
+                                Ok(_) => (
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(CONTENT_LENGTH, "0")
+                                        .body(MegaBody::empty())
+                                        .unwrap(),
+                                    0,
+                                    0,
+                                    None,
+                                ),
+                                Err(e) => map_sync_op_error(&e),
+                            };
+                        }
                     }
-                    Err(e) => map_storage_error(&e, false),
-                },
+
+                    match guard.delete_blob(&obj_id).await {
+                        Ok(_) => {
+                            state.storage.invalidate_free_bytes_cache();
+                            (
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_LENGTH, "0")
+                                    .body(MegaBody::empty())
+                                    .unwrap(),
+                                0,
+                                0,
+                                None,
+                            )
+                        }
+                        Err(e) => map_storage_error(&e, false),
+                    }
+                }
                 _ => (
                     status_text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
                     0,
@@ -1147,6 +1341,167 @@ async fn dispatch_local(
             }
         }
     }
+}
+
+fn serve_full_or_partial_bytes(
+    bytes: Bytes,
+    size: u64,
+    range_plan: RangeOutcome,
+) -> (Response<MegaBody>, u64, u64, Option<String>) {
+    match range_plan {
+        RangeOutcome::IgnoreServeFull => {
+            let resp = Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/octet-stream")
+                .header(ACCEPT_RANGES, "bytes")
+                .header(CONTENT_LENGTH, size.to_string())
+                .body(MegaBody::full(bytes))
+                .unwrap();
+            (resp, 0, size, None)
+        }
+        RangeOutcome::Partial {
+            start,
+            end_inclusive,
+        } => {
+            let len = end_inclusive - start + 1;
+            let slice = bytes.slice(start as usize..=end_inclusive as usize);
+            let resp = Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(CONTENT_TYPE, "application/octet-stream")
+                .header(ACCEPT_RANGES, "bytes")
+                .header(CONTENT_LENGTH, len.to_string())
+                .header(
+                    CONTENT_RANGE,
+                    format!("bytes {start}-{end_inclusive}/{size}"),
+                )
+                .body(MegaBody::full(slice))
+                .unwrap();
+            (resp, 0, len, None)
+        }
+    }
+}
+
+async fn serve_local_blob_get(
+    repo_key: &ObjectRepo,
+    pack_target_size: u64,
+    repl: Option<&PeerReplicationEngine>,
+    guard: RepoGuard,
+    obj_id: ObjectId,
+    mut size: u64,
+    mut range_plan: RangeOutcome,
+) -> (Response<MegaBody>, u64, u64, Option<String>) {
+    let (start, mut len, partial_end) = match range_plan {
+        RangeOutcome::IgnoreServeFull => (0u64, size, None),
+        RangeOutcome::Partial {
+            start,
+            end_inclusive,
+        } => (start, end_inclusive - start + 1, Some(end_inclusive)),
+    };
+
+    let rx = match guard.stream_blob_range(&obj_id, start, len).await {
+        Ok(rx) => rx,
+        Err(
+            e @ (StorageError::Io(_) | StorageError::Corrupt(_) | StorageError::Format(_)),
+        ) if obj_id.kind != ObjectKind::Locks => {
+            if let Some(r) = repl
+                && r.heal_blob_from_peer(repo_key, pack_target_size, &obj_id)
+                    .await
+                    .is_ok()
+            {
+                if let Ok(new_size) = guard.head_blob(&obj_id)
+                    && new_size != size
+                {
+                    size = new_size;
+                    if partial_end.is_none() {
+                        len = new_size;
+                        range_plan = RangeOutcome::IgnoreServeFull;
+                    }
+                }
+                match guard.stream_blob_range(&obj_id, start, len).await {
+                    Ok(rx2) => rx2,
+                    Err(e2) => return map_storage_error(&e2, false),
+                }
+            } else {
+                return map_storage_error(&e, false);
+            }
+        }
+        Err(e) => return map_storage_error(&e, false),
+    };
+
+    match range_plan {
+        RangeOutcome::IgnoreServeFull => {
+            let resp = Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/octet-stream")
+                .header(ACCEPT_RANGES, "bytes")
+                .header(CONTENT_LENGTH, size.to_string())
+                .body(MegaBody::Stream {
+                    rx,
+                    len_hint: Some(size),
+                    _repo_guard: Some(guard),
+                })
+                .unwrap();
+            (resp, 0, size, None)
+        }
+        RangeOutcome::Partial {
+            start,
+            end_inclusive,
+        } => {
+            let resp = Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(CONTENT_TYPE, "application/octet-stream")
+                .header(ACCEPT_RANGES, "bytes")
+                .header(CONTENT_LENGTH, len.to_string())
+                .header(
+                    CONTENT_RANGE,
+                    format!("bytes {start}-{end_inclusive}/{size}"),
+                )
+                .body(MegaBody::Stream {
+                    rx,
+                    len_hint: Some(len),
+                    _repo_guard: Some(guard),
+                })
+                .unwrap();
+            (resp, 0, len, None)
+        }
+    }
+}
+
+async fn read_incoming_body_limited(
+    body: hyper::body::Incoming,
+    expected_len: Option<u64>,
+    max_len: u64,
+    bytes_counter: &Arc<AtomicU64>,
+) -> Result<Vec<u8>, StorageError> {
+    if let Some(exp) = expected_len
+        && exp > max_len
+    {
+        return Err(StorageError::PayloadTooLarge(exp));
+    }
+    let mut reader = IncomingBodyReader::new(body, Arc::clone(bytes_counter));
+    let cap = expected_len.unwrap_or(0).min(1024 * 1024) as usize;
+    let mut out = Vec::with_capacity(cap);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let next = (out.len() as u64).saturating_add(n as u64);
+        if next > max_len {
+            return Err(StorageError::PayloadTooLarge(next));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    if let Some(exp) = expected_len
+        && out.len() as u64 != exp
+    {
+        return Err(StorageError::InvalidInput(format!(
+            "Content-Length {exp} does not match read body length {}",
+            out.len()
+        )));
+    }
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1466,6 +1821,32 @@ fn map_storage_error(
         .body(MegaBody::full(Bytes::from(msg.clone())))
         .unwrap();
     (resp, 0, msg.len() as u64, Some(msg))
+}
+
+fn service_unavailable_retry_after(msg: String) -> (Response<MegaBody>, u64, u64, Option<String>) {
+    let resp = Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(RETRY_AFTER, "30")
+        .header(CONTENT_LENGTH, msg.len().to_string())
+        .body(MegaBody::full(Bytes::from(msg.clone())))
+        .unwrap();
+    (resp, 0, msg.len() as u64, Some(msg))
+}
+
+fn map_sync_op_error(err: &SyncOpError) -> (Response<MegaBody>, u64, u64, Option<String>) {
+    match err {
+        SyncOpError::Offline503(m) | SyncOpError::Timeout503(m) => {
+            service_unavailable_retry_after(m.clone())
+        }
+        SyncOpError::Conflict409(m) => (
+            status_text(StatusCode::CONFLICT, m),
+            0,
+            m.len() as u64,
+            Some(m.clone()),
+        ),
+        SyncOpError::Storage(e) => map_storage_error(e, false),
+    }
 }
 
 fn status_text(status: StatusCode, msg: &str) -> Response<MegaBody> {

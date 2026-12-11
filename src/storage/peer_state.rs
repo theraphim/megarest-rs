@@ -292,6 +292,51 @@ impl PeerStateStore {
         }
         Ok(out)
     }
+
+    /// Remove a per-repository cursor entry when soft-deleting a repository.
+    pub fn delete_cursor(&self, group: &str, repo: &str) -> Result<bool, StorageError> {
+        let key = encode_cursor_key(group, repo)?;
+        let db = self.db.lock();
+        let mut wtxn = db.begin_write().map_err(db_err)?;
+        wtxn.set_durability(Durability::Immediate);
+        let removed = {
+            let mut tbl = wtxn.open_table(REPO_CURSORS_TABLE).map_err(db_err)?;
+            tbl.remove(key.as_slice()).map_err(db_err)?.is_some()
+        };
+        wtxn.commit().map_err(db_err)?;
+        Ok(removed)
+    }
+
+    /// Reset all per-repository cursors to `Bootstrapping` (`seq = 0`) prior to rebootstrap.
+    pub fn reset_all_cursors_for_rebootstrap(&self) -> Result<(), StorageError> {
+        let db = self.db.lock();
+        let mut wtxn = db.begin_write().map_err(db_err)?;
+        wtxn.set_durability(Durability::Immediate);
+        {
+            let mut tbl = wtxn.open_table(REPO_CURSORS_TABLE).map_err(db_err)?;
+            let keys: Vec<Vec<u8>> = tbl
+                .iter()
+                .map_err(db_err)?
+                .map(|item| item.map(|(k, _)| k.value().to_vec()))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            let reset = PeerRepoCursor {
+                peer_pulled_seq: 0,
+                peer_acked_seq: 0,
+                last_full_reconcile_unix: 0,
+                last_sync_unix: 0,
+                state: RepoSyncState::Bootstrapping,
+            };
+            let encoded =
+                serde_json::to_vec(&reset).map_err(|e| StorageError::Db(e.to_string()))?;
+            for key in keys {
+                tbl.insert(key.as_slice(), encoded.as_slice())
+                    .map_err(db_err)?;
+            }
+        }
+        wtxn.commit().map_err(db_err)?;
+        Ok(())
+    }
 }
 
 fn current_dir_dev(base_path: &Path) -> Result<u64, StorageError> {

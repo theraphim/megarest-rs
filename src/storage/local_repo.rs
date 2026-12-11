@@ -31,8 +31,8 @@ use super::pack_format::{
 };
 use super::redb_index::{
     encode_seq_value, encode_stats, make_blob_key, recompute_stats_from_packs, BlobLocation,
-    PackRecord, RebuildOutcome, RedbIndex, SeqEntry, Watermark, WriteOrigin, META_STATS,
-    META_WATERMARK,
+    KindHashesPage, PackRecord, RebuildOutcome, RedbIndex, SeqEntry, Watermark, WriteOrigin,
+    META_STATS, META_WATERMARK,
 };
 use super::{
     unix_now_secs, BlobEntry, CompactOptions, CompactProgress, CompactReport, ObjectId,
@@ -128,6 +128,7 @@ enum WriterCmd {
         payload: StagedPayload,
         actual_sha256: [u8; 32],
         origin: WriteOrigin,
+        replace_corrupt: bool,
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
     DeleteBlob {
@@ -325,6 +326,10 @@ impl LocalRepo {
         self.index.max_seq()
     }
 
+    pub fn max_local_seq(&self) -> Result<u64, StorageError> {
+        self.index.max_local_seq()
+    }
+
     pub fn list_seq_since(
         &self,
         after_seq: u64,
@@ -334,10 +339,65 @@ impl LocalRepo {
         self.index.list_seq_since(after_seq, limit, local_only)
     }
 
+    pub fn list_local_seq_since(
+        &self,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<(u64, Vec<SeqEntry>, bool), StorageError> {
+        self.index.list_local_seq_since(after_seq, limit)
+    }
+
+    pub fn list_kind_hashes(
+        &self,
+        kind: ObjectKind,
+        after_hex: Option<&str>,
+        limit: usize,
+    ) -> Result<KindHashesPage, StorageError> {
+        self.index.list_kind_hashes(kind, after_hex, limit)
+    }
+
+    /// Reads the SHA-256 digest of a live blob (reading the needle header for `config`).
+    pub async fn read_blob_sha256(&self, id: &ObjectId) -> Result<[u8; 32], StorageError> {
+        if let Some(d) = id.id {
+            let _ = self.head_blob(id)?;
+            return Ok(d);
+        }
+        let loc = self
+            .index
+            .get_blob(id)?
+            .ok_or_else(|| StorageError::NotFound(format!("blob {id:?}")))?;
+        let pack_path = self.repo_dir.join("packs").join(pack_filename(loc.vol_id));
+        let io_guard = Arc::clone(&self.io_lock).read_owned().await;
+        let fd_cache = Arc::clone(&self.fd_cache);
+        let expected_kind = id.kind;
+        tokio::task::spawn_blocking(move || {
+            let _guard = io_guard;
+            let file = fd_cache.open_or_get(&pack_path)?;
+            let mut hbuf = [0u8; NEEDLE_HEADER_LEN];
+            pread_exact_into(&file, loc.needle_offset, &mut hbuf)?;
+            let hdr = NeedleHeader::decode(&hbuf)
+                .map_err(|e| StorageError::Corrupt(format!("corrupt needle header: {e}")))?;
+            if hdr.kind != expected_kind || hdr.payload_len != loc.payload_len {
+                return Err(StorageError::Corrupt(
+                    "needle header metadata mismatch".to_string(),
+                ));
+            }
+            Ok(hdr.sha256)
+        })
+        .await
+        .map_err(|e| StorageError::Other(format!("read_blob_sha256 panicked: {e}")))?
+    }
+
     pub async fn put_blob_bytes(&self, id: ObjectId, data: &[u8]) -> Result<(), StorageError> {
         let cursor = std::io::Cursor::new(data);
-        self.put_blob_from_reader_with_origin(id, Some(data.len() as u64), cursor, WriteOrigin::Local)
-            .await
+        self.put_blob_from_reader_with_origin(
+            id,
+            Some(data.len() as u64),
+            cursor,
+            WriteOrigin::Local,
+            false,
+        )
+        .await
     }
 
     pub async fn put_replicated_blob_bytes(
@@ -351,6 +411,7 @@ impl LocalRepo {
             Some(data.len() as u64),
             cursor,
             WriteOrigin::Replicated,
+            false,
         )
         .await
     }
@@ -361,7 +422,7 @@ impl LocalRepo {
         expected_len: Option<u64>,
         reader: R,
     ) -> Result<(), StorageError> {
-        self.put_blob_from_reader_with_origin(id, expected_len, reader, WriteOrigin::Local)
+        self.put_blob_from_reader_with_origin(id, expected_len, reader, WriteOrigin::Local, false)
             .await
     }
 
@@ -371,7 +432,48 @@ impl LocalRepo {
         expected_len: Option<u64>,
         reader: R,
     ) -> Result<(), StorageError> {
-        self.put_blob_from_reader_with_origin(id, expected_len, reader, WriteOrigin::Replicated)
+        self.put_blob_from_reader_with_origin(
+            id,
+            expected_len,
+            reader,
+            WriteOrigin::Replicated,
+            false,
+        )
+        .await
+    }
+
+    /// Replaces a corrupt or missing pack blob from a verified replicated payload,
+    /// appending a fresh needle, tombstoning the corrupt offset, and evicting caches.
+    pub async fn heal_blob_from_reader<R: AsyncRead + Unpin>(
+        &self,
+        id: ObjectId,
+        expected_len: Option<u64>,
+        reader: R,
+    ) -> Result<(), StorageError> {
+        if id.kind == ObjectKind::Locks {
+            return Err(StorageError::InvalidInput(
+                "heal_blob_from_reader does not support locks".to_string(),
+            ));
+        }
+        self.put_blob_from_reader_with_origin(
+            id,
+            expected_len,
+            reader,
+            WriteOrigin::Replicated,
+            true,
+        )
+        .await?;
+        self.flush().await?;
+        self.fd_cache.invalidate_prefix(&self.repo_dir);
+        if let (Some(cache), Some(rk)) = (&self.cache, &self.repo_key) {
+            cache.invalidate_repo(rk);
+        }
+        Ok(())
+    }
+
+    pub async fn heal_blob_bytes(&self, id: ObjectId, data: &[u8]) -> Result<(), StorageError> {
+        let cursor = std::io::Cursor::new(data);
+        self.heal_blob_from_reader(id, Some(data.len() as u64), cursor)
             .await
     }
 
@@ -381,6 +483,7 @@ impl LocalRepo {
         expected_len: Option<u64>,
         mut reader: R,
         origin: WriteOrigin,
+        replace_corrupt: bool,
     ) -> Result<(), StorageError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(StorageError::Cancelled);
@@ -421,7 +524,7 @@ impl LocalRepo {
             return rx.await.map_err(|_| StorageError::Cancelled)?;
         }
 
-        if id.kind.is_immutable() && self.index.get_blob(&id)?.is_some() {
+        if !replace_corrupt && id.kind.is_immutable() && self.index.get_blob(&id)?.is_some() {
             return Err(StorageError::AlreadyExists(format!("{id:?}")));
         }
 
@@ -447,6 +550,7 @@ impl LocalRepo {
                 payload: staged,
                 actual_sha256: actual_sha,
                 origin,
+                replace_corrupt,
                 reply: tx,
             })
             .await
@@ -579,14 +683,52 @@ impl LocalRepo {
         }
 
         let pack_path = self.repo_dir.join("packs").join(pack_filename(loc.vol_id));
+        let full_verified_read = start == 0 && len == loc.payload_len;
+        let expected_kind = id.kind;
+        let expected_id = id.id;
+        let expected_len = loc.payload_len;
+        let needle_offset = loc.needle_offset;
 
         let io_guard = Arc::clone(&self.io_lock).read_owned().await;
         let fd_cache = Arc::clone(&self.fd_cache);
         let bytes = tokio::task::spawn_blocking(move || {
             let _guard = io_guard;
             let file = fd_cache.open_or_get(&pack_path)?;
-            let bytes = pread_exact(&file, abs_offset, target)?;
-            Ok::<Bytes, StorageError>(bytes)
+            if full_verified_read {
+                let total = NEEDLE_HEADER_LEN
+                    .checked_add(target)
+                    .ok_or_else(|| StorageError::InvalidInput("read length overflow".to_string()))?;
+                let raw = pread_exact(&file, needle_offset, total)?;
+                let hdr_arr: &[u8; NEEDLE_HEADER_LEN] = raw[..NEEDLE_HEADER_LEN]
+                    .try_into()
+                    .map_err(|_| StorageError::Corrupt("short needle header".to_string()))?;
+                let hdr = NeedleHeader::decode(hdr_arr).map_err(|e| {
+                    StorageError::Corrupt(format!("corrupt needle header: {e}"))
+                })?;
+                if hdr.kind != expected_kind || hdr.payload_len != expected_len {
+                    return Err(StorageError::Corrupt(
+                        "needle header metadata mismatch".to_string(),
+                    ));
+                }
+                if let Some(exp) = expected_id
+                    && hdr.sha256 != exp
+                {
+                    return Err(StorageError::Corrupt(
+                        "needle header sha256 mismatch".to_string(),
+                    ));
+                }
+                let payload = raw.slice(NEEDLE_HEADER_LEN..);
+                let actual: [u8; 32] = Sha256::digest(&payload).into();
+                if actual != hdr.sha256 {
+                    return Err(StorageError::Corrupt(
+                        "needle payload sha256 mismatch".to_string(),
+                    ));
+                }
+                Ok::<Bytes, StorageError>(payload)
+            } else {
+                let bytes = pread_exact(&file, abs_offset, target)?;
+                Ok::<Bytes, StorageError>(bytes)
+            }
         })
         .await
         .map_err(|e| StorageError::Other(format!("pread task panicked: {e}")))??;
@@ -623,28 +765,77 @@ impl LocalRepo {
             return Err(StorageError::InvalidInput("range out of bounds".to_string()));
         }
 
-        let (tx, rx) = mpsc::channel(8);
-
         let abs_start = loc
             .needle_offset
             .checked_add(NEEDLE_HEADER_LEN as u64)
             .and_then(|x| x.checked_add(start))
             .ok_or_else(|| StorageError::InvalidInput("offset overflow".to_string()))?;
         let pack_path = self.repo_dir.join("packs").join(pack_filename(loc.vol_id));
+        let validate_hdr = start == 0;
+        let expected_kind = id.kind;
+        let expected_id = id.id;
+        let expected_len = loc.payload_len;
+        let needle_offset = loc.needle_offset;
+        let first_len = len.min(IO_BUF_BYTES as u64) as usize;
+
+        // Read/validate header and first chunk synchronously BEFORE returning Ok(rx) so missing/
+        // corrupt pack files can be transparently healed before HTTP response headers are committed.
         let io_guard = Arc::clone(&self.io_lock).read_owned().await;
         let fd_cache = Arc::clone(&self.fd_cache);
+        let first_path = pack_path.clone();
+        let first_chunk = tokio::task::spawn_blocking(move || -> Result<Bytes, StorageError> {
+            let _guard = io_guard;
+            let file = fd_cache.open_or_get(&first_path)?;
+            if validate_hdr {
+                let mut hbuf = [0u8; NEEDLE_HEADER_LEN];
+                pread_exact_into(&file, needle_offset, &mut hbuf)?;
+                let hdr = NeedleHeader::decode(&hbuf).map_err(|e| {
+                    StorageError::Corrupt(format!("corrupt needle header: {e}"))
+                })?;
+                if hdr.kind != expected_kind || hdr.payload_len != expected_len {
+                    return Err(StorageError::Corrupt(
+                        "needle header metadata mismatch".to_string(),
+                    ));
+                }
+                if let Some(exp) = expected_id
+                    && hdr.sha256 != exp
+                {
+                    return Err(StorageError::Corrupt(
+                        "needle header sha256 mismatch".to_string(),
+                    ));
+                }
+            }
+            let chunk = pread_exact(&file, abs_start, first_len)?;
+            Ok(chunk)
+        })
+        .await
+        .map_err(|e| StorageError::Other(format!("stream pread init panicked: {e}")))??;
+
+        let (tx, rx) = mpsc::channel(8);
+        if tx.send(Ok(first_chunk)).await.is_err() {
+            return Ok(rx);
+        }
+
+        let rem_total = len.saturating_sub(first_len as u64);
+        if rem_total == 0 {
+            return Ok(rx);
+        }
+
+        let rem_start = abs_start + first_len as u64;
+        let io_guard_bg = Arc::clone(&self.io_lock).read_owned().await;
+        let fd_cache_bg = Arc::clone(&self.fd_cache);
 
         tokio::task::spawn_blocking(move || {
-            let _guard = io_guard;
-            let file = match fd_cache.open_or_get(&pack_path) {
+            let _guard = io_guard_bg;
+            let file = match fd_cache_bg.open_or_get(&pack_path) {
                 Ok(f) => f,
                 Err(e) => {
                     let _ = tx.blocking_send(Err(StorageError::Io(e)));
                     return;
                 }
             };
-            let mut cur = abs_start;
-            let mut rem = len;
+            let mut cur = rem_start;
+            let mut rem = rem_total;
             while rem > 0 {
                 let chunk = rem.min(IO_BUF_BYTES as u64) as usize;
                 match pread_exact(&file, cur, chunk) {
@@ -1066,8 +1257,19 @@ impl LocalRepo {
     pub async fn verify(
         &self,
         cancel: CancellationToken,
-        mut progress: Option<Box<dyn FnMut(VerifyProgress) + Send>>,
+        progress: Option<Box<dyn FnMut(VerifyProgress) + Send>>,
     ) -> Result<VerifyReport, StorageError> {
+        let (report, _) = self.verify_with_corrupt_ids(cancel, progress).await?;
+        Ok(report)
+    }
+
+    /// Like [`LocalRepo::verify`], additionally returning [`ObjectId`]s of corrupt pack blobs
+    /// so replication can self-heal them from an online peer.
+    pub async fn verify_with_corrupt_ids(
+        &self,
+        cancel: CancellationToken,
+        mut progress: Option<Box<dyn FnMut(VerifyProgress) + Send>>,
+    ) -> Result<(VerifyReport, Vec<ObjectId>), StorageError> {
         self.fd_cache.invalidate_prefix(&self.repo_dir);
         if let (Some(cache), Some(rk)) = (&self.cache, &self.repo_key) {
             cache.invalidate_repo(rk);
@@ -1078,6 +1280,7 @@ impl LocalRepo {
         let objects_total = (blobs.len() + locks.len()) as u64;
 
         let mut report = VerifyReport::default();
+        let mut corrupt_ids = Vec::new();
         let mut done = 0u64;
 
         let packs_dir = self.repo_dir.join("packs");
@@ -1134,8 +1337,14 @@ impl LocalRepo {
                 }
                 Err(reason) => {
                     let label = match expected_digest {
-                        Some(d) => format!("{kind}/{}: {reason}", hex::encode(d)),
-                        None => format!("{kind}: {reason}"),
+                        Some(d) => {
+                            corrupt_ids.push(ObjectId { kind, id: Some(d) });
+                            format!("{kind}/{}: {reason}", hex::encode(d))
+                        }
+                        None => {
+                            corrupt_ids.push(ObjectId::config());
+                            format!("{kind}: {reason}")
+                        }
                     };
                     report.corrupt_items.push(label);
                 }
@@ -1176,7 +1385,17 @@ impl LocalRepo {
             }
         }
 
-        Ok(report)
+        Ok((report, corrupt_ids))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_blob_disk_location(
+        &self,
+        id: &ObjectId,
+    ) -> Option<(PathBuf, u64, u64)> {
+        let loc = self.index.get_blob(id).ok().flatten()?;
+        let pack_path = self.repo_dir.join("packs").join(pack_filename(loc.vol_id));
+        Some((pack_path, loc.needle_offset, loc.payload_len))
     }
 
     pub async fn close(&self) -> Result<(), StorageError> {
@@ -1659,6 +1878,7 @@ impl WriterActorState {
                     payload,
                     actual_sha256,
                     origin,
+                    replace_corrupt,
                     reply,
                 } => {
                     let key = id.to_db_key();
@@ -1674,7 +1894,7 @@ impl WriterActorState {
                         }
                     };
 
-                    if cur_loc.is_some() && id.kind.is_immutable() {
+                    if cur_loc.is_some() && id.kind.is_immutable() && !replace_corrupt {
                         let _ = reply.send(Err(StorageError::AlreadyExists(format!("{id:?}"))));
                         continue;
                     }

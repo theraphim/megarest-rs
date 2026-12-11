@@ -120,6 +120,30 @@ fn describe_all_metrics() {
         "megarest_peer_needs_rebootstrap",
         "Whether peer transport requires rebootstrap due to cluster epoch mismatch (1 or 0)"
     );
+    metrics::describe_gauge!(
+        "megarest_peer_repo_lag_seqs",
+        "Per-repository replication sequence lag relative to peer max_local_seq"
+    );
+    metrics::describe_gauge!(
+        "megarest_peer_repo_unsynced_bytes",
+        "Per-repository queued unsynced payload bytes awaiting inbound pull"
+    );
+    metrics::describe_counter!(
+        "megarest_peer_replicated_blobs_total",
+        "Blobs transferred over peer replication transport by direction"
+    );
+    metrics::describe_counter!(
+        "megarest_peer_replicated_bytes_total",
+        "Bytes transferred over peer replication transport by direction"
+    );
+    metrics::describe_counter!(
+        "megarest_peer_healed_blobs_total",
+        "Corrupt local pack blobs transparently healed from peer"
+    );
+    metrics::describe_counter!(
+        "megarest_peer_sync_ops_total",
+        "Synchronous peer-first coordination operations by op and result"
+    );
 
     metrics::describe_gauge!(
         "megarest_repo_disk_bytes",
@@ -472,4 +496,43 @@ pub fn refresh_peer_metrics(status: &crate::peer::PeerLinkStatus) {
     metrics::gauge!("megarest_peer_standalone_mode")
         .set(if status.standalone_mode { 1.0 } else { 0.0 });
     metrics::gauge!("megarest_peer_needs_rebootstrap").set(needs_rebootstrap);
+}
+
+/// Synchronizes memory-only per-repo replication gauges from a cached [`crate::peer::ReplicationMetricsSnapshot`].
+pub fn refresh_replication_metrics(snap: &crate::peer::ReplicationMetricsSnapshot) {
+    let _ = init_prometheus();
+    for r in &snap.repos {
+        metrics::gauge!(
+            "megarest_peer_repo_lag_seqs",
+            "group" => r.group.clone(),
+            "repo" => r.repo.clone()
+        )
+        .set(r.lag_seqs as f64);
+        metrics::gauge!(
+            "megarest_peer_repo_unsynced_bytes",
+            "group" => r.group.clone(),
+            "repo" => r.repo.clone()
+        )
+        .set(r.unsynced_bytes as f64);
+    }
+}
+
+pub fn record_peer_replicated(dir: &'static str, blobs: u64, bytes: u64) {
+    let _ = init_prometheus();
+    if blobs > 0 {
+        metrics::counter!("megarest_peer_replicated_blobs_total", "dir" => dir).increment(blobs);
+    }
+    if bytes > 0 {
+        metrics::counter!("megarest_peer_replicated_bytes_total", "dir" => dir).increment(bytes);
+    }
+}
+
+pub fn record_peer_healed_blob() {
+    let _ = init_prometheus();
+    metrics::counter!("megarest_peer_healed_blobs_total").increment(1);
+}
+
+pub fn record_peer_sync_op(op: &'static str, result: &'static str) {
+    let _ = init_prometheus();
+    metrics::counter!("megarest_peer_sync_ops_total", "op" => op, "result" => result).increment(1);
 }

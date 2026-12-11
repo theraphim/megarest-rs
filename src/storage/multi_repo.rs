@@ -183,6 +183,57 @@ impl MultiRepo {
         self.stats.write().remove(key);
     }
 
+    pub fn repo_exists_on_disk(&self, key: &ObjectRepo) -> bool {
+        self.base_path
+            .join(&key.group)
+            .join(&key.repo)
+            .join("packs")
+            .is_dir()
+    }
+
+    /// Scans the filesystem for existing local repositories within the specified groups.
+    pub async fn list_local_repos_in_groups(
+        &self,
+        groups: &[String],
+    ) -> Result<Vec<ObjectRepo>, StorageError> {
+        let base_path = self.base_path.clone();
+        let groups = groups.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            for group in groups {
+                if validate_repo_or_group_name(&group).is_err() {
+                    continue;
+                }
+                let group_dir = base_path.join(&group);
+                let Ok(entries) = fs::read_dir(&group_dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let Some(repo_name) = name.to_str() else {
+                        continue;
+                    };
+                    if repo_name.starts_with('.') || validate_repo_or_group_name(repo_name).is_err()
+                    {
+                        continue;
+                    }
+                    if !entry.path().join("packs").is_dir() {
+                        continue;
+                    }
+                    out.push(ObjectRepo {
+                        group: group.clone(),
+                        repo: repo_name.to_string(),
+                    });
+                }
+            }
+            out.sort();
+            out.dedup();
+            Ok(out)
+        })
+        .await
+        .map_err(|e| StorageError::Other(format!("list_local_repos_in_groups panicked: {e}")))?
+    }
+
     /// Creates a new local repository directory `{group}/{repo}/{packs,tmp}` atomically.
     pub async fn create_repo(
         &self,
@@ -1084,6 +1135,40 @@ impl StorageManager {
             }
         }
 
+        Ok(())
+    }
+
+    /// Enforces ONLY `MEGAREST_MIN_FREE_BYTES` for inbound peer replication writes.
+    ///
+    /// Inbound replicated blobs intentionally bypass per-group `quota` so a node that
+    /// hit quota remains a faithful mirror of backups already accepted by its peer.
+    pub async fn check_inbound_replication_free_space(
+        &self,
+        kind: ObjectKind,
+        upload_len: u64,
+    ) -> Result<(), StorageError> {
+        if kind == ObjectKind::Locks || self.storage_cfg.min_free_bytes == 0 {
+            return Ok(());
+        }
+        let is_prune_meta = matches!(
+            kind,
+            ObjectKind::Config | ObjectKind::Keys | ObjectKind::Index | ObjectKind::Snapshots
+        );
+        let avail = self
+            .refresh_free_bytes_async(false)
+            .await
+            .unwrap_or_else(|| self.cached_free_bytes());
+        let floor = if is_prune_meta {
+            self.storage_cfg.min_free_bytes / 4
+        } else {
+            self.storage_cfg.min_free_bytes
+        };
+        if avail.saturating_sub(upload_len) < floor {
+            telemetry::record_quota_rejection("min_free");
+            return Err(StorageError::InsufficientStorage(format!(
+                "filesystem free space floor reached during inbound replication (available {avail}, upload {upload_len}, floor {floor} bytes)"
+            )));
+        }
         Ok(())
     }
 

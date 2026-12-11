@@ -62,6 +62,9 @@ pub struct SeqEntry {
     pub payload_len: u64,
 }
 
+/// Paginated result returned by `list_kind_hashes`: `(peer_max_local_seq, entries, has_more)`.
+pub type KindHashesPage = (u64, Vec<(String, u64)>, bool);
+
 pub fn encode_seq_value(origin: WriteOrigin, kind: ObjectKind, sha256: Option<[u8; 32]>) -> Vec<u8> {
     match (kind, sha256) {
         (ObjectKind::Config, _) | (_, None) => vec![origin as u8, kind as u8, 0],
@@ -1063,6 +1066,161 @@ impl RedbIndex {
         Ok(self.get_watermark()?.next_seq.saturating_sub(1))
     }
 
+    /// Returns the highest live sequence number written with [`WriteOrigin::Local`].
+    pub fn max_local_seq(&self) -> Result<u64, StorageError> {
+        self.with_read_db(|db| {
+            let rtx = db.begin_read().map_err(db_err)?;
+            let seq_tbl = rtx.open_table(SEQ_INDEX_TABLE).map_err(db_err)?;
+            let blobs_tbl = rtx.open_table(BLOBS_TABLE).map_err(db_err)?;
+            compute_max_local_seq_in_txn(&seq_tbl, &blobs_tbl)
+        })
+    }
+
+    /// Lists ordered live local sequence entries strictly after `after_seq`, returning
+    /// `(peer_max_local_seq, entries, has_more)` in a single consistent read transaction.
+    pub fn list_local_seq_since(
+        &self,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<(u64, Vec<SeqEntry>, bool), StorageError> {
+        self.with_read_db(|db| {
+            let rtx = db.begin_read().map_err(db_err)?;
+            let seq_tbl = rtx.open_table(SEQ_INDEX_TABLE).map_err(db_err)?;
+            let blobs_tbl = rtx.open_table(BLOBS_TABLE).map_err(db_err)?;
+            let peer_max_local_seq = compute_max_local_seq_in_txn(&seq_tbl, &blobs_tbl)?;
+
+            if limit == 0 || after_seq == u64::MAX {
+                return Ok((peer_max_local_seq, Vec::new(), false));
+            }
+
+            let start = after_seq.saturating_add(1);
+            let mut out = Vec::new();
+            let mut has_more = false;
+            for item in seq_tbl.range(start..).map_err(db_err)? {
+                let (seq_k, val_g) = item.map_err(db_err)?;
+                let seq = seq_k.value();
+                let (origin, kind, sha256) = decode_seq_value(val_g.value())?;
+                if origin != WriteOrigin::Local {
+                    continue;
+                }
+                let blob_key = make_blob_key(
+                    kind,
+                    if sha256.is_some() { 32 } else { 0 },
+                    &sha256.unwrap_or([0u8; 32]),
+                );
+                let Some(loc_g) = blobs_tbl.get(blob_key.as_slice()).map_err(db_err)? else {
+                    continue;
+                };
+                let loc = BlobLocation::decode(loc_g.value())?;
+                if loc.seq != seq {
+                    continue;
+                }
+                if out.len() >= limit {
+                    has_more = true;
+                    break;
+                }
+                out.push(SeqEntry {
+                    seq,
+                    origin,
+                    kind,
+                    sha256,
+                    payload_len: loc.payload_len,
+                });
+            }
+            Ok((peer_max_local_seq, out, has_more))
+        })
+    }
+
+    /// Lists paginated live `(hex_hash, payload_len)` entries for `kind` sorted by hash key,
+    /// returning `(peer_max_local_seq, entries, has_more)` in a single consistent read transaction.
+    pub fn list_kind_hashes(
+        &self,
+        kind: ObjectKind,
+        after_hex: Option<&str>,
+        limit: usize,
+    ) -> Result<KindHashesPage, StorageError> {
+        if kind == ObjectKind::Locks {
+            return Err(StorageError::InvalidInput(
+                "list_kind_hashes does not support locks".to_string(),
+            ));
+        }
+        let after_digest = match after_hex {
+            Some(h) if !h.is_empty() => {
+                if kind == ObjectKind::Config {
+                    None
+                } else {
+                    Some(
+                        super::parse_hex_sha256(h)
+                            .map_err(StorageError::InvalidInput)?,
+                    )
+                }
+            }
+            _ => None,
+        };
+
+        self.with_read_db(|db| {
+            let rtx = db.begin_read().map_err(db_err)?;
+            let seq_tbl = rtx.open_table(SEQ_INDEX_TABLE).map_err(db_err)?;
+            let blobs_tbl = rtx.open_table(BLOBS_TABLE).map_err(db_err)?;
+            let peer_max_local_seq = compute_max_local_seq_in_txn(&seq_tbl, &blobs_tbl)?;
+
+            if limit == 0 {
+                return Ok((peer_max_local_seq, Vec::new(), false));
+            }
+
+            if kind == ObjectKind::Config {
+                if after_hex.is_some() {
+                    return Ok((peer_max_local_seq, Vec::new(), false));
+                }
+                let key = [ObjectKind::Config as u8];
+                if let Some(loc_g) = blobs_tbl.get(key.as_slice()).map_err(db_err)? {
+                    let loc = BlobLocation::decode(loc_g.value())?;
+                    return Ok((
+                        peer_max_local_seq,
+                        vec![(String::new(), loc.payload_len)],
+                        false,
+                    ));
+                }
+                return Ok((peer_max_local_seq, Vec::new(), false));
+            }
+
+            let mut start = Vec::with_capacity(33);
+            start.push(kind as u8);
+            if let Some(ref dig) = after_digest {
+                start.extend_from_slice(dig);
+            }
+            let upper = [(kind as u8).saturating_add(1)];
+
+            let mut out = Vec::new();
+            let mut has_more = false;
+            for item in blobs_tbl
+                .range::<&[u8]>(start.as_slice()..upper.as_slice())
+                .map_err(db_err)?
+            {
+                let (k, v) = item.map_err(db_err)?;
+                let kb = k.value();
+                if kb.is_empty() || kb[0] != kind as u8 {
+                    continue;
+                }
+                if kb.len() != 33 {
+                    continue;
+                }
+                if let Some(ref dig) = after_digest
+                    && &kb[1..] == dig.as_slice()
+                {
+                    continue;
+                }
+                if out.len() >= limit {
+                    has_more = true;
+                    break;
+                }
+                let loc = BlobLocation::decode(v.value())?;
+                out.push((hex::encode(&kb[1..]), loc.payload_len));
+            }
+            Ok((peer_max_local_seq, out, has_more))
+        })
+    }
+
     /// Lists ordered sequence entries strictly after `after_seq`, skipping `Replicated` writes
     /// when `local_only` is true (to prevent replication echo loops).
     pub fn list_seq_since(
@@ -1539,4 +1697,30 @@ fn open_and_scan_deletes_log(
         f.sync_data()?;
     }
     Ok((hdr.log_gen, scan.valid_end_offset, deleted, max_seq))
+}
+
+fn compute_max_local_seq_in_txn(
+    seq_tbl: &redb::ReadOnlyTable<u64, &[u8]>,
+    blobs_tbl: &redb::ReadOnlyTable<&[u8], &[u8]>,
+) -> Result<u64, StorageError> {
+    for item in seq_tbl.iter().map_err(db_err)?.rev() {
+        let (seq_k, val_g) = item.map_err(db_err)?;
+        let seq = seq_k.value();
+        let (origin, kind, sha256) = decode_seq_value(val_g.value())?;
+        if origin != WriteOrigin::Local {
+            continue;
+        }
+        let blob_key = make_blob_key(
+            kind,
+            if sha256.is_some() { 32 } else { 0 },
+            &sha256.unwrap_or([0u8; 32]),
+        );
+        if let Some(loc_g) = blobs_tbl.get(blob_key.as_slice()).map_err(db_err)? {
+            let loc = BlobLocation::decode(loc_g.value())?;
+            if loc.seq == seq {
+                return Ok(seq);
+            }
+        }
+    }
+    Ok(0)
 }

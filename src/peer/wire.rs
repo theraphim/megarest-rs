@@ -138,6 +138,229 @@ pub struct BasicErrorResponse {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ListReposRequest {
+    pub groups: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RepoHeadInfo {
+    pub group: String,
+    pub repo: String,
+    pub max_local_seq: u64,
+    pub has_config: bool,
+    pub logical_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ListReposResponse {
+    pub ok: bool,
+    pub error: Option<String>,
+    pub repos: Vec<RepoHeadInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ListSeqSinceRequest {
+    pub group: String,
+    pub repo: String,
+    pub after_seq: u64,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WireSeqEntry {
+    pub seq: u64,
+    pub kind: u8,
+    pub sha256_hex: Option<String>,
+    pub payload_len: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ListSeqSinceResponse {
+    pub ok: bool,
+    pub code: Option<String>,
+    pub error: Option<String>,
+    pub peer_max_local_seq: u64,
+    pub has_more: bool,
+    pub entries: Vec<WireSeqEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ListKindHashesRequest {
+    pub group: String,
+    pub repo: String,
+    pub kind: u8,
+    pub after_hex: Option<String>,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WireBlobHash {
+    pub sha256_hex: String,
+    pub payload_len: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ListKindHashesResponse {
+    pub ok: bool,
+    pub code: Option<String>,
+    pub error: Option<String>,
+    pub peer_max_local_seq: u64,
+    pub has_more: bool,
+    pub entries: Vec<WireBlobHash>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FetchBlobRequest {
+    pub group: String,
+    pub repo: String,
+    pub kind: u8,
+    pub sha256_hex: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FetchBlobResponseHeader {
+    pub ok: bool,
+    pub code: Option<String>,
+    pub error: Option<String>,
+    pub payload_len: u64,
+    pub sha256_hex: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SeqNotifyMessage {
+    pub group: String,
+    pub repo: String,
+    pub max_local_seq: u64,
+    pub ack_peer_pulled_seq: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SeqNotifyAck {
+    pub ok: bool,
+    #[serde(default)]
+    pub peer_pulled_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerDeleteRequest {
+    pub group: String,
+    pub repo: String,
+    pub kind: u8,
+    pub sha256_hex: Option<String>,
+    pub expected_peer_max_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerDeleteResponse {
+    pub ok: bool,
+    pub code: Option<String>,
+    pub error: Option<String>,
+    pub deleted: bool,
+    pub peer_max_local_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerCreateRepoRequest {
+    pub group: String,
+    pub repo: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerCreateRepoResponse {
+    pub ok: bool,
+    pub code: Option<String>,
+    pub error: Option<String>,
+    pub already_existed_empty: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerPutConfigRequest {
+    pub group: String,
+    pub repo: String,
+    pub payload_len: u64,
+    pub sha256_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerPutConfigResponse {
+    pub ok: bool,
+    pub code: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerSoftDeleteRepoRequest {
+    pub group: String,
+    pub repo: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerSoftDeleteRepoResponse {
+    pub ok: bool,
+    pub code: Option<String>,
+    pub error: Option<String>,
+    pub not_found: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerLockPutRequest {
+    pub group: String,
+    pub repo: String,
+    pub sha256_hex: String,
+    pub payload_len: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerLockPutResponse {
+    pub ok: bool,
+    pub already_exists: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerLockDeleteRequest {
+    pub group: String,
+    pub repo: String,
+    pub sha256_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerLockDeleteResponse {
+    pub ok: bool,
+    pub deleted: bool,
+    pub not_found: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerLockListRequest {
+    pub group: String,
+    pub repo: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerLockListResponse {
+    pub ok: bool,
+    pub error: Option<String>,
+    pub entries: Vec<WireBlobHash>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerLockGetRequest {
+    pub group: String,
+    pub repo: String,
+    pub sha256_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerLockGetResponseHeader {
+    pub ok: bool,
+    pub not_found: bool,
+    pub error: Option<String>,
+    pub payload_len: u64,
+}
+
 pub async fn write_frame_header<T: Serialize>(
     send: &mut quinn::SendStream,
     op: PeerOp,

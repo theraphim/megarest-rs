@@ -5,14 +5,14 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::RwLock;
 use rand::Rng;
 use serde::Serialize;
 use thiserror::Error;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -133,7 +133,10 @@ pub struct PeerTransport {
     active_conn: Mutex<Option<ActiveConn>>,
     next_conn_id: AtomicU64,
     next_nonce: AtomicU64,
+    conn_event_gen: AtomicU64,
+    conn_events_tx: watch::Sender<(u64, PeerConnectionState)>,
     conn_notify: Notify,
+    active_sync_repos: Arc<AtomicUsize>,
     free_bytes_fn: FreeBytesFn,
     replicated_groups_fn: ReplicatedGroupsFn,
     rpc_handler: Arc<dyn PeerRpcHandler>,
@@ -252,6 +255,7 @@ impl PeerTransport {
             last_error: None,
         };
 
+        let (conn_events_tx, _) = watch::channel((0u64, PeerConnectionState::Disconnected));
         let transport = Arc::new(Self {
             peer_cfg,
             peer_state,
@@ -263,7 +267,10 @@ impl PeerTransport {
             active_conn: Mutex::new(None),
             next_conn_id: AtomicU64::new(1),
             next_nonce: AtomicU64::new(1),
+            conn_event_gen: AtomicU64::new(0),
+            conn_events_tx,
             conn_notify: Notify::new(),
+            active_sync_repos: Arc::new(AtomicUsize::new(0)),
             free_bytes_fn,
             replicated_groups_fn,
             rpc_handler,
@@ -300,6 +307,72 @@ impl PeerTransport {
 
     pub fn is_connected(&self) -> bool {
         self.status.read().state == PeerConnectionState::Connected
+    }
+
+    pub fn subscribe_connection_events(&self) -> watch::Receiver<(u64, PeerConnectionState)> {
+        self.conn_events_tx.subscribe()
+    }
+
+    pub fn active_sync_repos_counter(&self) -> &Arc<AtomicUsize> {
+        &self.active_sync_repos
+    }
+
+    pub fn peer_state(&self) -> &Arc<PeerStateStore> {
+        &self.peer_state
+    }
+
+    pub fn peer_config(&self) -> &PeerConfig {
+        &self.peer_cfg
+    }
+
+    /// Force-closes any active connection and enters `Disconnected` after a local epoch bump.
+    pub async fn force_disconnect_for_epoch_change(&self, reason: &[u8]) {
+        {
+            let mut guard = self.active_conn.lock().await;
+            if let Some(active) = guard.take() {
+                active.conn.close(2u32.into(), reason);
+                active.accept_task.abort();
+            }
+        }
+        {
+            let mut st = self.status.write();
+            st.state = PeerConnectionState::Disconnected;
+            st.remote_addr = None;
+            st.connected_since_unix = None;
+            st.rtt_ms = None;
+            st.peer_cluster_epoch = None;
+            st.last_error = Some("local cluster epoch bumped".to_string());
+        }
+        let conn_gen = self.conn_event_gen.load(Ordering::Relaxed);
+        let _ = self
+            .conn_events_tx
+            .send_replace((conn_gen, PeerConnectionState::Disconnected));
+        self.conn_notify.notify_waiters();
+    }
+
+    /// Clears `NeedsRebootstrap` state after adopting peer epoch and wakes `dial_loop` to reconnect.
+    pub async fn reset_rebootstrap_state(&self) {
+        {
+            let mut guard = self.active_conn.lock().await;
+            if let Some(active) = guard.take() {
+                active.conn.close(0u32.into(), b"rebootstrap");
+                active.accept_task.abort();
+            }
+        }
+        {
+            let mut st = self.status.write();
+            st.state = PeerConnectionState::Disconnected;
+            st.remote_addr = None;
+            st.connected_since_unix = None;
+            st.rtt_ms = None;
+            st.peer_cluster_epoch = None;
+            st.last_error = None;
+        }
+        let conn_gen = self.conn_event_gen.load(Ordering::Relaxed);
+        let _ = self
+            .conn_events_tx
+            .send_replace((conn_gen, PeerConnectionState::Disconnected));
+        self.conn_notify.notify_waiters();
     }
 
     /// Waits up to `timeout` for the peer link to enter `Connected` state.
@@ -465,9 +538,22 @@ impl PeerTransport {
             }
             let cur_state = self.status.read().state;
             if cur_state == PeerConnectionState::NeedsRebootstrap {
-                tokio::select! {
-                    _ = self.cancel.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                let local_epoch = self.peer_state.meta().cluster_epoch;
+                let peer_epoch = self.status.read().peer_cluster_epoch;
+                let is_higher_survivor = peer_epoch.is_some_and(|pe| local_epoch > pe);
+                let notified = self.conn_notify.notified();
+                if is_higher_survivor {
+                    tokio::select! {
+                        _ = self.cancel.cancelled() => break,
+                        _ = notified => continue,
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    }
+                    // Allow higher-epoch dialer behind NAT to retry after peer rebootstraps.
+                } else {
+                    tokio::select! {
+                        _ = self.cancel.cancelled() => break,
+                        _ = notified => continue,
+                    }
                 }
             }
             if cur_state == PeerConnectionState::Connected {
@@ -657,6 +743,10 @@ impl PeerTransport {
             st.peer_cluster_epoch = Some(peer_epoch);
             st.last_error = Some(reason);
         }
+        let conn_gen = self.conn_event_gen.load(Ordering::Relaxed);
+        let _ = self
+            .conn_events_tx
+            .send_replace((conn_gen, PeerConnectionState::NeedsRebootstrap));
         self.conn_notify.notify_waiters();
     }
 
@@ -720,6 +810,10 @@ impl PeerTransport {
             st.connected_since_unix = Some(unix_now_secs());
             st.last_error = None;
         }
+        let conn_gen = self.conn_event_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self
+            .conn_events_tx
+            .send_replace((conn_gen, PeerConnectionState::Connected));
         self.conn_notify.notify_waiters();
 
         // Populate initial RTT & remote free_bytes right away.
@@ -762,6 +856,10 @@ impl PeerTransport {
                 st.connected_since_unix = None;
                 st.rtt_ms = None;
             }
+            let conn_gen = self.conn_event_gen.load(Ordering::Relaxed);
+            let _ = self
+                .conn_events_tx
+                .send_replace((conn_gen, PeerConnectionState::Disconnected));
             self.conn_notify.notify_waiters();
         }
     }
@@ -788,7 +886,7 @@ impl PeerTransport {
                 nonce: req.nonce,
                 server_unix_ms: unix_now_ms(),
                 free_bytes: (self.free_bytes_fn)(),
-                active_sync_repos: 0,
+                active_sync_repos: self.active_sync_repos.load(Ordering::Relaxed),
             };
             let _ = write_frame_header(&mut send, PeerOp::Ping, &resp).await;
             let _ = send.finish();

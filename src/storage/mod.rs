@@ -208,6 +208,8 @@ pub enum StorageError {
     RepoBusy(String),
     #[error("checksum mismatch")]
     ChecksumMismatch,
+    #[error("storage corruption detected: {0}")]
+    Corrupt(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
     #[error("payload too large ({0} bytes)")]
