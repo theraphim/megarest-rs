@@ -1,0 +1,180 @@
+# megarest
+
+Multi-tenant, single-binary Rust `restic` / `rustic` REST v2 backup server with:
+
+- Local append-only pack storage (`.mrpk` + `deletes.log` + disposable `redb` index, configurable `1 MiB..1 TiB` packs, sparse hole-punched compaction) and S3-compatible object storage backends (with S3-native locks and stateless `ConfigStore`).
+- Optional 2-node asynchronous peer replication over post-quantum QUIC mTLS (ML-DSA + ML-KEM).
+- Managed read-only `bcachefs` subvolume snapshots via direct kernel `ioctl`s with tiered retention and instant `FICLONE` repository restore.
+- Embedded 6-tab **Admin Web UI** (`/admin/` or dedicated UI socket) and strictly isolated **User / Friend Self-Service Portal** (`/portal/`) with built-in bcrypt, trusted forward-auth proxy, Google / GitHub / OIDC PKCE SSO, and single-use expiring friend invite links (`/portal/invite/<secret>`).
+
+See the design and sample files for complete specifications:
+
+- [SPEC.md](SPEC.md) — Core single-node specification & wire contracts.
+- [DESIGN.md](DESIGN.md) — Storage engine internals, pack/index formats & metrics.
+- [REPLICATION.md](REPLICATION.md) — 2-node PQC QUIC replication, stateless S3 `ConfigStore`, `bcachefs` snapshots, quotas & User Portal spec.
+- [megarest.config.toml](megarest.config.toml), [megarest.sysconfig](megarest.sysconfig), [megarest.ui-users.toml](megarest.ui-users.toml) — Sample configuration files.
+
+---
+
+## Build, Test & Packaging
+
+```bash
+cargo build --release --locked --bins
+cargo test --offline
+cargo clippy --offline --all-targets
+tito build --test --rpm
+```
+
+---
+
+## Single-Hostname Ferron 3 Setup (`backup.stingr.net`)
+
+To serve backups (`/backup/*`, `/t/*`), the friend User Portal (`/portal/*`), and the Admin Web UI (`/admin/*`) on a single domain (`https://backup.stingr.net`) behind **Ferron 3**, pair two systemd Unix sockets:
+
+- `/run/megarest/server.sock` (`megarest.socket`) — serves backups (`/backup/*`, `/t/*`), the User Portal (`/portal/*`, `/static/*`), and redirects `GET /` to `/portal/`. All Admin UI routes return `404` on this socket.
+- `/run/megarest/ui.sock` (`megarest-ui.socket`, `ui_only = true`) — serves only the Admin Web UI (`megarest_session`, `Path=/admin`) and rejects `/backup/*`, `/t/*`, and `/portal/*` before auth.
+
+### 1. Systemd Sockets & Socket Permissions
+
+`megarest.socket` uses `0660` (`megarest:megarest`), so add the Ferron service user to the `megarest` group before enabling units:
+
+```bash
+sudo usermod -aG megarest ferron
+sudo systemctl enable --now megarest.socket megarest-ui.socket megarest.service
+
+# On 2-node Home + Colo pairs (direct UDP QUIC peer replication, not proxied via Ferron):
+# sudo systemctl enable --now megarest-peer@18443.socket
+```
+
+Create an admin UI operator if you haven't already:
+
+```bash
+sudo megarest ui-user add admin
+```
+
+### 2. `/etc/sysconfig/megarest`
+
+Generate a shared 32-byte session secret readable by `megarest` (use the exact same secret file on both nodes in a 2-node cluster so sessions survive failover; in stateless S3 mode `ConfigStore` auto-manages this in S3):
+
+```bash
+openssl rand -hex 32 | sudo tee /etc/megarest/session.secret >/dev/null
+sudo chown root:megarest /etc/megarest/session.secret
+sudo chmod 0640 /etc/megarest/session.secret
+```
+
+Set in `/etc/sysconfig/megarest`:
+
+```bash
+MEGAREST_BASE_PATH="/var/lib/megarest"
+MEGAREST_AUTH_CONFIG_FILE="/etc/megarest/config.toml"
+
+# Admin UI: enabled strictly on megarest-ui.socket, disabled on server.sock
+MEGAREST_UI_ENABLED="true"
+MEGAREST_UI_ON_MAIN="false"
+MEGAREST_UI_SESSION_SECRET_FILE="/etc/megarest/session.secret"
+
+# User Portal: enabled on server.sock (/portal/* and GET / -> /portal/)
+MEGAREST_PORTAL_ENABLED="true"
+MEGAREST_PORTAL_PUBLIC_URL="https://backup.stingr.net"
+# Portal derives an independent HMAC key via SHA256("megarest-portal-session-v1\0" || secret),
+# or you can configure MEGAREST_PORTAL_SESSION_SECRET_FILE separately.
+```
+
+*(Note: Keep large uploads unbuffered and check Ferron body-size / timeout settings if `restic` uploads large pack blobs.)*
+
+### 3. Ferron 3 Virtual Host (`ferron.kdl`)
+
+Ferron 3 strips the matched `location` prefix before forwarding, and `megarest` automatically trusts `X-Forwarded-Prefix`, `X-Forwarded-Proto`, `X-Forwarded-Host`, and `X-Forwarded-For` from Unix socket peers:
+
+```nginx
+backup.stingr.net {
+    # Block Prometheus metrics externally (labels expose group and repo names)
+    status 404 {
+        url /metrics
+    }
+    status 404 {
+        url /admin/metrics
+    }
+
+    # Normalize /admin -> /admin/ so relative links and Path=/admin cookies match cleanly
+    status 301 {
+        url /admin
+        location /admin/
+    }
+
+    # Admin Web UI on dedicated ui_only socket (optionally restrict by LAN/VPN IP here)
+    location /admin {
+        proxy {
+            upstream http://localhost {
+                unix /run/megarest/ui.sock
+            }
+            request_header X-Forwarded-Prefix "/admin"
+        }
+    }
+
+    # Backups (/backup/*, /t/*) + User Portal (/portal/*, /static/*, GET / -> /portal/)
+    proxy {
+        upstream http://localhost {
+            unix /run/megarest/server.sock
+        }
+    }
+}
+```
+
+### 4. OAuth2 / OIDC Callbacks & Local Metrics
+
+- Register these callback URLs with your OAuth2/OIDC providers (matching `[[portal_providers]].id` in `/etc/megarest/config.toml`):
+  - `https://backup.stingr.net/portal/auth/google/callback`
+  - `https://backup.stingr.net/portal/auth/github/callback`
+  - `https://backup.stingr.net/portal/auth/sso/callback`
+- Scrape Prometheus locally without exposing `/metrics` publicly:
+
+```bash
+curl --unix-socket /run/megarest/server.sock http://localhost/metrics
+```
+
+---
+
+## Migrating from Legacy Go `megarest`
+
+1. **Migrate `config.toml`:**
+   ```bash
+   megarest migrate-config /path/to/old-config.toml -o /etc/megarest/config.toml
+   ```
+   `megarest` rejects legacy SHA-1 password hashes (`sha1:...`). If any exist in the old config, pass `--skip-sha1` and set fresh bcrypt passwords or capability tokens afterward with `megarest config ...`.
+
+2. **Copy repositories (`megarest copy`):**
+   `megarest copy` is a **per-repository** parallel diff copier (`keys`, `snapshots`, `index`, and `data`, skipping `locks/` and already-present IDs):
+   ```bash
+   export MEGAREST_COPY_SRC_PASS="old-backup-password"
+   export MEGAREST_COPY_DST_PASS="new-backup-password"
+
+   megarest copy \
+     --create \
+     --verify \
+     -j 16 \
+     https://olduser@old-host.example.com/backup/alice/laptop/ \
+     https://newuser@backup.stingr.net/backup/alice/laptop/
+   ```
+   Key points:
+   - Destination can also be a capability URL (`https://backup.stingr.net/t/mr1_.../laptop/`).
+   - **Resumable:** Already-copied `config` and objects are skipped on re-runs.
+   - **Per-repo:** Run once per repository; in 2-node replicated groups, only copy into one node — PQC QUIC replication automatically syncs the objects to the peer.
+   - Do not run `restic check` / `prune` against the new repo until `megarest copy` finishes uploading `snapshots/` and `data/`.
+
+---
+
+## Quick CLI Reference
+
+| Command | Purpose |
+|---|---|
+| `megarest serve [--env-file <path>]` | Run the server daemon (`serve` is the default command) |
+| `megarest hash [--cost 12]` | Generate a `$2b$` bcrypt hash without leaking passwords in `argv` |
+| `megarest config ...` | Manage users, groups, quotas, capability tokens (`mr1_...`), portal users, SSO providers, and invites (`mri1_...`) across local, QUIC, and S3 `ConfigStore` |
+| `megarest ui-user {list,add,passwd,remove}` | Manage Admin UI operator accounts in `ui-users.toml` or S3 `ConfigStore` |
+| `megarest snapshot {list,create,restore,delete,init-group}` | Manage `bcachefs` subvolumes, RO snapshots, and `FICLONE` restores |
+| `megarest peer {keygen,init,status,resync,break-glass,rebootstrap}` | Manage 2-node PQC QUIC peer certificates, replication, and recovery |
+| `megarest copy <src> <dst> [--create] [--verify] [-j N]` | Diff-copy a restic REST repository between servers |
+| `megarest reindex <repo-dir> [--verify]` | Rebuild `index.redb` offline from `.mrpk` packs and `deletes.log` |
+| `megarest verify <repo-dir> [-j N]` | Verify SHA-256 integrity of all live blobs offline |
+| `megarest migrate-config <old> [-o <new>] [--skip-sha1]` | Convert legacy Go `megarest` TOML configs to snake_case |
