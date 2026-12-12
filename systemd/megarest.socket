@@ -7,7 +7,7 @@ RuntimeDirectory=megarest
 RuntimeDirectoryPreserve=yes
 SocketUser=megarest
 SocketGroup=megarest
-SocketMode=0660
+SocketMode=0666
 FileDescriptorName=http
 Accept=no
 

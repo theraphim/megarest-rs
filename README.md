@@ -36,15 +36,17 @@ To serve backups (`/backup/*`, `/t/*`), the friend User Portal (`/portal/*`), an
 
 ### 1. Systemd Sockets & Socket Permissions
 
-`megarest.socket` uses `0660` (`megarest:megarest`), so add the Ferron service user to the `megarest` group before enabling units:
+`megarest.socket`, `megarest-ui.socket`, and `megarest-portal.socket` all use `SocketMode=0666` (`megarest:megarest`), so Ferron and other reverse proxies can connect out of the box without adding the proxy user to the `megarest` group:
 
 ```bash
-sudo usermod -aG megarest ferron
 sudo systemctl enable --now megarest.socket megarest-ui.socket megarest.service
 
 # On 2-node Home + Colo pairs (direct UDP QUIC peer replication, not proxied via Ferron):
 # sudo systemctl enable --now megarest-peer@18443.socket
 ```
+
+> [!NOTE]
+> On multi-user hosts — especially when enabling `MEGAREST_PORTAL_PROXY_AUTH_ENABLED=true`, which trusts forward-auth headers from Unix socket peers — restrict socket access via a systemd drop-in (`SocketMode=0660`, optionally overriding `SocketGroup=`) and run `sudo usermod -aG megarest ferron`.
 
 Create an admin UI operator if you haven't already:
 

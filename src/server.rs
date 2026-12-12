@@ -67,7 +67,8 @@ fn bind_unix_socket_path(path: &Path, env_name: &str) -> Result<UnixListener, St
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660));
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))
+            .map_err(|e| format!("chmod {env_name} {}: {e}", path.display()))?;
     }
     Ok(ul)
 }
@@ -953,6 +954,12 @@ mod tests {
         assert_eq!(listeners.portal_http.len(), 1);
         assert_eq!(listeners.portal_unix.len(), 1);
         assert!(sock_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o666, "expected 0666 mode on portal unix socket");
+        }
 
         let descs = build_listener_descriptions(&listeners, false, false, false);
         assert!(descs.iter().any(|d| d.kind == ListenerKind::PortalHttp
@@ -966,5 +973,26 @@ mod tests {
         assert!(descs.iter().any(|d| d.kind == ListenerKind::Http
             && !d.policy.portal_only
             && !d.policy.allow_portal));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn collect_listeners_binds_main_unix_socket_with_0666_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("server.sock");
+        let cfg = Config {
+            listen_unix: vec![sock_path.clone()],
+            ..Default::default()
+        };
+
+        let listeners = collect_listeners(&cfg).unwrap();
+        assert_eq!(listeners.unix.len(), 1);
+        assert!(listeners.plain_tcp.is_empty());
+        assert!(sock_path.exists());
+
+        let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o666, "expected 0666 mode on main unix socket");
     }
 }
