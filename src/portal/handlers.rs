@@ -1036,12 +1036,13 @@ impl PortalHandlerRef {
             .build_group_body_data(state, group, is_s3, quota_bytes, replicate, proxy)
             .await;
         let public_url = effective_public_url(state, req_headers, proxy);
+        let base_url = public_url.trim_end_matches('/');
         let snippets = PortalSnippetsView {
-            public_url: public_url.clone(),
-            basic_restic_url: format!("{public_url}/backup/{group}/<repo>/"),
-            token_restic_url: format!("{public_url}/t/<token>/<repo>/"),
-            restic_init_cmd: format!("restic -r rest:{public_url}/t/<token>/<repo>/ init"),
-            rustic_backup_cmd: format!("rustic -r rest:{public_url}/t/<token>/<repo>/ backup ~/data"),
+            public_url: base_url.to_string(),
+            basic_rustic_url: format!("rest:{}", format_basic_auth_url(base_url, group)),
+            token_rustic_url: format!("rest:{base_url}/t/<token>/<repo>/"),
+            rustic_init_cmd: format!("rustic -r rest:{base_url}/t/<token>/<repo>/ init"),
+            rustic_backup_cmd: format!("rustic -r rest:{base_url}/t/<token>/<repo>/ backup ~/data"),
         };
 
         if is_json {
@@ -2665,12 +2666,22 @@ struct PortalGroupBodyData {
     repos: Vec<PortalRepoRowView>,
 }
 
+fn format_basic_auth_url(public_url: &str, group: &str) -> String {
+    let base = public_url.trim_end_matches('/');
+    match base.split_once("://") {
+        Some((scheme, rest)) => {
+            format!("{scheme}://<user>:<password>@{rest}/backup/{group}/<repo>/")
+        }
+        None => format!("{base}/backup/{group}/<repo>/"),
+    }
+}
+
 #[derive(Clone, Serialize)]
 struct PortalSnippetsView {
     public_url: String,
-    basic_restic_url: String,
-    token_restic_url: String,
-    restic_init_cmd: String,
+    basic_rustic_url: String,
+    token_rustic_url: String,
+    rustic_init_cmd: String,
     rustic_backup_cmd: String,
 }
 

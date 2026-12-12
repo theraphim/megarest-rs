@@ -1730,13 +1730,38 @@ async fn self_service_dashboard_sse_credentials_trash_snapshots_and_password_cha
     let dash_v: serde_json::Value = serde_json::from_slice(&dash_bytes).unwrap();
     assert_eq!(dash_v["quota_bytes"], 100 * 1024 * 1024);
     assert_eq!(dash_v["replication_badge"], "Local only");
-    assert!(dash_v["snippets"]["restic_init_cmd"]
-        .as_str()
-        .unwrap()
-        .contains("https://backup.example.org/t/"));
+    let init_cmd = dash_v["snippets"]["rustic_init_cmd"].as_str().unwrap();
+    assert!(init_cmd.starts_with("rustic -r rest:https://backup.example.org/t/"));
+    assert!(init_cmd.ends_with(" init"));
+    let backup_cmd = dash_v["snippets"]["rustic_backup_cmd"].as_str().unwrap();
+    assert!(backup_cmd.starts_with("rustic -r rest:https://backup.example.org/t/"));
+    assert!(backup_cmd.contains(" backup "));
+    assert_eq!(
+        dash_v["snippets"]["token_rustic_url"].as_str().unwrap(),
+        "rest:https://backup.example.org/t/<token>/<repo>/"
+    );
+    assert_eq!(
+        dash_v["snippets"]["basic_rustic_url"].as_str().unwrap(),
+        "rest:https://<user>:<password>@backup.example.org/backup/alice/<repo>/"
+    );
     let dash_txt = serde_json::to_string(&dash_v).unwrap();
     assert!(!dash_txt.contains("disk_free"));
     assert!(!dash_txt.contains("bob"));
+
+    let (st, _, dash_html_bytes) = send(
+        h.portal_addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/portal/groups/alice")
+            .header(COOKIE, &cookie)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let dash_html = String::from_utf8(dash_html_bytes.to_vec()).unwrap();
+    assert!(dash_html.contains("rustic -r rest:"));
+    assert!(!dash_html.to_ascii_lowercase().contains("restic"));
 
     // Check SSE endpoint returns text/event-stream initial data event.
     let stream = TcpStream::connect(h.portal_addr).await.unwrap();
