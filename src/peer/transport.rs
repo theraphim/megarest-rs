@@ -27,6 +27,37 @@ use super::wire::{
     PingResponse, WireError, read_frame_header, read_typed_frame, write_frame_header,
 };
 
+const PEER_UDP_SOCKET_BUF_BYTES: usize = 8 * 1024 * 1024;
+const PEER_UDP_SOCKET_BUF_WARN_MIN: usize = 4 * 1024 * 1024;
+
+pub(crate) fn tune_peer_udp_socket(udp: &UdpSocket) {
+    let sock = socket2::SockRef::from(udp);
+    if sock.recv_buffer_size().unwrap_or(0) < PEER_UDP_SOCKET_BUF_BYTES {
+        let _ = sock.set_recv_buffer_size(PEER_UDP_SOCKET_BUF_BYTES);
+    }
+    if sock.send_buffer_size().unwrap_or(0) < PEER_UDP_SOCKET_BUF_BYTES {
+        let _ = sock.set_send_buffer_size(PEER_UDP_SOCKET_BUF_BYTES);
+    }
+    let actual_rx = sock.recv_buffer_size().ok();
+    let actual_tx = sock.send_buffer_size().ok();
+    if actual_rx.is_some_and(|v| v < PEER_UDP_SOCKET_BUF_WARN_MIN)
+        || actual_tx.is_some_and(|v| v < PEER_UDP_SOCKET_BUF_WARN_MIN)
+    {
+        tracing::warn!(
+            recv_buf = ?actual_rx,
+            send_buf = ?actual_tx,
+            target_buf = PEER_UDP_SOCKET_BUF_BYTES,
+            "peer UDP socket buffers clamped below target; consider raising net.core.rmem_max/net.core.wmem_max (e.g. 16777216) or systemd ReceiveBuffer=/SendBuffer="
+        );
+    } else {
+        tracing::debug!(
+            recv_buf = ?actual_rx,
+            send_buf = ?actual_tx,
+            "tuned peer UDP socket buffers"
+        );
+    }
+}
+
 pub type FreeBytesFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 pub type ReplicatedGroupsFn = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 pub type RpcBoxFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
@@ -192,6 +223,7 @@ impl PeerTransport {
         for udp in peer_udp_sockets {
             udp.set_nonblocking(true)
                 .map_err(|e| format!("peer UDP nonblocking: {e}"))?;
+            tune_peer_udp_socket(&udp);
             let ep = quinn::Endpoint::new(
                 quinn::EndpointConfig::default(),
                 Some(server_cfg.clone()),
@@ -223,6 +255,7 @@ impl PeerTransport {
                 .map_err(|e| format!("bind dial-only peer UDP socket {bind_addr}: {e}"))?;
             udp.set_nonblocking(true)
                 .map_err(|e| format!("nonblocking dial-only peer UDP: {e}"))?;
+            tune_peer_udp_socket(&udp);
             let mut ep = quinn::Endpoint::new(
                 quinn::EndpointConfig::default(),
                 None,
@@ -716,6 +749,7 @@ impl PeerTransport {
                 .map_err(|e| PeerError::Handshake(format!("bind dial socket {bind_addr}: {e}")))?;
             udp.set_nonblocking(true)
                 .map_err(|e| PeerError::Handshake(format!("nonblocking dial socket: {e}")))?;
+            tune_peer_udp_socket(&udp);
             let mut ep = quinn::Endpoint::new(
                 quinn::EndpointConfig::default(),
                 None,
@@ -1404,5 +1438,17 @@ mod tests {
 
         dialer.transport.shutdown().await;
         listener.transport.shutdown().await;
+    }
+
+    #[test]
+    fn tune_peer_udp_socket_does_not_shrink_buffers() {
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let before_rx = socket2::SockRef::from(&udp).recv_buffer_size().unwrap();
+        let before_tx = socket2::SockRef::from(&udp).send_buffer_size().unwrap();
+        tune_peer_udp_socket(&udp);
+        let after_rx = socket2::SockRef::from(&udp).recv_buffer_size().unwrap();
+        let after_tx = socket2::SockRef::from(&udp).send_buffer_size().unwrap();
+        assert!(after_rx >= before_rx);
+        assert!(after_tx >= before_tx);
     }
 }

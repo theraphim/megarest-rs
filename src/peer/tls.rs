@@ -24,6 +24,11 @@ pub const PEER_SNI: &str = "megarest-peer";
 pub const PEER_KEEPALIVE: Duration = Duration::from_secs(5);
 pub const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 pub const PEER_MAX_CONCURRENT_BIDI_STREAMS: u32 = 256;
+pub const PEER_STREAM_RECV_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
+pub const PEER_CONN_RECV_WINDOW_BYTES: u32 = 64 * 1024 * 1024;
+pub const PEER_SEND_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
+pub const PEER_ACK_ELICITING_THRESHOLD: u32 = 9;
+pub const PEER_MAX_ACK_DELAY: Duration = Duration::from_millis(10);
 
 /// Returns the dedicated peer `CryptoProvider` using ML-KEM key exchange only
 /// (no 256-bit X25519 / P-256 fallback) over TLS 1.3 cipher suites.
@@ -34,9 +39,9 @@ pub fn peer_pqc_crypto_provider() -> Arc<CryptoProvider> {
         aws_lc_rs::kx_group::MLKEM768,
     ];
     provider.cipher_suites = vec![
-        aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
-        aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
         aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+        aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
     ];
     Arc::new(provider)
 }
@@ -265,6 +270,16 @@ pub fn build_peer_quic_configs(
         transport_cfg.max_idle_timeout(Some(idle));
     }
     transport_cfg.max_concurrent_bidi_streams(PEER_MAX_CONCURRENT_BIDI_STREAMS.into());
+    transport_cfg.stream_receive_window(quinn::VarInt::from_u32(PEER_STREAM_RECV_WINDOW_BYTES));
+    transport_cfg.receive_window(quinn::VarInt::from_u32(PEER_CONN_RECV_WINDOW_BYTES));
+    transport_cfg.send_window(PEER_SEND_WINDOW_BYTES);
+    transport_cfg.send_fairness(false);
+    transport_cfg.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    let mut ack_cfg = quinn::AckFrequencyConfig::default();
+    ack_cfg
+        .ack_eliciting_threshold(quinn::VarInt::from_u32(PEER_ACK_ELICITING_THRESHOLD))
+        .max_ack_delay(Some(PEER_MAX_ACK_DELAY));
+    transport_cfg.ack_frequency_config(Some(ack_cfg));
     let transport_arc = Arc::new(transport_cfg);
 
     let quic_server_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(server_tls)
@@ -286,4 +301,29 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
         diff |= a[i] ^ b[i];
     }
     std::hint::black_box(diff) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::CipherSuite;
+
+    #[test]
+    fn peer_pqc_provider_prefers_aes_128_gcm_and_retains_pqc_kx_and_suites() {
+        let provider = peer_pqc_crypto_provider();
+        let suites: Vec<CipherSuite> = provider.cipher_suites.iter().map(|s| s.suite()).collect();
+        assert_eq!(
+            suites,
+            vec![
+                CipherSuite::TLS13_AES_128_GCM_SHA256,
+                CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+                CipherSuite::TLS13_AES_256_GCM_SHA384,
+            ]
+        );
+        let kx_names: Vec<rustls::NamedGroup> =
+            provider.kx_groups.iter().map(|k| k.name()).collect();
+        assert!(kx_names.contains(&rustls::NamedGroup::MLKEM1024));
+        assert!(kx_names.contains(&rustls::NamedGroup::MLKEM768));
+        assert_eq!(kx_names.len(), 2);
+    }
 }

@@ -1,5 +1,6 @@
 //! `megarest-peer-v1` bidirectional stream wire framing and streaming helpers.
 
+use bytes::{BufMut, BytesMut};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -397,12 +398,12 @@ pub async fn write_frame_header<T: Serialize>(
         return Err(WireError::HeaderTooLarge(json.len()));
     }
     let len_u32 = u32::try_from(json.len()).map_err(|_| WireError::HeaderTooLarge(json.len()))?;
-    let mut prefix = [0u8; 6];
-    prefix[0] = PROTOCOL_VERSION;
-    prefix[1] = op as u8;
-    prefix[2..6].copy_from_slice(&len_u32.to_le_bytes());
-    send.write_all(&prefix).await?;
-    send.write_all(&json).await?;
+    let mut buf = BytesMut::with_capacity(6 + json.len());
+    buf.put_u8(PROTOCOL_VERSION);
+    buf.put_u8(op as u8);
+    buf.put_slice(&len_u32.to_le_bytes());
+    buf.put_slice(&json);
+    send.write_chunk(buf.freeze()).await?;
     Ok(())
 }
 

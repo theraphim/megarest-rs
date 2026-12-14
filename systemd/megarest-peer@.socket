@@ -6,6 +6,8 @@ Description=MegaRest PQC Peer Replication QUIC UDP Socket (%I)
 
 [Socket]
 ListenDatagram=%I
+ReceiveBuffer=8M
+SendBuffer=8M
 Service=megarest.service
 FileDescriptorName=peer-quic
 
