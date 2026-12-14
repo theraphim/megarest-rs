@@ -1306,6 +1306,21 @@ impl StorageManager {
         self.fs_free_cache.lock().0 = None;
     }
 
+    /// Decrements cached local free space after committing local bytes without expiring the
+    /// 1s TTL cache, avoiding per-blob `statvfs`/ioctl calls during replication bursts.
+    #[inline]
+    pub fn note_local_bytes_written(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let mut g = self.fs_free_cache.lock();
+        if let (Some(_), cached) = &mut *g {
+            let next = cached.saturating_sub(bytes);
+            *cached = next;
+            self.fs_free_bytes_atomic.store(next, Ordering::Relaxed);
+        }
+    }
+
     pub async fn refresh_free_bytes_async(&self, force: bool) -> Option<u64> {
         if self.stateless_s3 {
             return None;
@@ -1850,6 +1865,27 @@ mod tests {
         assert!(all
             .iter()
             .any(|(k, st, is_s3)| k.group == "s3grp" && k.repo == "r2" && *is_s3 && st.initialized));
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn note_local_bytes_written_decrements_cached_free_bytes_without_expiring_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open(test_storage_cfg(dir.path()), CancellationToken::new()).unwrap();
+
+        let initial = mgr.refresh_free_bytes_async(true).await.unwrap();
+        assert!(initial > 1024);
+        assert_eq!(mgr.cached_free_bytes(), initial);
+
+        mgr.note_local_bytes_written(1024);
+        assert_eq!(mgr.cached_free_bytes(), initial - 1024);
+        // TTL timestamp must remain populated so subsequent non-forced reads use the cache.
+        assert!(mgr.fs_free_cache.lock().0.is_some());
+        assert_eq!(
+            mgr.refresh_free_bytes_async(false).await.unwrap(),
+            initial - 1024
+        );
 
         mgr.shutdown().await;
     }

@@ -201,8 +201,8 @@ flowchart LR
 
 HTTP request tasks never hold locks or write directly to the active `.mrpk` while reading slow network sockets:
 
-1. **Known `Content-Length <= MEGAREST_STAGE_MEM_LIMIT` (`4 MiB` default):** Read body into a bounded `BytesMut` while updating `Sha256`.
-2. **Large uploads (`> 4 MiB`) or unsized chunked/HTTP2 uploads (`Content-Length < 0`):** Stream through `tokio::io::BufWriter` (256 KiB buffer) into `tmp/up-<uuid>` while updating `Sha256`, bounded by `MEGAREST_MAX_UPLOAD_SIZE` (`16 GiB`).
+1. **Known `Content-Length <= MEGAREST_STAGE_MEM_LIMIT` (`32 MiB` default):** Read body into a bounded `BytesMut` while updating `Sha256`.
+2. **Large uploads (`> 32 MiB`) or unsized chunked/HTTP2 uploads (`Content-Length < 0`):** Stream through `tokio::io::BufWriter` (256 KiB buffer) into `tmp/up-<uuid>` while updating `Sha256`, bounded by `MEGAREST_MAX_UPLOAD_SIZE` (`16 GiB`).
 3. **Pre-commit validation:** Before touching `writer_actor`:
    - Verify `Sha256(body) == parsed.id` for all non-`config` objects (`400 Bad Request` on mismatch; remove `tmp/up-*` immediately).
    - For immutable kinds, perform a fast lock-free `redb` read check: if the key already exists, return **`403 Forbidden`** immediately without allocating space in `.mrpk` (re-checked authoritatively inside `writer_actor` against concurrent duplicate `POST`s!).

@@ -211,7 +211,7 @@ sequenceDiagram
 
 Key design details:
 1. **Echo suppression:** Blobs written by replication use `PutReplicatedBlob` (`origin = Replicated`), so they never appear in `ListSeqSince` responses and never bounce back to the sender.
-2. **Consistent-prefix ordering barrier:** Within a `ListSeqSince` batch, `Data` and `Keys` blobs transfer concurrently (up to `MEGAREST_PEER_CONCURRENCY`, default `4`) subject to the token-bucket rate limiter (`MEGAREST_PEER_MAX_BANDWIDTH`). `Index`, `Snapshots`, and `Config` entries wait behind a barrier until **every** lower-`seq` `Data` and `Keys` entry has committed locally. Thus, if Node A dies mid-backup, Node B always holds a consistent prefix (no `snapshot` or `index` pointing at missing `data` packs).
+2. **Consistent-prefix ordering barrier:** Within a `ListSeqSince` batch, `Data` and `Keys` blobs transfer concurrently (up to `MEGAREST_PEER_CONCURRENCY`, default `16`) subject to the token-bucket rate limiter (`MEGAREST_PEER_MAX_BANDWIDTH`). `Index`, `Snapshots`, and `Config` entries wait behind a barrier until **every** lower-`seq` `Data` and `Keys` entry has committed locally. Thus, if Node A dies mid-backup, Node B always holds a consistent prefix (no `snapshot` or `index` pointing at missing `data` packs).
 3. **Resilient partial-batch progress:** `peer_pulled_seq` advances only through the highest contiguous `seq` whose barrier is satisfied.
 4. **Inbound replication quota exemption:** Incoming replicated objects bypass per-group `quota` checks (subject only to `MEGAREST_MIN_FREE_BYTES`) so a group that exceeded quota during a partition still converges without deadlocking replication.
 
@@ -565,7 +565,7 @@ Every `/portal/groups/{group}/...` handler checks `session.groups.contains(group
 | `MEGAREST_PEER_TLS_CERT_FILE` | *(unset)* | Local node ML-DSA-65/87 peer certificate PEM path. |
 | `MEGAREST_PEER_TLS_KEY_FILE` | *(unset)* | Local node ML-DSA-65/87 peer private key PKCS#8 PEM path (`0600`). |
 | `MEGAREST_PEER_CERT_SHA256` | *(unset)* | Expected 64-hex SHA-256 fingerprint of the peer's DER leaf certificate (enforced during mTLS). |
-| `MEGAREST_PEER_CONCURRENCY` | `4` | Max concurrent blob fetch streams per repository during catch-up/bootstrap. |
+| `MEGAREST_PEER_CONCURRENCY` | `16` | Max concurrent blob fetch streams per repository during catch-up/bootstrap. |
 | `MEGAREST_PEER_MAX_BANDWIDTH` | `0` *(unlimited)* | Optional WAN replication rate cap (e.g., `20MiB/s` or `20MiB`). |
 | `MEGAREST_PEER_SYNC_TIMEOUT` | `5s` | Max wait for bidirectional catch-up on synchronous `DELETE` / `init` / `config` / repo delete before `503`. |
 | `MEGAREST_PEER_RECONCILE_INTERVAL` | `24h` | Periodic full anti-entropy hash reconciliation interval (`0` disables periodic sweep). |

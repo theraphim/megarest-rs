@@ -111,6 +111,122 @@ impl StagedPayload {
     }
 }
 
+/// Result of staging an upload into RAM or a temporary file along with its verified SHA-256.
+pub struct StagedUpload {
+    payload: StagedPayload,
+    sha256: [u8; 32],
+}
+
+impl StagedUpload {
+    pub fn len(&self) -> u64 {
+        self.payload.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn sha256(&self) -> [u8; 32] {
+        self.sha256
+    }
+}
+
+/// Incremental upload stager computing SHA-256 in a single pass while buffering in RAM up to
+/// `stage_mem_limit` and spilling larger payloads via a 256 KiB `BufWriter` to `tmp/`.
+pub struct UploadStager {
+    repo_dir: PathBuf,
+    stage_mem_limit: u64,
+    max_upload_size: u64,
+    hasher: Sha256Hasher,
+    mem: Vec<u8>,
+    tmp_guard: Option<TempFileGuard>,
+    tmp_file: Option<tokio::io::BufWriter<tokio::fs::File>>,
+    total_len: u64,
+}
+
+impl UploadStager {
+    fn new(
+        repo_dir: PathBuf,
+        stage_mem_limit: u64,
+        max_upload_size: u64,
+        expected_len: Option<u64>,
+    ) -> Self {
+        let initial_cap = expected_len
+            .filter(|&len| len <= stage_mem_limit)
+            .and_then(|len| usize::try_from(len).ok())
+            .unwrap_or(0);
+        Self {
+            repo_dir,
+            stage_mem_limit,
+            max_upload_size,
+            hasher: Sha256Hasher::new(),
+            mem: Vec::with_capacity(initial_cap),
+            tmp_guard: None,
+            tmp_file: None,
+            total_len: 0,
+        }
+    }
+
+    pub async fn write_chunk(&mut self, slice: &[u8]) -> Result<(), StorageError> {
+        if slice.is_empty() {
+            return Ok(());
+        }
+        self.total_len = self
+            .total_len
+            .checked_add(slice.len() as u64)
+            .ok_or(StorageError::PayloadTooLarge(u64::MAX))?;
+        if self.total_len > self.max_upload_size {
+            return Err(StorageError::PayloadTooLarge(self.total_len));
+        }
+        self.hasher.update(slice);
+
+        if let Some(f) = self.tmp_file.as_mut() {
+            f.write_all(slice).await?;
+        } else if (self.mem.len() as u64) + (slice.len() as u64) <= self.stage_mem_limit {
+            self.mem.extend_from_slice(slice);
+        } else {
+            let tmp_dir = self.repo_dir.join("tmp");
+            tokio::fs::create_dir_all(&tmp_dir).await?;
+            let tmp_path = tmp_dir.join(format!("up-{}", Uuid::new_v4()));
+            let guard = TempFileGuard::new(tmp_path.clone());
+            let file = tokio::fs::File::create(&tmp_path).await?;
+            let mut f = tokio::io::BufWriter::with_capacity(IO_BUF_BYTES, file);
+            if !self.mem.is_empty() {
+                f.write_all(&self.mem).await?;
+                self.mem.clear();
+                self.mem.shrink_to_fit();
+            }
+            f.write_all(slice).await?;
+            self.tmp_guard = Some(guard);
+            self.tmp_file = Some(f);
+        }
+        Ok(())
+    }
+
+    pub async fn finish(self) -> Result<StagedUpload, StorageError> {
+        let sha256 = self.hasher.finalize();
+        if let Some(mut f) = self.tmp_file {
+            f.flush().await?;
+            let mut inner = f.into_inner();
+            inner.flush().await?;
+            drop(inner);
+            let guard = self.tmp_guard.expect("guard present with file");
+            Ok(StagedUpload {
+                payload: StagedPayload::File {
+                    guard,
+                    len: self.total_len,
+                },
+                sha256,
+            })
+        } else {
+            Ok(StagedUpload {
+                payload: StagedPayload::Mem(self.mem),
+                sha256,
+            })
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct CopiedNeedle {
     key: Vec<u8>,
@@ -477,6 +593,96 @@ impl LocalRepo {
             .await
     }
 
+    /// Starts an incremental single-pass upload stage (in RAM up to `stage_mem_limit`, then `tmp/`).
+    pub fn begin_upload_stage(&self, expected_len: Option<u64>) -> UploadStager {
+        UploadStager::new(
+            self.repo_dir.clone(),
+            self.cfg.stage_mem_limit,
+            self.cfg.max_upload_size,
+            expected_len,
+        )
+    }
+
+    /// Commits an already-staged replicated non-lock blob without re-reading or re-hashing.
+    pub async fn commit_staged_replicated_blob(
+        &self,
+        id: ObjectId,
+        expected_len: Option<u64>,
+        staged: StagedUpload,
+        replace_corrupt: bool,
+    ) -> Result<(), StorageError> {
+        if id.kind == ObjectKind::Locks {
+            return Err(StorageError::InvalidInput(
+                "commit_staged_replicated_blob does not support locks".to_string(),
+            ));
+        }
+        self.commit_staged_non_lock_blob(
+            id,
+            expected_len,
+            staged,
+            WriteOrigin::Replicated,
+            replace_corrupt,
+        )
+        .await?;
+        if replace_corrupt {
+            self.flush().await?;
+            self.fd_cache.invalidate_prefix(&self.repo_dir);
+            if let (Some(cache), Some(rk)) = (&self.cache, &self.repo_key) {
+                cache.invalidate_repo(rk);
+            }
+        }
+        Ok(())
+    }
+
+    async fn commit_staged_non_lock_blob(
+        &self,
+        id: ObjectId,
+        expected_len: Option<u64>,
+        staged: StagedUpload,
+        origin: WriteOrigin,
+        replace_corrupt: bool,
+    ) -> Result<(), StorageError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(StorageError::Cancelled);
+        }
+        if let Some(len) = expected_len
+            && len > self.cfg.max_upload_size
+        {
+            return Err(StorageError::PayloadTooLarge(len));
+        }
+        if !replace_corrupt && id.kind.is_immutable() && self.index.get_blob(&id)?.is_some() {
+            return Err(StorageError::AlreadyExists(format!("{id:?}")));
+        }
+        if let Some(expected) = id.id
+            && staged.sha256() != expected
+        {
+            return Err(StorageError::ChecksumMismatch);
+        }
+        if let Some(len) = expected_len
+            && staged.len() != len
+        {
+            return Err(StorageError::InvalidInput(format!(
+                "Content-Length {len} does not match read body length {}",
+                staged.len()
+            )));
+        }
+
+        let actual_sha = staged.sha256();
+        let (tx, rx) = oneshot::channel();
+        self.writer_tx
+            .send(WriterCmd::PutBlob {
+                id,
+                payload: staged.payload,
+                actual_sha256: actual_sha,
+                origin,
+                replace_corrupt,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| StorageError::Cancelled)?;
+        rx.await.map_err(|_| StorageError::Cancelled)?
+    }
+
     async fn put_blob_from_reader_with_origin<R: AsyncRead + Unpin>(
         &self,
         id: ObjectId,
@@ -504,11 +710,11 @@ impl LocalRepo {
                     hex::encode(digest)
                 )));
             }
-            let (staged, actual_sha) = self.stage_upload(&mut reader).await?;
-            if actual_sha != digest {
+            let staged = self.stage_upload(&mut reader, expected_len).await?;
+            if staged.sha256() != digest {
                 return Err(StorageError::ChecksumMismatch);
             }
-            let data = match staged {
+            let data = match staged.payload {
                 StagedPayload::Mem(v) => v,
                 StagedPayload::File { guard, .. } => fs::read(guard.path())?,
             };
@@ -528,97 +734,28 @@ impl LocalRepo {
             return Err(StorageError::AlreadyExists(format!("{id:?}")));
         }
 
-        let (staged, actual_sha) = self.stage_upload(&mut reader).await?;
-        if let Some(expected) = id.id
-            && actual_sha != expected
-        {
-            return Err(StorageError::ChecksumMismatch);
-        }
-        if let Some(len) = expected_len
-            && staged.len() != len
-        {
-            return Err(StorageError::InvalidInput(format!(
-                "Content-Length {len} does not match read body length {}",
-                staged.len()
-            )));
-        }
-
-        let (tx, rx) = oneshot::channel();
-        self.writer_tx
-            .send(WriterCmd::PutBlob {
-                id,
-                payload: staged,
-                actual_sha256: actual_sha,
-                origin,
-                replace_corrupt,
-                reply: tx,
-            })
+        let staged = self.stage_upload(&mut reader, expected_len).await?;
+        self.commit_staged_non_lock_blob(id, expected_len, staged, origin, replace_corrupt)
             .await
-            .map_err(|_| StorageError::Cancelled)?;
-        rx.await.map_err(|_| StorageError::Cancelled)?
     }
 
     async fn stage_upload<R: AsyncRead + Unpin>(
         &self,
         reader: &mut R,
-    ) -> Result<(StagedPayload, [u8; 32]), StorageError> {
-        let mut hasher = Sha256Hasher::new();
+        expected_len: Option<u64>,
+    ) -> Result<StagedUpload, StorageError> {
+        let mut stager = self.begin_upload_stage(expected_len);
         let mut buf = vec![0u8; IO_BUF_BYTES];
-        let mut mem = Vec::new();
-        let mut tmp_guard: Option<TempFileGuard> = None;
-        let mut tmp_file: Option<tokio::fs::File> = None;
-        let mut total_len = 0u64;
 
         loop {
             let n = reader.read(&mut buf).await?;
             if n == 0 {
                 break;
             }
-            total_len = total_len
-                .checked_add(n as u64)
-                .ok_or_else(|| StorageError::PayloadTooLarge(u64::MAX))?;
-            if total_len > self.cfg.max_upload_size {
-                return Err(StorageError::PayloadTooLarge(total_len));
-            }
-            let slice = &buf[..n];
-            hasher.update(slice);
-
-            if let Some(f) = tmp_file.as_mut() {
-                f.write_all(slice).await?;
-            } else if (mem.len() as u64) + (n as u64) <= self.cfg.stage_mem_limit {
-                mem.extend_from_slice(slice);
-            } else {
-                let tmp_dir = self.repo_dir.join("tmp");
-                tokio::fs::create_dir_all(&tmp_dir).await?;
-                let tmp_path = tmp_dir.join(format!("up-{}", Uuid::new_v4()));
-                let guard = TempFileGuard::new(tmp_path.clone());
-                let mut f = tokio::fs::File::create(&tmp_path).await?;
-                if !mem.is_empty() {
-                    f.write_all(&mem).await?;
-                    mem.clear();
-                    mem.shrink_to_fit();
-                }
-                f.write_all(slice).await?;
-                tmp_guard = Some(guard);
-                tmp_file = Some(f);
-            }
+            stager.write_chunk(&buf[..n]).await?;
         }
 
-        let actual_sha = hasher.finalize();
-        if let Some(mut f) = tmp_file {
-            f.flush().await?;
-            drop(f);
-            let guard = tmp_guard.take().expect("guard present with file");
-            Ok((
-                StagedPayload::File {
-                    guard,
-                    len: total_len,
-                },
-                actual_sha,
-            ))
-        } else {
-            Ok((StagedPayload::Mem(mem), actual_sha))
-        }
+        stager.finish().await
     }
 
     pub async fn read_blob_range(
@@ -3409,6 +3546,88 @@ mod tests {
             repo.stream_blob_uncached(&small_id).await,
             Err(StorageError::Corrupt(_))
         ));
+
+        repo.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn upload_stager_and_commit_replicated_blob_mem_spill_and_rejections() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("stager-repo");
+        make_empty_repo(&repo_dir);
+        let fd_cache = Arc::new(FdCache::new(32));
+        // stage_mem_limit = 64 KiB
+        let repo = LocalRepo::open(&repo_dir, test_cfg(1024 * 1024), Arc::clone(&fd_cache)).unwrap();
+
+        // In-memory staging (<= 64 KiB)
+        let small = vec![0x31u8; 16 * 1024];
+        let (small_id, small_sha) = data_id(&small);
+        let mut stager_mem = repo.begin_upload_stage(Some(small.len() as u64));
+        stager_mem.write_chunk(&small[..4096]).await.unwrap();
+        stager_mem.write_chunk(&small[4096..]).await.unwrap();
+        let staged_mem = stager_mem.finish().await.unwrap();
+        assert_eq!(staged_mem.len(), small.len() as u64);
+        assert_eq!(staged_mem.sha256(), small_sha);
+        assert!(matches!(staged_mem.payload, StagedPayload::Mem(_)));
+        repo.commit_staged_replicated_blob(small_id, Some(small.len() as u64), staged_mem, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.read_blob_range(&small_id, 0, small.len() as u64)
+                .await
+                .unwrap()
+                .as_ref(),
+            &small[..]
+        );
+
+        // Duplicate immutable commit returns AlreadyExists
+        let mut stager_dup = repo.begin_upload_stage(Some(small.len() as u64));
+        stager_dup.write_chunk(&small).await.unwrap();
+        let staged_dup = stager_dup.finish().await.unwrap();
+        assert!(matches!(
+            repo.commit_staged_replicated_blob(
+                small_id,
+                Some(small.len() as u64),
+                staged_dup,
+                false
+            )
+            .await,
+            Err(StorageError::AlreadyExists(_))
+        ));
+
+        // Checksum mismatch is rejected
+        let (wrong_id, _) = data_id(b"different");
+        let mut stager_bad = repo.begin_upload_stage(Some(5));
+        stager_bad.write_chunk(b"hello").await.unwrap();
+        let staged_bad = stager_bad.finish().await.unwrap();
+        assert!(matches!(
+            repo.commit_staged_replicated_blob(wrong_id, Some(5), staged_bad, false)
+                .await,
+            Err(StorageError::ChecksumMismatch)
+        ));
+
+        // Spilled staging (> 64 KiB)
+        let big = vec![0x7Au8; 150 * 1024];
+        let (big_id, big_sha) = data_id(&big);
+        let mut stager_file = repo.begin_upload_stage(Some(big.len() as u64));
+        for chunk in big.chunks(32 * 1024) {
+            stager_file.write_chunk(chunk).await.unwrap();
+        }
+        let staged_file = stager_file.finish().await.unwrap();
+        assert_eq!(staged_file.len(), big.len() as u64);
+        assert_eq!(staged_file.sha256(), big_sha);
+        assert!(matches!(staged_file.payload, StagedPayload::File { .. }));
+        repo.commit_staged_replicated_blob(big_id, Some(big.len() as u64), staged_file, false)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_dir(repo_dir.join("tmp")).unwrap().count(), 0);
+        assert_eq!(
+            repo.read_blob_range(&big_id, 0, big.len() as u64)
+                .await
+                .unwrap()
+                .as_ref(),
+            &big[..]
+        );
 
         repo.close().await.unwrap();
     }

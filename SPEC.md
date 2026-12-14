@@ -314,7 +314,7 @@ All byte sizes accept `B`, `K`/`KB`, `Ki`/`KiB`, `M`/`MB`, `Mi`/`MiB`, `G`/`GB`,
 | `MEGAREST_PACK_TARGET_SIZE` | `1GiB` | Default target `.mrpk` segment size before sealing (valid `1MiB..=1TiB`; `16GiB` supported natively via `u64` offsets/lengths; overridable per group or `[default]` in `config.toml`). |
 | `MEGAREST_DURABILITY` | `group_commit` | Local write durability: `group_commit` (coalesced `fdatasync` before `200 OK`) or `relaxed` (page cache, sync on seal/timer). |
 | `MEGAREST_GROUP_COMMIT_WINDOW` | `5ms` | Max wait window to coalesce concurrent local writes before `fdatasync` (`0ms` = flush immediately when uncontended). |
-| `MEGAREST_STAGE_MEM_LIMIT` | `4MiB` | Uploads `<=` this limit stage in RAM with SHA-256 check; larger uploads stream to `tmp/` before appending to `.mrpk`. |
+| `MEGAREST_STAGE_MEM_LIMIT` | `32MiB` | Uploads `<=` this limit stage in RAM with SHA-256 check; larger uploads stream to `tmp/` before appending to `.mrpk`. |
 | `MEGAREST_MAX_UPLOAD_SIZE` | `16GiB` | Hard upper limit on single HTTP upload body size (`413` on exceed). |
 | `MEGAREST_PUNCH_HOLE` | `false` | Opt-in Linux `fallocate(FALLOC_FL_PUNCH_HOLE \| FALLOC_FL_KEEP_SIZE)` on deleted needles meeting `MEGAREST_PUNCH_HOLE_MIN_BYTES`. |
 | `MEGAREST_PUNCH_HOLE_MIN_BYTES` | `1MiB` | Minimum needle payload size eligible for hole punching when `MEGAREST_PUNCH_HOLE=true`. |

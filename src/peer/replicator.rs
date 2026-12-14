@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use parking_lot::{Mutex as SyncMutex, RwLock};
-use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -4098,33 +4097,39 @@ async fn fetch_and_commit_blob_with_permit(
     if obj_id.kind == ObjectKind::Config {
         let cap = usize::try_from(resp.payload_len).unwrap_or(0);
         let mut mem = Vec::with_capacity(cap.min(1024 * 1024));
-        let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
         let mut hasher = Sha256Hasher::new();
         let mut copied = 0u64;
         while copied < resp.payload_len {
             let want = usize::try_from(resp.payload_len - copied)
                 .unwrap_or(STREAM_CHUNK_BYTES)
                 .min(STREAM_CHUNK_BYTES);
-            let n = race_cancel(cancel, read_quic_chunk(&mut recv, &mut buf[..want])).await??;
-            if n == 0 {
-                return Err(PeerError::Wire(WireError::PayloadLengthMismatch {
-                    expected: resp.payload_len,
-                    actual: copied,
-                }));
-            }
-            if !bandwidth.acquire(n as u64, cancel).await {
+            let chunk = match race_cancel(cancel, recv.read_chunk(want, true)).await? {
+                Ok(Some(c)) => c,
+                Ok(None) => {
+                    return Err(PeerError::Wire(WireError::PayloadLengthMismatch {
+                        expected: resp.payload_len,
+                        actual: copied,
+                    }));
+                }
+                Err(e) => return Err(PeerError::Wire(WireError::Io(std::io::Error::other(e)))),
+            };
+            let n = chunk.bytes.len() as u64;
+            if !bandwidth.acquire(n, cancel).await {
                 return Err(PeerError::NotConnected);
             }
-            hasher.update(&buf[..n]);
-            mem.extend_from_slice(&buf[..n]);
-            copied += n as u64;
+            hasher.update(&chunk.bytes);
+            mem.extend_from_slice(&chunk.bytes);
+            copied += n;
         }
-        let mut extra = [0u8; 1];
-        if race_cancel(cancel, read_quic_chunk(&mut recv, &mut extra)).await?? != 0 {
-            return Err(PeerError::Wire(WireError::PayloadLengthMismatch {
-                expected: resp.payload_len,
-                actual: copied + 1,
-            }));
+        match race_cancel(cancel, recv.read_chunk(1, true)).await? {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                return Err(PeerError::Wire(WireError::PayloadLengthMismatch {
+                    expected: resp.payload_len,
+                    actual: copied + 1,
+                }));
+            }
+            Err(e) => return Err(PeerError::Wire(WireError::Io(std::io::Error::other(e)))),
         }
         let digest = hasher.finalize();
         if digest != expected_sha {
@@ -4138,80 +4143,68 @@ async fn fetch_and_commit_blob_with_permit(
         };
         commit_res.map_err(|e| PeerError::Handshake(e.to_string()))?;
         telemetry::record_peer_replicated("in", 1, resp.payload_len);
-        storage.invalidate_free_bytes_cache();
+        storage.note_local_bytes_written(resp.payload_len);
         return Ok(FetchOutcome::Written(resp.payload_len));
     }
 
-    let (mut writer, reader) = tokio::io::duplex(STREAM_CHUNK_BYTES);
     let expected_len = resp.payload_len;
-    let bw = Arc::clone(bandwidth);
-    let cancel_c = cancel.clone();
-
-    let pump_fut = async move {
-        let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
-        let mut hasher = Sha256Hasher::new();
-        let mut copied = 0u64;
-        while copied < expected_len {
-            let want = usize::try_from(expected_len - copied)
-                .unwrap_or(STREAM_CHUNK_BYTES)
-                .min(STREAM_CHUNK_BYTES);
-            let n = race_cancel(&cancel_c, read_quic_chunk(&mut recv, &mut buf[..want])).await??;
-            if n == 0 {
+    let mut stager = guard.begin_upload_stage(Some(expected_len));
+    let mut copied = 0u64;
+    while copied < expected_len {
+        let want = usize::try_from(expected_len - copied)
+            .unwrap_or(STREAM_CHUNK_BYTES)
+            .min(STREAM_CHUNK_BYTES);
+        let chunk = match race_cancel(cancel, recv.read_chunk(want, true)).await? {
+            Ok(Some(c)) => c,
+            Ok(None) => {
                 return Err(PeerError::Wire(WireError::PayloadLengthMismatch {
                     expected: expected_len,
                     actual: copied,
                 }));
             }
-            if !bw.acquire(n as u64, &cancel_c).await {
-                return Err(PeerError::NotConnected);
-            }
-            hasher.update(&buf[..n]);
-            race_cancel(&cancel_c, writer.write_all(&buf[..n]))
-                .await?
-                .map_err(|e| PeerError::Wire(WireError::Io(e)))?;
-            copied += n as u64;
+            Err(e) => return Err(PeerError::Wire(WireError::Io(std::io::Error::other(e)))),
+        };
+        let n = chunk.bytes.len() as u64;
+        if !bandwidth.acquire(n, cancel).await {
+            return Err(PeerError::NotConnected);
         }
-        let mut extra = [0u8; 1];
-        if race_cancel(&cancel_c, read_quic_chunk(&mut recv, &mut extra)).await?? != 0 {
+        stager
+            .write_chunk(&chunk.bytes)
+            .await
+            .map_err(|e| PeerError::Handshake(e.to_string()))?;
+        copied += n;
+    }
+
+    match race_cancel(cancel, recv.read_chunk(1, true)).await? {
+        Ok(None) => {}
+        Ok(Some(_)) => {
             return Err(PeerError::Wire(WireError::PayloadLengthMismatch {
                 expected: expected_len,
                 actual: copied + 1,
             }));
         }
-        let digest = hasher.finalize();
-        if digest != expected_sha {
-            return Err(PeerError::Wire(WireError::ChecksumMismatch));
-        }
-        race_cancel(&cancel_c, writer.shutdown())
-            .await?
-            .map_err(|e| PeerError::Wire(WireError::Io(e)))?;
-        Ok::<(), PeerError>(())
-    };
+        Err(e) => return Err(PeerError::Wire(WireError::Io(std::io::Error::other(e)))),
+    }
 
-    let put_fut = async {
-        let res = if replace_corrupt {
-            guard
-                .heal_blob_from_reader(obj_id, Some(expected_len), reader)
-                .await
-        } else {
-            guard
-                .put_replicated_blob_from_reader(obj_id, Some(expected_len), reader)
-                .await
-        };
-        match res {
-            Ok(()) => Ok::<bool, PeerError>(true),
-            Err(StorageError::AlreadyExists(_)) if !replace_corrupt => Ok(false),
-            Err(e) => Err(PeerError::Handshake(e.to_string())),
-        }
-    };
+    let staged = stager
+        .finish()
+        .await
+        .map_err(|e| PeerError::Handshake(e.to_string()))?;
+    if staged.sha256() != expected_sha {
+        return Err(PeerError::Wire(WireError::ChecksumMismatch));
+    }
 
-    let (_, written) = tokio::try_join!(pump_fut, put_fut)?;
-    if written {
-        telemetry::record_peer_replicated("in", 1, expected_len);
-        storage.invalidate_free_bytes_cache();
-        Ok(FetchOutcome::Written(expected_len))
-    } else {
-        Ok(FetchOutcome::AlreadyPresent)
+    match guard
+        .commit_staged_replicated_blob(obj_id, Some(expected_len), staged, replace_corrupt)
+        .await
+    {
+        Ok(()) => {
+            telemetry::record_peer_replicated("in", 1, expected_len);
+            storage.note_local_bytes_written(expected_len);
+            Ok(FetchOutcome::Written(expected_len))
+        }
+        Err(StorageError::AlreadyExists(_)) if !replace_corrupt => Ok(FetchOutcome::AlreadyPresent),
+        Err(e) => Err(PeerError::Handshake(e.to_string())),
     }
 }
 
@@ -4227,14 +4220,6 @@ where
         biased;
         _ = cancel.cancelled() => Err(PeerError::NotConnected),
         res = fut => Ok(res),
-    }
-}
-
-async fn read_quic_chunk(recv: &mut quinn::RecvStream, buf: &mut [u8]) -> Result<usize, PeerError> {
-    match recv.read(buf).await {
-        Ok(Some(n)) => Ok(n),
-        Ok(None) => Ok(0),
-        Err(e) => Err(PeerError::Wire(WireError::Io(std::io::Error::other(e)))),
     }
 }
 
