@@ -6,7 +6,7 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use sha2::{Digest, Sha256};
+use crate::hash::{Sha256Hasher, sha256_bytes};
 
 use super::fd_cache::pread_exact_into;
 use super::pack_format::{
@@ -121,7 +121,7 @@ fn verify_one_live_item(
         return Ok(());
     }
 
-    let mut hasher = Sha256::new();
+    let mut hasher = Sha256Hasher::new();
     let mut cur = item.offset + NEEDLE_HEADER_LEN as u64;
     let mut rem = item.payload_len;
     let mut io_err = None;
@@ -140,7 +140,7 @@ fn verify_one_live_item(
         return Ok(());
     }
 
-    let actual: [u8; 32] = hasher.finalize().into();
+    let actual = hasher.finalize();
     if actual != item.sha256 {
         report
             .corrupt_items
@@ -311,7 +311,7 @@ pub fn verify_repo_dir_with_concurrency(
     let db_path = repo_dir.join("index.redb");
     if db_path.is_file() {
         for (lock_id, payload) in try_snapshot_locks_from_path(&db_path) {
-            let actual: [u8; 32] = Sha256::digest(&payload).into();
+            let actual = sha256_bytes(&payload);
             if actual == lock_id {
                 report.locks_verified += 1;
                 report.bytes_verified += payload.len() as u64;
@@ -357,7 +357,7 @@ mod tests {
         };
         let repo = LocalRepo::open(&repo_dir, cfg, fd_cache).unwrap();
         let p = b"offline-verify-data";
-        let d: [u8; 32] = Sha256::digest(p).into();
+        let d = sha256_bytes(p);
         repo.put_blob_bytes(ObjectId::with_digest(ObjectKind::Data, d).unwrap(), p)
             .await
             .unwrap();

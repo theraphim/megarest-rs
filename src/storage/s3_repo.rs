@@ -23,7 +23,6 @@ use object_store::{
     Certificate, ClientOptions, GetOptions, GetRange, ObjectStore, PutMode, PutOptions, PutPayload,
 };
 use parking_lot::RwLock;
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -31,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 use crate::auth::EffectiveS3Config;
 use crate::cache::{CACHE_MAX_RANGE_BYTES, CacheKey, S3FifoCache};
 use crate::config::StorageConfig;
+use crate::hash::Sha256Hasher;
 
 use super::{
     BlobEntry, ObjectId, ObjectKind, ObjectRepo, RepoStats, StorageError, VerifyProgress,
@@ -523,7 +523,7 @@ impl S3GroupClient {
         }
 
         let path = self.object_path(repo, &id)?;
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha256Hasher::new();
         let mut buf = vec![0u8; IO_BUF_BYTES];
         let mut mem = Vec::new();
         let mut total_len = 0u64;
@@ -614,7 +614,7 @@ impl S3GroupClient {
             }
         }
 
-        let actual_sha: [u8; 32] = hasher.finalize().into();
+        let actual_sha = hasher.finalize();
 
         if let Some(mut up) = multipart {
             if let Some(expected) = id.id
@@ -845,7 +845,7 @@ impl S3GroupClient {
             let path = self.object_path(repo, &id)?;
             let res = self.get_opts_raw(&path, None).await?;
             let mut stream = res.into_stream();
-            let mut hasher = Sha256::new();
+            let mut hasher = Sha256Hasher::new();
             let mut actual_len = 0u64;
             while let Some(chunk) = stream.next().await {
                 if cancel.is_cancelled() {
@@ -855,7 +855,7 @@ impl S3GroupClient {
                 hasher.update(&bytes);
                 actual_len = actual_len.saturating_add(bytes.len() as u64);
             }
-            let actual_sha: [u8; 32] = hasher.finalize().into();
+            let actual_sha = hasher.finalize();
             if actual_len != expected_size {
                 report.corrupt_items.push(format!(
                     "{path}: size mismatch (expected {expected_size}, got {actual_len})"
@@ -1226,7 +1226,7 @@ mod tests {
         let (cache_b, frontend_b) = make_test_client(Arc::clone(&store), 1024 * 1024);
 
         let payload = b"lock payload";
-        let digest: [u8; 32] = Sha256::digest(payload).into();
+        let digest = crate::hash::sha256_bytes(payload);
         let lock_id = ObjectId::with_digest(ObjectKind::Locks, digest).unwrap();
 
         frontend_a
@@ -1234,7 +1234,7 @@ mod tests {
             .await
             .unwrap();
         let other_payload = b"other lock";
-        let other_digest: [u8; 32] = Sha256::digest(other_payload).into();
+        let other_digest = crate::hash::sha256_bytes(other_payload);
         let other_lock_id = ObjectId::with_digest(ObjectKind::Locks, other_digest).unwrap();
         frontend_a
             .put_blob_bytes("repo1-extra", other_lock_id, other_payload)
@@ -1358,7 +1358,7 @@ mod tests {
 
         // Immutable snapshot + checksum mismatch + duplicate check.
         let snap = br#"{"time":"2026-01-01T00:00:00Z"}"#;
-        let snap_sha: [u8; 32] = Sha256::digest(snap).into();
+        let snap_sha = crate::hash::sha256_bytes(snap);
         let snap_id = ObjectId::with_digest(ObjectKind::Snapshots, snap_sha).unwrap();
         let bad_id = ObjectId::with_digest(ObjectKind::Snapshots, [0x11; 32]).unwrap();
         assert!(matches!(
@@ -1376,7 +1376,7 @@ mod tests {
 
         // Large object (> 256KiB) full read bypasses cache, small range hits cache.
         let data = vec![0x5Au8; 300 * 1024];
-        let data_sha: [u8; 32] = Sha256::digest(&data).into();
+        let data_sha = crate::hash::sha256_bytes(&data);
         let data_id = ObjectId::with_digest(ObjectKind::Data, data_sha).unwrap();
         client
             .put_blob_bytes("host01", data_id, &data)
@@ -1605,7 +1605,7 @@ mod tests {
         let (_cache, client) = make_test_client(mock.clone(), 256 * 1024);
 
         let payload = vec![0x33u8; 600 * 1024];
-        let real_sha: [u8; 32] = Sha256::digest(&payload).into();
+        let real_sha = crate::hash::sha256_bytes(&payload);
         let wrong_id = ObjectId::with_digest(ObjectKind::Data, [0x77; 32]).unwrap();
 
         let err = client

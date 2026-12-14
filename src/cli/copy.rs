@@ -9,7 +9,8 @@ use futures::stream::{self, StreamExt};
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use percent_encoding::percent_decode_str;
 use reqwest::header::{ACCEPT, CONTENT_LENGTH};
-use sha2::{Digest, Sha256};
+
+use crate::hash::Sha256Hasher;
 
 const RESTIC_V1_ACCEPT: &str = "application/vnd.x.restic.rest.v1";
 const COPY_KINDS: [&str; 4] = ["keys", "snapshots", "index", "data"];
@@ -272,7 +273,7 @@ async fn copy_one_object(
         .map(|n| n.min(64 * 1024 * 1024))
         .unwrap_or(0);
     let mut payload = Vec::with_capacity(hint);
-    let mut hasher = verify.then(Sha256::new);
+    let mut hasher = verify.then(Sha256Hasher::new);
     while let Some(chunk) = resp
         .chunk()
         .await

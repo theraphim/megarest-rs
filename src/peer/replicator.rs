@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use parking_lot::{Mutex as SyncMutex, RwLock};
-use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
@@ -20,6 +19,7 @@ use crate::config::PeerConfig;
 use crate::config_store::{
     ConfigStore, ConfigTarget, ConfigVersionTuple, origin_node_to_bytes,
 };
+use crate::hash::{Sha256Hasher, sha256_bytes};
 use crate::reload::Reloader;
 use crate::storage::multi_repo::{RepoGuard, StorageManager};
 use crate::storage::peer_state::{ClusterMeta, PeerRepoCursor, PeerStateStore, RepoSyncState};
@@ -2046,7 +2046,7 @@ impl PeerReplicationEngine {
         pack_target_size: u64,
         data: &[u8],
     ) -> Result<(), SyncOpError> {
-        let sha: [u8; 32] = Sha256::digest(data).into();
+        let sha = sha256_bytes(data);
 
         if self.peer_state.meta().standalone_mode {
             let guard = self.storage.local().open_repo(repo_key, pack_target_size).await?;
@@ -2858,7 +2858,7 @@ impl PeerReplicationEngine {
                     return;
                 }
             };
-            let sha: [u8; 32] = Sha256::digest(&bytes).into();
+            let sha = sha256_bytes(&bytes);
             let payload_len = bytes.len() as u64;
             if write_frame_header(
                 &mut send,
@@ -4099,7 +4099,7 @@ async fn fetch_and_commit_blob_with_permit(
         let cap = usize::try_from(resp.payload_len).unwrap_or(0);
         let mut mem = Vec::with_capacity(cap.min(1024 * 1024));
         let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha256Hasher::new();
         let mut copied = 0u64;
         while copied < resp.payload_len {
             let want = usize::try_from(resp.payload_len - copied)
@@ -4126,7 +4126,7 @@ async fn fetch_and_commit_blob_with_permit(
                 actual: copied + 1,
             }));
         }
-        let digest: [u8; 32] = hasher.finalize().into();
+        let digest = hasher.finalize();
         if digest != expected_sha {
             return Err(PeerError::Wire(WireError::ChecksumMismatch));
         }
@@ -4149,7 +4149,7 @@ async fn fetch_and_commit_blob_with_permit(
 
     let pump_fut = async move {
         let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha256Hasher::new();
         let mut copied = 0u64;
         while copied < expected_len {
             let want = usize::try_from(expected_len - copied)
@@ -4178,7 +4178,7 @@ async fn fetch_and_commit_blob_with_permit(
                 actual: copied + 1,
             }));
         }
-        let digest: [u8; 32] = hasher.finalize().into();
+        let digest = hasher.finalize();
         if digest != expected_sha {
             return Err(PeerError::Wire(WireError::ChecksumMismatch));
         }
@@ -4369,6 +4369,7 @@ async fn send_soft_del_err(send: &mut quinn::SendStream, code: &str, msg: String
 
 #[cfg(test)]
 mod tests {
+    use sha2::{Digest, Sha256};
     use std::fs::OpenOptions;
     use std::io::{Seek, SeekFrom, Write};
     use std::net::{SocketAddr, UdpSocket};

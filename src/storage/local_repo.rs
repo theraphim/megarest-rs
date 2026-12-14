@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use redb::ReadableTable;
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, RwLock};
 use tokio::task::JoinHandle;
@@ -20,6 +19,7 @@ use uuid::Uuid;
 
 use crate::cache::{CACHE_MAX_RANGE_BYTES, CacheKey, S3FifoCache};
 use crate::config::{DurabilityMode, StorageConfig};
+use crate::hash::{Sha256Hasher, sha256_bytes};
 
 use super::fd_cache::{
     file_allocated_bytes, pread_exact, pread_exact_into, punch_hole_interior, sync_dir, FdCache,
@@ -562,7 +562,7 @@ impl LocalRepo {
         &self,
         reader: &mut R,
     ) -> Result<(StagedPayload, [u8; 32]), StorageError> {
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha256Hasher::new();
         let mut buf = vec![0u8; IO_BUF_BYTES];
         let mut mem = Vec::new();
         let mut tmp_guard: Option<TempFileGuard> = None;
@@ -604,7 +604,7 @@ impl LocalRepo {
             }
         }
 
-        let actual_sha: [u8; 32] = hasher.finalize().into();
+        let actual_sha = hasher.finalize();
         if let Some(mut f) = tmp_file {
             f.flush().await?;
             drop(f);
@@ -718,7 +718,7 @@ impl LocalRepo {
                     ));
                 }
                 let payload = raw.slice(NEEDLE_HEADER_LEN..);
-                let actual: [u8; 32] = Sha256::digest(&payload).into();
+                let actual = sha256_bytes(&payload);
                 if actual != hdr.sha256 {
                     return Err(StorageError::Corrupt(
                         "needle payload sha256 mismatch".to_string(),
@@ -1197,7 +1197,7 @@ impl LocalRepo {
                             continue;
                         }
                         // Pass 1: hash payload to verify integrity before accepting into `seen` / `tmp_path`.
-                        let mut hasher = Sha256::new();
+                        let mut hasher = Sha256Hasher::new();
                         let mut rem = hdr.payload_len;
                         let mut cur = loc.needle_offset + NEEDLE_HEADER_LEN as u64;
                         let mut read_ok = true;
@@ -1216,7 +1216,7 @@ impl LocalRepo {
                             damaged += 1;
                             continue;
                         }
-                        let actual_sha: [u8; 32] = hasher.finalize().into();
+                        let actual_sha = hasher.finalize();
                         if actual_sha != hdr.sha256 {
                             tracing::error!(vol_id = pack.vol_id, offset = loc.needle_offset, "compact: payload SHA-256 mismatch, dropping damaged needle without marking seen");
                             damaged += 1;
@@ -1414,7 +1414,7 @@ impl LocalRepo {
                 {
                     return Err("header sha256 != key digest".to_string());
                 }
-                let mut hasher = Sha256::new();
+                let mut hasher = Sha256Hasher::new();
                 let mut buf = vec![0u8; IO_BUF_BYTES];
                 let mut rem = hdr.payload_len;
                 let mut cur = loc.needle_offset + NEEDLE_HEADER_LEN as u64;
@@ -1426,7 +1426,7 @@ impl LocalRepo {
                     cur += chunk as u64;
                     rem -= chunk as u64;
                 }
-                let actual: [u8; 32] = hasher.finalize().into();
+                let actual = hasher.finalize();
                 if actual != hdr.sha256 {
                     return Err("payload sha256 mismatch".to_string());
                 }
@@ -1469,7 +1469,7 @@ impl LocalRepo {
             if cancel.is_cancelled() {
                 return Err(StorageError::Cancelled);
             }
-            let actual: [u8; 32] = Sha256::digest(&payload).into();
+            let actual = sha256_bytes(&payload);
             if actual == lock_id {
                 report.locks_verified += 1;
                 report.bytes_verified += payload.len() as u64;
@@ -2798,7 +2798,7 @@ mod tests {
     }
 
     fn data_id(data: &[u8]) -> (ObjectId, [u8; 32]) {
-        let d: [u8; 32] = Sha256::digest(data).into();
+        let d = sha256_bytes(data);
         (ObjectId::with_digest(ObjectKind::Data, d).unwrap(), d)
     }
 
@@ -2854,7 +2854,7 @@ mod tests {
 
         // Locks CRUD + missing lock -> NotFound (404)
         let lock_bytes = br#"{"lock":"1"}"#;
-        let lock_sha: [u8; 32] = Sha256::digest(lock_bytes).into();
+        let lock_sha = sha256_bytes(lock_bytes);
         let lock_id = ObjectId::with_digest(ObjectKind::Locks, lock_sha).unwrap();
         assert!(matches!(repo.head_blob(&lock_id), Err(StorageError::NotFound(_))));
         repo.put_blob_bytes(lock_id, lock_bytes).await.unwrap();
@@ -3198,12 +3198,12 @@ mod tests {
         .unwrap();
 
         let small_data = vec![0x42u8; 4096];
-        let small_sha: [u8; 32] = Sha256::digest(&small_data).into();
+        let small_sha = sha256_bytes(&small_data);
         let small_id = ObjectId::with_digest(ObjectKind::Index, small_sha).unwrap();
         repo.put_blob_bytes(small_id, &small_data).await.unwrap();
 
         let large_data = vec![0x99u8; 300 * 1024];
-        let large_sha: [u8; 32] = Sha256::digest(&large_data).into();
+        let large_sha = sha256_bytes(&large_data);
         let large_id = ObjectId::with_digest(ObjectKind::Data, large_sha).unwrap();
         repo.put_blob_bytes(large_id, &large_data).await.unwrap();
 
@@ -3263,11 +3263,11 @@ mod tests {
         repo.put_blob_bytes(ObjectId::config(), b"cfg-v1").await.unwrap();
 
         let d1 = vec![0xA1u8; 2500];
-        let d1_id = ObjectId::with_digest(ObjectKind::Data, Sha256::digest(&d1).into()).unwrap();
+        let d1_id = ObjectId::with_digest(ObjectKind::Data, sha256_bytes(&d1)).unwrap();
         let d2 = vec![0xB2u8; 2500];
-        let d2_id = ObjectId::with_digest(ObjectKind::Data, Sha256::digest(&d2).into()).unwrap();
+        let d2_id = ObjectId::with_digest(ObjectKind::Data, sha256_bytes(&d2)).unwrap();
         let d3 = vec![0xC3u8; 512];
-        let d3_id = ObjectId::with_digest(ObjectKind::Snapshots, Sha256::digest(&d3).into()).unwrap();
+        let d3_id = ObjectId::with_digest(ObjectKind::Snapshots, sha256_bytes(&d3)).unwrap();
 
         // seq 2: local data d1
         repo.put_blob_bytes(d1_id, &d1).await.unwrap();

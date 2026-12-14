@@ -2,9 +2,10 @@
 
 use bytes::{BufMut, BytesMut};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::hash::Sha256Hasher;
 
 pub const PROTOCOL_VERSION: u8 = 1;
 pub const MAX_HEADER_BYTES: usize = 16 * 1024 * 1024;
@@ -449,7 +450,7 @@ where
     W: AsyncWrite + Unpin,
 {
     let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
-    let mut hasher = Sha256::new();
+    let mut hasher = Sha256Hasher::new();
     let mut copied = 0u64;
 
     while copied < expected_len {
@@ -477,7 +478,7 @@ where
         });
     }
 
-    let digest: [u8; 32] = hasher.finalize().into();
+    let digest = hasher.finalize();
     if let Some(exp) = expected_sha256
         && &digest != exp
     {
