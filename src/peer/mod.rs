@@ -16,6 +16,6 @@ pub use replicator::{
 pub use tls::{PEER_ALPN, PEER_SNI, build_peer_quic_configs, peer_pqc_crypto_provider};
 pub use transport::{
     DefaultPeerRpcHandler, FreeBytesFn, PeerConnectionState, PeerError, PeerLinkStatus,
-    PeerRpcHandler, PeerTransport, ReplicatedGroupsFn, RpcBoxFuture,
+    PeerQuicStats, PeerRpcHandler, PeerTransport, ReplicatedGroupsFn, RpcBoxFuture,
 };
 pub use wire::{PeerOp, WireError};

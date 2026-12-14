@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::RwLock;
 use rand::Rng;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{Mutex, Notify, watch};
 use tokio::task::{JoinHandle, JoinSet};
@@ -78,6 +78,37 @@ pub struct PeerTargetMeta {
     pub sha256: [u8; 32],
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+pub struct PeerQuicStats {
+    pub rtt_ms: f64,
+    pub cwnd_bytes: u64,
+    pub current_mtu: u16,
+    pub sent_packets: u64,
+    pub lost_packets: u64,
+    pub congestion_events: u64,
+    pub udp_tx_datagrams: u64,
+    pub udp_tx_ios: u64,
+    pub udp_rx_datagrams: u64,
+    pub udp_rx_ios: u64,
+}
+
+impl PeerQuicStats {
+    pub fn from_quinn(s: &quinn::ConnectionStats) -> Self {
+        Self {
+            rtt_ms: s.path.rtt.as_secs_f64() * 1000.0,
+            cwnd_bytes: s.path.cwnd,
+            current_mtu: s.path.current_mtu,
+            sent_packets: s.path.sent_packets,
+            lost_packets: s.path.lost_packets,
+            congestion_events: s.path.congestion_events,
+            udp_tx_datagrams: s.udp_tx.datagrams,
+            udp_tx_ios: s.udp_tx.ios,
+            udp_rx_datagrams: s.udp_rx.datagrams,
+            udp_rx_ios: s.udp_rx.ios,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PeerLinkStatus {
     pub state: PeerConnectionState,
@@ -96,6 +127,8 @@ pub struct PeerLinkStatus {
     pub last_ping_unix: Option<u64>,
     pub rtt_ms: Option<f64>,
     pub remote_free_bytes: Option<u64>,
+    #[serde(default)]
+    pub quic_stats: Option<PeerQuicStats>,
     pub last_error: Option<String>,
     pub config_version: u64,
     pub config_conflict: bool,
@@ -299,6 +332,7 @@ impl PeerTransport {
             last_ping_unix: None,
             rtt_ms: None,
             remote_free_bytes: None,
+            quic_stats: None,
             last_error: None,
             config_version: meta.config_version,
             config_conflict: meta.config_conflict,
@@ -359,6 +393,12 @@ impl PeerTransport {
         st.config_conflict = meta.config_conflict;
         st.ui_users_version = meta.ui_users_version;
         st.ui_users_conflict = meta.ui_users_conflict;
+        if st.state == PeerConnectionState::Connected
+            && let Ok(guard) = self.active_conn.try_lock()
+            && let Some(active) = guard.as_ref()
+        {
+            st.quic_stats = Some(PeerQuicStats::from_quinn(&active.conn.stats()));
+        }
         st
     }
 
@@ -427,6 +467,7 @@ impl PeerTransport {
             st.peer_cluster_epoch = None;
             st.peer_config_meta = None;
             st.peer_ui_users_meta = None;
+            st.quic_stats = None;
             st.last_error = Some("local cluster epoch bumped".to_string());
         }
         let conn_gen = self.conn_event_gen.load(Ordering::Relaxed);
@@ -454,6 +495,7 @@ impl PeerTransport {
             st.peer_cluster_epoch = None;
             st.peer_config_meta = None;
             st.peer_ui_users_meta = None;
+            st.quic_stats = None;
             st.last_error = None;
         }
         let conn_gen = self.conn_event_gen.load(Ordering::Relaxed);
@@ -524,11 +566,19 @@ impl PeerTransport {
 
         let resp: PingResponse = read_typed_frame(&mut recv, PeerOp::Ping).await?;
         let rtt_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let quic_stats = self
+            .active_conn
+            .try_lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|a| PeerQuicStats::from_quinn(&a.conn.stats())));
         {
             let mut st = self.status.write();
             st.rtt_ms = Some(rtt_ms);
             st.last_ping_unix = Some(unix_now_secs());
             st.remote_free_bytes = Some(resp.free_bytes);
+            if let Some(qs) = quic_stats {
+                st.quic_stats = Some(qs);
+            }
         }
         Ok(resp)
     }
@@ -562,6 +612,7 @@ impl PeerTransport {
         if st.state == PeerConnectionState::Connected {
             st.state = PeerConnectionState::Disconnected;
             st.remote_addr = None;
+            st.quic_stats = None;
         }
     }
 
@@ -1030,6 +1081,7 @@ impl PeerTransport {
                 st.rtt_ms = None;
                 st.peer_config_meta = None;
                 st.peer_ui_users_meta = None;
+                st.quic_stats = None;
             }
             let conn_gen = self.conn_event_gen.load(Ordering::Relaxed);
             let _ = self
@@ -1255,6 +1307,10 @@ mod tests {
                 st_d.peer_cert.as_ref().unwrap().sig_alg,
                 alg.display_name()
             );
+            let qs = st_d
+                .quic_stats
+                .expect("connected PeerLinkStatus should include quic_stats");
+            assert!(qs.current_mtu >= 1200, "unexpected MTU {}", qs.current_mtu);
 
             dialer.transport.shutdown().await;
             listener.transport.shutdown().await;

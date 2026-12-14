@@ -152,6 +152,38 @@ fn describe_all_metrics() {
         "megarest_peer_config_conflict",
         "Whether a concurrent-edit conflict is pending on config.toml or ui-users.toml (1 or 0)"
     );
+    metrics::describe_gauge!(
+        "megarest_peer_quic_cwnd_bytes",
+        "Active peer QUIC path congestion window in bytes"
+    );
+    metrics::describe_gauge!(
+        "megarest_peer_quic_mtu_bytes",
+        "Active peer QUIC path current MTU in bytes"
+    );
+    metrics::describe_gauge!(
+        "megarest_peer_quic_lost_packets",
+        "Cumulative peer QUIC packets detected lost on active connection"
+    );
+    metrics::describe_gauge!(
+        "megarest_peer_quic_congestion_events",
+        "Cumulative peer QUIC congestion events on active connection"
+    );
+    metrics::describe_gauge!(
+        "megarest_peer_quic_udp_tx_datagrams",
+        "Cumulative UDP datagrams transmitted on active peer QUIC connection"
+    );
+    metrics::describe_gauge!(
+        "megarest_peer_quic_udp_tx_ios",
+        "Cumulative UDP sendmsg syscalls on active peer QUIC connection"
+    );
+    metrics::describe_gauge!(
+        "megarest_peer_quic_udp_rx_datagrams",
+        "Cumulative UDP datagrams received on active peer QUIC connection"
+    );
+    metrics::describe_gauge!(
+        "megarest_peer_quic_udp_rx_ios",
+        "Cumulative UDP recvmmsg syscalls on active peer QUIC connection"
+    );
     metrics::describe_counter!(
         "megarest_config_store_sync_total",
         "ConfigStore write and poll sync operations by backend and result"
@@ -555,6 +587,27 @@ pub fn refresh_peer_metrics(status: &crate::peer::PeerLinkStatus) {
             0.0
         },
     );
+    let (cwnd, mtu, lost, cong, tx_d, tx_ios, rx_d, rx_ios) = match status.quic_stats {
+        Some(qs) => (
+            qs.cwnd_bytes as f64,
+            qs.current_mtu as f64,
+            qs.lost_packets as f64,
+            qs.congestion_events as f64,
+            qs.udp_tx_datagrams as f64,
+            qs.udp_tx_ios as f64,
+            qs.udp_rx_datagrams as f64,
+            qs.udp_rx_ios as f64,
+        ),
+        None => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+    };
+    metrics::gauge!("megarest_peer_quic_cwnd_bytes").set(cwnd);
+    metrics::gauge!("megarest_peer_quic_mtu_bytes").set(mtu);
+    metrics::gauge!("megarest_peer_quic_lost_packets").set(lost);
+    metrics::gauge!("megarest_peer_quic_congestion_events").set(cong);
+    metrics::gauge!("megarest_peer_quic_udp_tx_datagrams").set(tx_d);
+    metrics::gauge!("megarest_peer_quic_udp_tx_ios").set(tx_ios);
+    metrics::gauge!("megarest_peer_quic_udp_rx_datagrams").set(rx_d);
+    metrics::gauge!("megarest_peer_quic_udp_rx_ios").set(rx_ios);
 }
 
 /// Synchronizes memory-only per-repo replication gauges from a cached [`crate::peer::ReplicationMetricsSnapshot`].

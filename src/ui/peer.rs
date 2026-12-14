@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::human_bytes;
 use crate::http::handlers::{AppState, MegaBody};
 use crate::http::telemetry::{ListenerPolicy, PeerInfo};
-use crate::peer::PeerConnectionState;
+use crate::peer::{PeerConnectionState, PeerQuicStats};
 use crate::peer::replicator::RepoReplicationMetrics;
 use crate::storage::ObjectRepo;
 use crate::storage::peer_state::{PeerRepoCursor, RepoSyncState};
@@ -74,6 +74,9 @@ pub struct PeerView {
     pub rtt_human: String,
     pub remote_free_bytes: Option<u64>,
     pub remote_free_human: String,
+    #[serde(default)]
+    pub quic_stats: Option<PeerQuicStats>,
+    pub quic_cwnd_human: String,
     pub last_error: Option<String>,
     pub total_lag_ops: u64,
     pub total_lag_bytes: u64,
@@ -144,6 +147,8 @@ pub fn build_peer_view(state: &AppState, proxy: &ProxyMeta) -> PeerView {
             rtt_human: "-".to_string(),
             remote_free_bytes: None,
             remote_free_human: "-".to_string(),
+            quic_stats: None,
+            quic_cwnd_human: "-".to_string(),
             last_error: None,
             total_lag_ops: 0,
             total_lag_bytes: 0,
@@ -274,6 +279,11 @@ pub fn build_peer_view(state: &AppState, proxy: &ProxyMeta) -> PeerView {
                 .remote_free_bytes
                 .map(human_bytes)
                 .unwrap_or_else(|| "-".to_string()),
+            quic_stats: link.quic_stats,
+            quic_cwnd_human: link
+                .quic_stats
+                .map(|q| human_bytes(q.cwnd_bytes))
+                .unwrap_or_else(|| "-".to_string()),
             last_error: link.last_error,
             total_lag_ops,
             total_lag_bytes,
@@ -311,6 +321,8 @@ pub fn build_peer_view(state: &AppState, proxy: &ProxyMeta) -> PeerView {
             rtt_human: "-".to_string(),
             remote_free_bytes: None,
             remote_free_human: "-".to_string(),
+            quic_stats: None,
+            quic_cwnd_human: "-".to_string(),
             last_error: None,
             total_lag_ops,
             total_lag_bytes,

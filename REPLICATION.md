@@ -649,6 +649,7 @@ All new Admin UI routes enforce existing `UiAuthManager` sessions, `CrossOriginP
 All new metrics read strictly from atomic counters and cached snapshots in RAM (zero live QUIC round-trips, zero disk walks, and zero kernel snapshot queries during `/metrics` scrapes):
 
 - `megarest_peer_connected` (`0|1`), `megarest_peer_rtt_seconds`, `megarest_peer_cluster_epoch`, `megarest_peer_standalone_mode` (`0|1`), `megarest_peer_needs_rebootstrap` (`0|1`), `megarest_peer_config_version`, `megarest_peer_config_conflict` (`0|1`)
+- `megarest_peer_quic_cwnd_bytes`, `megarest_peer_quic_mtu_bytes`, `megarest_peer_quic_lost_packets`, `megarest_peer_quic_congestion_events`, `megarest_peer_quic_udp_tx_datagrams`, `megarest_peer_quic_udp_tx_ios`, `megarest_peer_quic_udp_rx_datagrams`, `megarest_peer_quic_udp_rx_ios`
 - `megarest_peer_repo_lag_seqs{group,repo}`, `megarest_peer_repo_unsynced_bytes{group,repo}`
 - `megarest_peer_replicated_blobs_total{dir="in|out"}`, `megarest_peer_replicated_bytes_total{dir="in|out"}`, `megarest_peer_healed_blobs_total`, `megarest_peer_sync_ops_total{op,result}`
 - `megarest_config_store_sync_total{backend="local|quic|s3",result}`
