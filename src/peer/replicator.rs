@@ -2859,6 +2859,7 @@ impl PeerReplicationEngine {
                 }
             };
             let sha: [u8; 32] = Sha256::digest(&bytes).into();
+            let payload_len = bytes.len() as u64;
             if write_frame_header(
                 &mut send,
                 PeerOp::FetchBlob,
@@ -2866,18 +2867,18 @@ impl PeerReplicationEngine {
                     ok: true,
                     code: None,
                     error: None,
-                    payload_len: bytes.len() as u64,
+                    payload_len,
                     sha256_hex: Some(hex::encode(sha)),
                 },
             )
             .await
             .is_ok()
                 && matches!(
-                    race_cancel(&self.cancel, send.write_all(&bytes)).await,
+                    race_cancel(&self.cancel, send.write_chunk(bytes)).await,
                     Ok(Ok(()))
                 )
             {
-                telemetry::record_peer_replicated("out", 1, bytes.len() as u64);
+                telemetry::record_peer_replicated("out", 1, payload_len);
             } else {
                 let _ = send.reset(1u32.into());
             }
@@ -2885,43 +2886,16 @@ impl PeerReplicationEngine {
             return;
         }
 
-        let payload_len = match guard.head_blob(&obj_id) {
-            Ok(s) => s,
+        let (payload_len, first_chunk, rx_opt) = match guard.stream_blob_uncached(&obj_id).await {
+            Ok(v) => v,
             Err(StorageError::NotFound(m)) => {
                 let _ = send_fetch_err(&mut send, "not_found", m).await;
                 return;
             }
             Err(e) => {
-                let _ = send_fetch_err(&mut send, "storage_error", e.to_string()).await;
+                let _ = send_fetch_err(&mut send, "corrupt", e.to_string()).await;
                 return;
             }
-        };
-
-        let first_len = payload_len.min(STREAM_CHUNK_BYTES as u64);
-        let first_chunk = if first_len > 0 {
-            if payload_len > first_len
-                && let Err(e) = guard.read_blob_sha256(&obj_id).await
-            {
-                let code = match e {
-                    StorageError::NotFound(_) => "not_found",
-                    _ => "corrupt",
-                };
-                let _ = send_fetch_err(&mut send, code, e.to_string()).await;
-                return;
-            }
-            match guard.read_blob_range(&obj_id, 0, first_len).await {
-                Ok(b) => b,
-                Err(StorageError::NotFound(m)) => {
-                    let _ = send_fetch_err(&mut send, "not_found", m).await;
-                    return;
-                }
-                Err(e) => {
-                    let _ = send_fetch_err(&mut send, "corrupt", e.to_string()).await;
-                    return;
-                }
-            }
-        } else {
-            Bytes::new()
         };
 
         if write_frame_header(
@@ -2951,7 +2925,7 @@ impl PeerReplicationEngine {
                 return;
             }
             if !matches!(
-                race_cancel(&self.cancel, send.write_all(&first_chunk)).await,
+                race_cancel(&self.cancel, send.write_chunk(first_chunk)).await,
                 Ok(Ok(()))
             ) {
                 let _ = send.reset(1u32.into());
@@ -2959,33 +2933,39 @@ impl PeerReplicationEngine {
             }
         }
 
-        let mut offset = first_len;
-        while offset < payload_len {
-            if self.cancel.is_cancelled() {
-                let _ = send.reset(1u32.into());
-                return;
+        if let Some(mut rx) = rx_opt {
+            loop {
+                let chunk_opt = tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => {
+                        let _ = send.reset(1u32.into());
+                        return;
+                    }
+                    res = rx.recv() => res,
+                };
+                let Some(chunk_res) = chunk_opt else {
+                    break;
+                };
+                let Ok(chunk) = chunk_res else {
+                    let _ = send.reset(1u32.into());
+                    return;
+                };
+                if !self
+                    .bandwidth
+                    .acquire(chunk.len() as u64, &self.cancel)
+                    .await
+                {
+                    let _ = send.reset(1u32.into());
+                    return;
+                }
+                if !matches!(
+                    race_cancel(&self.cancel, send.write_chunk(chunk)).await,
+                    Ok(Ok(()))
+                ) {
+                    let _ = send.reset(1u32.into());
+                    return;
+                }
             }
-            let chunk_len = (payload_len - offset).min(STREAM_CHUNK_BYTES as u64);
-            let Ok(chunk) = guard.read_blob_range(&obj_id, offset, chunk_len).await else {
-                let _ = send.reset(1u32.into());
-                return;
-            };
-            if !self
-                .bandwidth
-                .acquire(chunk.len() as u64, &self.cancel)
-                .await
-            {
-                let _ = send.reset(1u32.into());
-                return;
-            }
-            if !matches!(
-                race_cancel(&self.cancel, send.write_all(&chunk)).await,
-                Ok(Ok(()))
-            ) {
-                let _ = send.reset(1u32.into());
-                return;
-            }
-            offset += chunk.len() as u64;
         }
 
         if send.finish().is_ok() {

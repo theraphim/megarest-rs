@@ -857,6 +857,111 @@ impl LocalRepo {
         Ok(rx)
     }
 
+    /// Streams an entire non-lock blob directly from pack storage without populating `S3FifoCache`
+    /// or re-hashing payload bytes, validating the `NeedleHeader` up front.
+    pub async fn stream_blob_uncached(
+        &self,
+        id: &ObjectId,
+    ) -> Result<(u64, Bytes, Option<mpsc::Receiver<Result<Bytes, StorageError>>>), StorageError> {
+        if id.kind == ObjectKind::Locks {
+            return Err(StorageError::InvalidInput(
+                "stream_blob_uncached does not support locks".to_string(),
+            ));
+        }
+
+        let loc = self
+            .index
+            .get_blob(id)?
+            .ok_or_else(|| StorageError::NotFound(format!("blob {id:?}")))?;
+        let pack_path = self.repo_dir.join("packs").join(pack_filename(loc.vol_id));
+        let first_len = loc.payload_len.min(IO_BUF_BYTES as u64) as usize;
+        let expected_kind = id.kind;
+        let expected_id = id.id;
+        let expected_len = loc.payload_len;
+        let needle_offset = loc.needle_offset;
+
+        let io_guard = Arc::clone(&self.io_lock).read_owned().await;
+        let fd_cache = Arc::clone(&self.fd_cache);
+        let first_path = pack_path.clone();
+        let first_chunk = tokio::task::spawn_blocking(move || -> Result<Bytes, StorageError> {
+            let _guard = io_guard;
+            let file = fd_cache.open_or_get(&first_path)?;
+            let total = NEEDLE_HEADER_LEN
+                .checked_add(first_len)
+                .ok_or_else(|| StorageError::InvalidInput("read length overflow".to_string()))?;
+            let raw = pread_exact(&file, needle_offset, total)?;
+            let hdr_arr: &[u8; NEEDLE_HEADER_LEN] = raw[..NEEDLE_HEADER_LEN]
+                .try_into()
+                .map_err(|_| StorageError::Corrupt("short needle header".to_string()))?;
+            let hdr = NeedleHeader::decode(hdr_arr)
+                .map_err(|e| StorageError::Corrupt(format!("corrupt needle header: {e}")))?;
+            if hdr.kind != expected_kind || hdr.payload_len != expected_len {
+                return Err(StorageError::Corrupt(
+                    "needle header metadata mismatch".to_string(),
+                ));
+            }
+            if let Some(exp) = expected_id
+                && hdr.sha256 != exp
+            {
+                return Err(StorageError::Corrupt(
+                    "needle header sha256 mismatch".to_string(),
+                ));
+            }
+            if first_len == 0 {
+                Ok(Bytes::new())
+            } else {
+                Ok(raw.slice(NEEDLE_HEADER_LEN..))
+            }
+        })
+        .await
+        .map_err(|e| StorageError::Other(format!("stream_blob_uncached init panicked: {e}")))??;
+
+        let rem_total = loc.payload_len.saturating_sub(first_len as u64);
+        if rem_total == 0 {
+            return Ok((loc.payload_len, first_chunk, None));
+        }
+
+        let rem_start = loc
+            .needle_offset
+            .checked_add(NEEDLE_HEADER_LEN as u64)
+            .and_then(|x| x.checked_add(first_len as u64))
+            .ok_or_else(|| StorageError::InvalidInput("offset overflow".to_string()))?;
+        let (tx, rx) = mpsc::channel(8);
+        let io_guard_bg = Arc::clone(&self.io_lock).read_owned().await;
+        let fd_cache_bg = Arc::clone(&self.fd_cache);
+
+        tokio::task::spawn_blocking(move || {
+            let _guard = io_guard_bg;
+            let file = match fd_cache_bg.open_or_get(&pack_path) {
+                Ok(f) => f,
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(StorageError::Io(e)));
+                    return;
+                }
+            };
+            let mut cur = rem_start;
+            let mut rem = rem_total;
+            while rem > 0 {
+                let chunk = rem.min(IO_BUF_BYTES as u64) as usize;
+                match pread_exact(&file, cur, chunk) {
+                    Ok(bytes) => {
+                        if tx.blocking_send(Ok(bytes)).is_err() {
+                            return;
+                        }
+                        cur += chunk as u64;
+                        rem -= chunk as u64;
+                    }
+                    Err(e) => {
+                        let _ = tx.blocking_send(Err(StorageError::Io(e)));
+                        return;
+                    }
+                }
+            }
+        });
+
+        Ok((loc.payload_len, first_chunk, Some(rx)))
+    }
+
     pub async fn delete_blob(&self, id: &ObjectId) -> Result<u64, StorageError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(StorageError::Cancelled);
@@ -3235,5 +3340,76 @@ mod tests {
         assert!(rebuilt_entries.iter().any(|e| e.sha256 == d3_id.id));
         assert!(rebuilt_entries.iter().any(|e| e.kind == ObjectKind::Config));
         reopened_idx.index.close();
+    }
+
+    #[tokio::test]
+    async fn stream_blob_uncached_bypasses_s3fifo_for_small_and_large_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("uncached-stream-repo");
+        make_empty_repo(&repo_dir);
+        let fd_cache = Arc::new(FdCache::new(32));
+        let s3fifo = Arc::new(S3FifoCache::new(16 * 1024 * 1024));
+        let rk = ObjectRepo {
+            group: "friends".to_string(),
+            repo: "laptop".to_string(),
+        };
+
+        let repo = LocalRepo::open_with_cache(
+            &repo_dir,
+            test_cfg(1024 * 1024),
+            Arc::clone(&fd_cache),
+            Some(Arc::clone(&s3fifo)),
+            Some(rk),
+        )
+        .unwrap();
+
+        let small_data = vec![0x42u8; 4096];
+        let (small_id, _) = data_id(&small_data);
+        repo.put_blob_bytes(small_id, &small_data).await.unwrap();
+
+        let large_data = vec![0x99u8; 600 * 1024];
+        let (large_id, _) = data_id(&large_data);
+        repo.put_blob_bytes(large_id, &large_data).await.unwrap();
+
+        let (small_len, small_first, small_rx) = repo.stream_blob_uncached(&small_id).await.unwrap();
+        assert_eq!(small_len, small_data.len() as u64);
+        assert!(small_rx.is_none());
+        assert_eq!(small_first.as_ref(), &small_data[..]);
+
+        let (large_len, large_first, large_rx) = repo.stream_blob_uncached(&large_id).await.unwrap();
+        assert_eq!(large_len, large_data.len() as u64);
+        let mut got_large = large_first.to_vec();
+        let mut rx = large_rx.expect("large blob should stream remainder");
+        while let Some(chunk) = rx.recv().await {
+            got_large.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(got_large, large_data);
+
+        let st = s3fifo.detailed_stats();
+        assert_eq!(st.entries, 0);
+        assert_eq!(st.misses, 0);
+        assert_eq!(st.hits_small, 0);
+        assert_eq!(st.hits_main, 0);
+
+        // Corrupt the small blob's needle header magic and verify stream_blob_uncached rejects it.
+        let (pack_path, needle_off, _) = repo.debug_blob_disk_location(&small_id).unwrap();
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&pack_path)
+                .unwrap();
+            f.seek(SeekFrom::Start(needle_off)).unwrap();
+            f.write_all(b"BAD!").unwrap();
+            f.flush().unwrap();
+        }
+        fd_cache.invalidate_prefix(&repo_dir);
+        assert!(matches!(
+            repo.stream_blob_uncached(&small_id).await,
+            Err(StorageError::Corrupt(_))
+        ));
+
+        repo.close().await.unwrap();
     }
 }
