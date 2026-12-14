@@ -13,7 +13,7 @@ use rand::Rng;
 use serde::Serialize;
 use thiserror::Error;
 use tokio::sync::{Mutex, Notify, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::PeerConfig;
@@ -432,17 +432,29 @@ impl PeerTransport {
 
     /// Waits up to `timeout` for the peer link to enter `Connected` state.
     pub async fn wait_connected(&self, timeout: Duration) -> bool {
+        if self.cancel.is_cancelled() {
+            return false;
+        }
         if self.is_connected() {
             return true;
         }
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let notified = self.conn_notify.notified();
+            if self.cancel.is_cancelled() {
+                return false;
+            }
             if self.is_connected() {
                 return true;
             }
-            if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return self.is_connected();
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return false,
+                res = tokio::time::timeout_at(deadline, notified) => {
+                    if res.is_err() {
+                        return self.is_connected();
+                    }
+                }
             }
         }
     }
@@ -490,12 +502,17 @@ impl PeerTransport {
 
     pub async fn shutdown(&self) {
         self.cancel.cancel();
-        {
+        let active_accept_task = {
             let mut guard = self.active_conn.lock().await;
             if let Some(active) = guard.take() {
                 active.conn.close(0u32.into(), b"shutdown");
-                active.accept_task.abort();
+                Some(active.accept_task)
+            } else {
+                None
             }
+        };
+        if let Some(task) = active_accept_task {
+            let _ = task.await;
         }
         let endpoints = std::mem::take(&mut *self.all_endpoints.write());
         for ep in endpoints {
@@ -557,8 +574,11 @@ impl PeerTransport {
     }
 
     async fn accept_loop(self: Arc<Self>, ep: quinn::Endpoint) {
+        let mut handshakes = JoinSet::new();
         loop {
+            while handshakes.try_join_next().is_some() {}
             let incoming_opt = tokio::select! {
+                biased;
                 _ = self.cancel.cancelled() => break,
                 inc = ep.accept() => inc,
             };
@@ -566,8 +586,13 @@ impl PeerTransport {
                 break;
             };
             let me = Arc::clone(&self);
-            tokio::spawn(async move {
-                match incoming.await {
+            handshakes.spawn(async move {
+                let conn_res = tokio::select! {
+                    biased;
+                    _ = me.cancel.cancelled() => return,
+                    res = incoming => res,
+                };
+                match conn_res {
                     Ok(conn) => {
                         if let Err(err) = me.handle_inbound_conn(conn).await {
                             tracing::debug!(error = %err, "inbound peer connection failed handshake");
@@ -579,6 +604,8 @@ impl PeerTransport {
                 }
             });
         }
+        handshakes.abort_all();
+        while handshakes.join_next().await.is_some() {}
     }
 
     async fn dial_loop(self: Arc<Self>) {
@@ -656,10 +683,13 @@ impl PeerTransport {
     }
 
     async fn dial_once(self: &Arc<Self>, endpoint_str: &str) -> Result<(), PeerError> {
-        let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host(endpoint_str)
-            .await
-            .map_err(|e| PeerError::Handshake(format!("resolve {endpoint_str}: {e}")))?
-            .collect();
+        let mut addrs: Vec<SocketAddr> = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return Err(PeerError::NotConnected),
+            res = tokio::net::lookup_host(endpoint_str) => res
+                .map_err(|e| PeerError::Handshake(format!("resolve {endpoint_str}: {e}")))?
+                .collect(),
+        };
         if addrs.is_empty() {
             return Err(PeerError::Handshake(format!(
                 "no addresses resolved for {endpoint_str}"
@@ -702,10 +732,18 @@ impl PeerTransport {
             .connect(target, PEER_SNI)
             .map_err(|e| PeerError::Handshake(format!("quinn connect: {e}")))?;
         let conn = tokio::select! {
+            biased;
             _ = self.cancel.cancelled() => return Err(PeerError::NotConnected),
             res = connecting => res?,
         };
-        self.handle_outbound_conn(conn).await
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => {
+                conn.close(0u32.into(), b"shutdown");
+                Err(PeerError::NotConnected)
+            }
+            res = self.handle_outbound_conn(conn.clone()) => res,
+        }
     }
 
     async fn handle_outbound_conn(self: &Arc<Self>, conn: quinn::Connection) -> Result<(), PeerError> {
@@ -852,6 +890,10 @@ impl PeerTransport {
         let peer_cert = extract_peer_cert_info(&conn);
 
         let mut guard = self.active_conn.lock().await;
+        if self.cancel.is_cancelled() {
+            conn.close(0u32.into(), b"shutdown");
+            return;
+        }
         if let Some(prev) = guard.as_ref()
             && prev.conn.close_reason().is_none()
         {
@@ -916,21 +958,26 @@ impl PeerTransport {
     }
 
     async fn connection_accept_loop(self: Arc<Self>, conn_id: u64, conn: quinn::Connection) {
+        let mut stream_tasks = JoinSet::new();
         loop {
+            while stream_tasks.try_join_next().is_some() {}
             let stream_res = tokio::select! {
+                biased;
                 _ = self.cancel.cancelled() => break,
                 bi = conn.accept_bi() => bi,
             };
             match stream_res {
                 Ok((send, recv)) => {
                     let me = Arc::clone(&self);
-                    tokio::spawn(async move {
+                    stream_tasks.spawn(async move {
                         me.dispatch_stream(send, recv).await;
                     });
                 }
                 Err(_) => break,
             }
         }
+        stream_tasks.abort_all();
+        while stream_tasks.join_next().await.is_some() {}
 
         let mut cleared = false;
         {
@@ -997,10 +1044,19 @@ impl PeerTransport {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
+                biased;
                 _ = self.cancel.cancelled() => break,
                 _ = interval.tick() => {
-                    if self.is_connected() && let Err(err) = self.ping().await {
-                        tracing::debug!(error = %err, "periodic peer ping failed");
+                    if self.is_connected() {
+                        tokio::select! {
+                            biased;
+                            _ = self.cancel.cancelled() => break,
+                            res = self.ping() => {
+                                if let Err(err) = res {
+                                    tracing::debug!(error = %err, "periodic peer ping failed");
+                                }
+                            }
+                        }
                     }
                 }
             }

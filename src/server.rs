@@ -842,11 +842,14 @@ pub async fn serve(
         NotifyState::Stopping,
         NotifyState::Status("Stopping peer transport and flushing storage..."),
     ]);
-    if let Some(repl) = peer_replicator {
-        repl.shutdown().await;
+    if let Some(ref repl) = peer_replicator {
+        repl.cancel();
     }
     if let Some(pt) = peer_transport {
         pt.shutdown().await;
+    }
+    if let Some(repl) = peer_replicator {
+        repl.shutdown().await;
     }
     storage.shutdown().await;
 

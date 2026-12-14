@@ -1024,8 +1024,9 @@ impl PeerUiNode {
 
     async fn shutdown(self) {
         let _ = self.shut_tx.send(true);
-        self.repl.shutdown().await;
+        self.repl.cancel();
         self.transport.shutdown().await;
+        self.repl.shutdown().await;
         self.cancel.cancel();
         self.storage.shutdown().await;
     }

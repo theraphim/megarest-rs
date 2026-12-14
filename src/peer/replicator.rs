@@ -192,6 +192,9 @@ impl TokenBucket {
 
     /// Waits until `bytes` tokens are available or `cancel` fires; returns `false` if cancelled.
     pub async fn acquire(&self, bytes: u64, cancel: &CancellationToken) -> bool {
+        if cancel.is_cancelled() {
+            return false;
+        }
         if self.rate_bps == 0 || bytes == 0 {
             return true;
         }
@@ -581,11 +584,16 @@ impl PeerReplicationEngine {
         *self.tasks.lock().await = handles;
     }
 
-    pub async fn shutdown(&self) {
+    /// Signals immediate cancellation to all replication background loops and in-flight batches.
+    pub fn cancel(&self) {
         self.cancel.cancel();
         self.pull_notify.notify_waiters();
         self.outbound_notify_wake.notify_waiters();
         self.ack_notify.notify_waiters();
+    }
+
+    pub async fn shutdown(&self) {
+        self.cancel();
 
         let handles = {
             let mut g = self.tasks.lock().await;
@@ -756,11 +764,12 @@ impl PeerReplicationEngine {
         let cur = *rx.borrow();
         if cur.1 == PeerConnectionState::Connected && cur.0 > 0 {
             last_gen = cur.0;
-            self.on_peer_connected().await;
+            let _ = race_cancel(&self.cancel, self.on_peer_connected()).await;
         }
 
         loop {
             tokio::select! {
+                biased;
                 _ = self.cancel.cancelled() => break,
                 res = rx.changed() => {
                     if res.is_err() {
@@ -769,7 +778,7 @@ impl PeerReplicationEngine {
                     let (gen_id, st) = *rx.borrow_and_update();
                     if st == PeerConnectionState::Connected && gen_id != last_gen {
                         last_gen = gen_id;
-                        self.on_peer_connected().await;
+                        let _ = race_cancel(&self.cancel, self.on_peer_connected()).await;
                     }
                 }
             }
@@ -777,9 +786,18 @@ impl PeerReplicationEngine {
     }
 
     async fn on_peer_connected(&self) {
+        if self.cancel.is_cancelled() {
+            return;
+        }
         self.reconcile_configs_on_connect().await;
+        if self.cancel.is_cancelled() {
+            return;
+        }
         if let Err(err) = self.discover_and_schedule_all().await {
             tracing::debug!(error = %err, "initial peer repo discovery failed");
+        }
+        if self.cancel.is_cancelled() {
+            return;
         }
         let local_groups = self.replicated_group_names();
         if let Ok(repos) = self
@@ -789,6 +807,9 @@ impl PeerReplicationEngine {
             .await
         {
             for rk in repos {
+                if self.cancel.is_cancelled() {
+                    break;
+                }
                 let Ok(pack_target_size) = self.replicated_local_pack_size(&rk.group, &rk.repo)
                 else {
                     continue;
@@ -810,11 +831,12 @@ impl PeerReplicationEngine {
 
         loop {
             tokio::select! {
+                biased;
                 _ = self.cancel.cancelled() => break,
                 _ = self.pull_notify.notified() => {}
                 _ = sweep_interval.tick() => {
                     if self.transport().is_some_and(|pt| pt.is_connected()) {
-                        let _ = self.discover_and_schedule_all().await;
+                        let _ = race_cancel(&self.cancel, self.discover_and_schedule_all()).await;
                     }
                 }
             }
@@ -845,8 +867,22 @@ impl PeerReplicationEngine {
                 let mut js = JoinSet::new();
                 let sem = Arc::new(Semaphore::new(self.peer_cfg.concurrency.max(1)));
                 for rk in batch {
-                    let Ok(permit) = sem.clone().acquire_owned().await else {
+                    if self.cancel.is_cancelled() {
+                        js.abort_all();
+                        while js.join_next().await.is_some() {}
                         break;
+                    }
+                    let permit = tokio::select! {
+                        biased;
+                        _ = self.cancel.cancelled() => {
+                            js.abort_all();
+                            while js.join_next().await.is_some() {}
+                            break;
+                        }
+                        res = sem.clone().acquire_owned() => match res {
+                            Ok(p) => p,
+                            Err(_) => break,
+                        },
                     };
                     let me = Arc::clone(&self);
                     js.spawn(async move {
@@ -858,7 +894,21 @@ impl PeerReplicationEngine {
                         }
                     });
                 }
-                while js.join_next().await.is_some() {}
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = self.cancel.cancelled() => {
+                            js.abort_all();
+                            while js.join_next().await.is_some() {}
+                            break;
+                        }
+                        res = js.join_next() => {
+                            if res.is_none() {
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -866,6 +916,7 @@ impl PeerReplicationEngine {
     async fn outbound_notify_loop(self: Arc<Self>) {
         loop {
             tokio::select! {
+                biased;
                 _ = self.cancel.cancelled() => break,
                 _ = self.outbound_notify_wake.notified() => {}
             }
@@ -873,6 +924,7 @@ impl PeerReplicationEngine {
                 break;
             }
             tokio::select! {
+                biased;
                 _ = self.cancel.cancelled() => break,
                 _ = tokio::time::sleep(NOTIFY_COALESCE_DELAY) => {}
             }
@@ -900,7 +952,9 @@ impl PeerReplicationEngine {
                     .ok()
                     .flatten()
                     .map(|c| c.peer_pulled_seq);
-                if let Ok(resp) = self.send_seq_notify(&pt, &rk, seq, ack).await {
+                if let Ok(Ok(resp)) =
+                    race_cancel(&self.cancel, self.send_seq_notify(&pt, &rk, seq, ack)).await
+                {
                     self.record_peer_ack(&rk, resp.peer_pulled_seq);
                 }
             }
@@ -918,10 +972,11 @@ impl PeerReplicationEngine {
 
         loop {
             tokio::select! {
+                biased;
                 _ = self.cancel.cancelled() => break,
                 _ = interval.tick() => {
                     if self.transport().is_some_and(|pt| pt.is_connected()) {
-                        let _ = self.reconcile_all_now().await;
+                        let _ = race_cancel(&self.cancel, self.reconcile_all_now()).await;
                     }
                 }
             }
@@ -941,7 +996,7 @@ impl PeerReplicationEngine {
         if groups.is_empty() {
             return Ok(());
         }
-        let resp = self.rpc_list_repos(&pt, groups).await?;
+        let resp = race_cancel(&self.cancel, self.rpc_list_repos(&pt, groups)).await??;
         if !resp.ok {
             return Err(PeerError::Handshake(
                 resp.error.unwrap_or_else(|| "ListRepos failed".to_string()),
@@ -950,6 +1005,9 @@ impl PeerReplicationEngine {
 
         let mut to_schedule = Vec::new();
         for info in resp.repos {
+            if self.cancel.is_cancelled() {
+                return Err(PeerError::NotConnected);
+            }
             let rk = ObjectRepo {
                 group: info.group.clone(),
                 repo: info.repo.clone(),
@@ -1063,9 +1121,11 @@ impl PeerReplicationEngine {
             if self.cancel.is_cancelled() {
                 return Err(PeerError::NotConnected);
             }
-            let resp = self
-                .rpc_list_seq_since(pt, repo_key, cursor.peer_pulled_seq, DELTA_PAGE_SIZE)
-                .await?;
+            let resp = race_cancel(
+                &self.cancel,
+                self.rpc_list_seq_since(pt, repo_key, cursor.peer_pulled_seq, DELTA_PAGE_SIZE),
+            )
+            .await??;
             if !resp.ok {
                 if resp.code.as_deref() == Some("repo_not_found") {
                     return Ok(cursor.peer_pulled_seq);
@@ -1111,14 +1171,16 @@ impl PeerReplicationEngine {
                     });
                     if target > prev_pulled {
                         let local_max = guard.max_local_seq().unwrap_or(0);
-                        let _ = self
-                            .send_seq_notify(
+                        let _ = race_cancel(
+                            &self.cancel,
+                            self.send_seq_notify(
                                 pt,
                                 repo_key,
                                 local_max,
                                 Some(cursor.peer_pulled_seq),
-                            )
-                            .await;
+                            ),
+                        )
+                        .await;
                     }
                     break;
                 }
@@ -1180,9 +1242,11 @@ impl PeerReplicationEngine {
             });
 
             let local_max = guard.max_local_seq().unwrap_or(0);
-            if let Ok(ack) = self
-                .send_seq_notify(pt, repo_key, local_max, Some(cursor.peer_pulled_seq))
-                .await
+            if let Ok(Ok(ack)) = race_cancel(
+                &self.cancel,
+                self.send_seq_notify(pt, repo_key, local_max, Some(cursor.peer_pulled_seq)),
+            )
+            .await
             {
                 self.record_peer_ack(repo_key, ack.peer_pulled_seq);
             }
@@ -1208,12 +1272,21 @@ impl PeerReplicationEngine {
 
         let mut js: JoinSet<Result<(u64, u64), PeerError>> = JoinSet::new();
         for id in ids {
-            let permit = self
-                .fetch_sem
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| PeerError::NotConnected)?;
+            if self.cancel.is_cancelled() {
+                js.abort_all();
+                while js.join_next().await.is_some() {}
+                return Err(PeerError::NotConnected);
+            }
+            let permit = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => {
+                    js.abort_all();
+                    while js.join_next().await.is_some() {}
+                    return Err(PeerError::NotConnected);
+                }
+                res = self.fetch_sem.clone().acquire_owned() => res
+                    .map_err(|_| PeerError::NotConnected)?,
+            };
             let pt_c = Arc::clone(pt);
             let guard_c = Arc::clone(guard);
             let rk_c = repo_key.clone();
@@ -1235,7 +1308,19 @@ impl PeerReplicationEngine {
 
         let mut total_blobs = 0u64;
         let mut total_bytes = 0u64;
-        while let Some(res) = js.join_next().await {
+        loop {
+            let res = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => {
+                    js.abort_all();
+                    while js.join_next().await.is_some() {}
+                    return Err(PeerError::NotConnected);
+                }
+                res = js.join_next() => match res {
+                    Some(r) => r,
+                    None => break,
+                },
+            };
             match res {
                 Ok(Ok((b, bytes))) => {
                     total_blobs += b;
@@ -1330,6 +1415,9 @@ impl PeerReplicationEngine {
         let mut baseline_seq: Option<u64> = None;
 
         for kind in BOOTSTRAP_KIND_ORDER {
+            if self.cancel.is_cancelled() {
+                return Err(PeerError::NotConnected);
+            }
             // Barrier right before Index & Snapshots: pull any Data/Keys uploaded since Data scan started.
             if matches!(kind, ObjectKind::Index)
                 && let Some(start_seq) = baseline_seq
@@ -1343,15 +1431,20 @@ impl PeerReplicationEngine {
             let mut remote_has_config = false;
 
             loop {
-                let resp = self
-                    .rpc_list_kind_hashes(
+                if self.cancel.is_cancelled() {
+                    return Err(PeerError::NotConnected);
+                }
+                let resp = race_cancel(
+                    &self.cancel,
+                    self.rpc_list_kind_hashes(
                         &pt,
                         repo_key,
                         kind,
                         after_hex.as_deref(),
                         KIND_HASH_PAGE_SIZE,
-                    )
-                    .await?;
+                    ),
+                )
+                .await??;
                 if !resp.ok {
                     if resp.code.as_deref() == Some("repo_not_found") {
                         return Ok(report);
@@ -1407,6 +1500,9 @@ impl PeerReplicationEngine {
                     }
                 } else if let Ok(local_entries) = guard.list_blobs(kind) {
                     for entry in local_entries {
+                        if self.cancel.is_cancelled() {
+                            return Err(PeerError::NotConnected);
+                        }
                         if !remote_hashes.contains(&entry.name)
                             && let Ok(digest) = parse_hex_sha256(&entry.name)
                         {
@@ -1473,9 +1569,14 @@ impl PeerReplicationEngine {
     ) -> Result<(), PeerError> {
         let mut cursor = after_seq;
         loop {
-            let resp = self
-                .rpc_list_seq_since(pt, repo_key, cursor, DELTA_PAGE_SIZE)
-                .await?;
+            if self.cancel.is_cancelled() {
+                return Err(PeerError::NotConnected);
+            }
+            let resp = race_cancel(
+                &self.cancel,
+                self.rpc_list_seq_since(pt, repo_key, cursor, DELTA_PAGE_SIZE),
+            )
+            .await??;
             if !resp.ok || resp.entries.is_empty() {
                 break;
             }
@@ -1501,6 +1602,9 @@ impl PeerReplicationEngine {
 
     /// Runs an on-demand additive anti-entropy pass across all replicated repositories.
     pub async fn reconcile_all_now(&self) -> Result<ReconcileReport, String> {
+        if self.cancel.is_cancelled() {
+            return Err("replication engine shutting down".to_string());
+        }
         let pt = self
             .transport()
             .filter(|p| p.is_connected())
@@ -1509,9 +1613,9 @@ impl PeerReplicationEngine {
         if groups.is_empty() {
             return Ok(ReconcileReport::default());
         }
-        let repos_resp = self
-            .rpc_list_repos(&pt, groups)
+        let repos_resp = race_cancel(&self.cancel, self.rpc_list_repos(&pt, groups))
             .await
+            .map_err(|e| format!("ListRepos failed: {e}"))?
             .map_err(|e| format!("ListRepos failed: {e}"))?;
         if !repos_resp.ok {
             return Err(repos_resp
@@ -1521,6 +1625,9 @@ impl PeerReplicationEngine {
 
         let mut total = ReconcileReport::default();
         for info in repos_resp.repos {
+            if self.cancel.is_cancelled() {
+                return Err("replication engine shutting down".to_string());
+            }
             let rk = ObjectRepo {
                 group: info.group,
                 repo: info.repo,
@@ -1595,10 +1702,13 @@ impl PeerReplicationEngine {
             return Err("timed out waiting for peer reconnect after epoch update".to_string());
         }
 
+        if self.cancel.is_cancelled() {
+            return Err("replication engine shutting down".to_string());
+        }
         let groups = self.replicated_group_names();
-        let peer_repos_resp = self
-            .rpc_list_repos(&pt, groups.clone())
+        let peer_repos_resp = race_cancel(&self.cancel, self.rpc_list_repos(&pt, groups.clone()))
             .await
+            .map_err(|e| format!("ListRepos failed: {e}"))?
             .map_err(|e| format!("ListRepos failed: {e}"))?;
         if !peer_repos_resp.ok {
             return Err(peer_repos_resp
@@ -1626,6 +1736,9 @@ impl PeerReplicationEngine {
             .await
             .map_err(|e| format!("list local repos: {e}"))?;
         for local_rk in local_repos {
+            if self.cancel.is_cancelled() {
+                return Err("replication engine shutting down".to_string());
+            }
             if !peer_repo_set.contains(&local_rk) {
                 let del_lock = self.sync_delete_lock(&local_rk);
                 let _del_g = del_lock.lock().await;
@@ -1639,6 +1752,9 @@ impl PeerReplicationEngine {
         }
 
         for rk in peer_repo_set {
+            if self.cancel.is_cancelled() {
+                return Err("replication engine shutting down".to_string());
+            }
             let sub = self
                 .bootstrap_repo(&rk, true)
                 .await
@@ -2668,6 +2784,10 @@ impl PeerReplicationEngine {
         header_json: Vec<u8>,
         mut send: quinn::SendStream,
     ) {
+        if self.cancel.is_cancelled() {
+            let _ = send.reset(1u32.into());
+            return;
+        }
         let req: FetchBlobRequest = match serde_json::from_slice(&header_json) {
             Ok(r) => r,
             Err(e) => {
@@ -2752,9 +2872,14 @@ impl PeerReplicationEngine {
             )
             .await
             .is_ok()
-                && send.write_all(&bytes).await.is_ok()
+                && matches!(
+                    race_cancel(&self.cancel, send.write_all(&bytes)).await,
+                    Ok(Ok(()))
+                )
             {
                 telemetry::record_peer_replicated("out", 1, bytes.len() as u64);
+            } else {
+                let _ = send.reset(1u32.into());
             }
             let _ = send.finish();
             return;
@@ -2825,13 +2950,21 @@ impl PeerReplicationEngine {
                 let _ = send.reset(1u32.into());
                 return;
             }
-            if send.write_all(&first_chunk).await.is_err() {
+            if !matches!(
+                race_cancel(&self.cancel, send.write_all(&first_chunk)).await,
+                Ok(Ok(()))
+            ) {
+                let _ = send.reset(1u32.into());
                 return;
             }
         }
 
         let mut offset = first_len;
         while offset < payload_len {
+            if self.cancel.is_cancelled() {
+                let _ = send.reset(1u32.into());
+                return;
+            }
             let chunk_len = (payload_len - offset).min(STREAM_CHUNK_BYTES as u64);
             let Ok(chunk) = guard.read_blob_range(&obj_id, offset, chunk_len).await else {
                 let _ = send.reset(1u32.into());
@@ -2845,7 +2978,11 @@ impl PeerReplicationEngine {
                 let _ = send.reset(1u32.into());
                 return;
             }
-            if send.write_all(&chunk).await.is_err() {
+            if !matches!(
+                race_cancel(&self.cancel, send.write_all(&chunk)).await,
+                Ok(Ok(()))
+            ) {
+                let _ = send.reset(1u32.into());
                 return;
             }
             offset += chunk.len() as u64;
@@ -3916,21 +4053,25 @@ async fn fetch_and_commit_blob_with_permit(
     obj_id: ObjectId,
     replace_corrupt: bool,
 ) -> Result<FetchOutcome, PeerError> {
+    if cancel.is_cancelled() {
+        return Err(PeerError::NotConnected);
+    }
     if !replace_corrupt && obj_id.kind != ObjectKind::Config && guard.head_blob(&obj_id).is_ok() {
         return Ok(FetchOutcome::AlreadyPresent);
     }
 
-    let (mut send, mut recv) = pt.open_bi().await?;
+    let (mut send, mut recv) = race_cancel(cancel, pt.open_bi()).await??;
     let req = FetchBlobRequest {
         group: repo_key.group.clone(),
         repo: repo_key.repo.clone(),
         kind: obj_id.kind as u8,
         sha256_hex: obj_id.id.map(hex::encode),
     };
-    write_frame_header(&mut send, PeerOp::FetchBlob, &req).await?;
+    race_cancel(cancel, write_frame_header(&mut send, PeerOp::FetchBlob, &req)).await??;
     send.finish().map_err(|_| PeerError::NotConnected)?;
 
-    let resp: FetchBlobResponseHeader = read_typed_frame(&mut recv, PeerOp::FetchBlob).await?;
+    let resp: FetchBlobResponseHeader =
+        race_cancel(cancel, read_typed_frame(&mut recv, PeerOp::FetchBlob)).await??;
     if !resp.ok {
         if resp.code.as_deref() == Some("not_found") && !replace_corrupt {
             return Ok(FetchOutcome::NotFoundOnPeer);
@@ -3984,7 +4125,7 @@ async fn fetch_and_commit_blob_with_permit(
             let want = usize::try_from(resp.payload_len - copied)
                 .unwrap_or(STREAM_CHUNK_BYTES)
                 .min(STREAM_CHUNK_BYTES);
-            let n = read_quic_chunk(&mut recv, &mut buf[..want]).await?;
+            let n = race_cancel(cancel, read_quic_chunk(&mut recv, &mut buf[..want])).await??;
             if n == 0 {
                 return Err(PeerError::Wire(WireError::PayloadLengthMismatch {
                     expected: resp.payload_len,
@@ -3999,7 +4140,7 @@ async fn fetch_and_commit_blob_with_permit(
             copied += n as u64;
         }
         let mut extra = [0u8; 1];
-        if read_quic_chunk(&mut recv, &mut extra).await? != 0 {
+        if race_cancel(cancel, read_quic_chunk(&mut recv, &mut extra)).await?? != 0 {
             return Err(PeerError::Wire(WireError::PayloadLengthMismatch {
                 expected: resp.payload_len,
                 actual: copied + 1,
@@ -4034,7 +4175,7 @@ async fn fetch_and_commit_blob_with_permit(
             let want = usize::try_from(expected_len - copied)
                 .unwrap_or(STREAM_CHUNK_BYTES)
                 .min(STREAM_CHUNK_BYTES);
-            let n = read_quic_chunk(&mut recv, &mut buf[..want]).await?;
+            let n = race_cancel(&cancel_c, read_quic_chunk(&mut recv, &mut buf[..want])).await??;
             if n == 0 {
                 return Err(PeerError::Wire(WireError::PayloadLengthMismatch {
                     expected: expected_len,
@@ -4045,14 +4186,13 @@ async fn fetch_and_commit_blob_with_permit(
                 return Err(PeerError::NotConnected);
             }
             hasher.update(&buf[..n]);
-            writer
-                .write_all(&buf[..n])
-                .await
+            race_cancel(&cancel_c, writer.write_all(&buf[..n]))
+                .await?
                 .map_err(|e| PeerError::Wire(WireError::Io(e)))?;
             copied += n as u64;
         }
         let mut extra = [0u8; 1];
-        if read_quic_chunk(&mut recv, &mut extra).await? != 0 {
+        if race_cancel(&cancel_c, read_quic_chunk(&mut recv, &mut extra)).await?? != 0 {
             return Err(PeerError::Wire(WireError::PayloadLengthMismatch {
                 expected: expected_len,
                 actual: copied + 1,
@@ -4062,9 +4202,8 @@ async fn fetch_and_commit_blob_with_permit(
         if digest != expected_sha {
             return Err(PeerError::Wire(WireError::ChecksumMismatch));
         }
-        writer
-            .shutdown()
-            .await
+        race_cancel(&cancel_c, writer.shutdown())
+            .await?
             .map_err(|e| PeerError::Wire(WireError::Io(e)))?;
         Ok::<(), PeerError>(())
     };
@@ -4098,6 +4237,17 @@ async fn fetch_and_commit_blob_with_permit(
 
 fn parse_wire_seq_object_id(entry: &WireSeqEntry) -> Result<ObjectId, PeerError> {
     parse_wire_object_id(entry.kind, entry.sha256_hex.as_deref()).map_err(PeerError::Handshake)
+}
+
+async fn race_cancel<F, T>(cancel: &CancellationToken, fut: F) -> Result<T, PeerError>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(PeerError::NotConnected),
+        res = fut => Ok(res),
+    }
 }
 
 async fn read_quic_chunk(recv: &mut quinn::RecvStream, buf: &mut [u8]) -> Result<usize, PeerError> {
@@ -4554,8 +4704,9 @@ mod tests {
             } = self;
             let _ = shut_tx.send(true);
             let _ = http_handle.await;
-            repl.shutdown().await;
+            repl.cancel();
             transport.shutdown().await;
+            repl.shutdown().await;
             storage.shutdown().await;
             drop(reloader);
             drop(config_store);
@@ -6518,5 +6669,106 @@ can_delete_repo = true
 
         node_a2.shutdown().await;
         node_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn token_bucket_acquire_observes_cancel_when_unthrottled() {
+        let tb = TokenBucket::new(0);
+        let cancel = CancellationToken::new();
+        assert!(tb.acquire(1024, &cancel).await);
+        assert!(tb.acquire(0, &cancel).await);
+
+        cancel.cancel();
+        assert!(!tb.acquire(1024, &cancel).await);
+        assert!(!tb.acquire(0, &cancel).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn graceful_shutdown_aborts_in_flight_replication_promptly() {
+        let (toml, _auth_hdr) = standard_cluster_toml(Some("500MiB"));
+        let (dir_a, sha_a, dir_b, sha_b) = make_cert_pair();
+
+        let udp_a = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr_a = udp_a.local_addr().unwrap().to_string();
+
+        let node_a = ClusterNode::start(
+            "a",
+            &toml,
+            0,
+            Some(udp_a),
+            None,
+            dir_a.path().to_path_buf(),
+            sha_b,
+            None,
+        )
+        .await;
+
+        let rk = ObjectRepo {
+            group: "friends".into(),
+            repo: "rshut".into(),
+        };
+        node_a
+            .storage
+            .local()
+            .create_repo(&rk, 32 * 1024 * 1024)
+            .await
+            .unwrap();
+        let guard_a = node_a
+            .storage
+            .local()
+            .open_repo(&rk, 32 * 1024 * 1024)
+            .await
+            .unwrap();
+
+        // Seed 64 blobs (16 MiB total) on Node A before connecting Node B so bootstrap/sync
+        // is actively transferring when shutdown fires.
+        for i in 0..64u8 {
+            let mut payload = vec![i.wrapping_mul(17).wrapping_add(1); 256 * 1024];
+            payload[0] = i;
+            let digest: [u8; 32] = Sha256::digest(&payload).into();
+            let obj_id = ObjectId::with_digest(ObjectKind::Data, digest).unwrap();
+            guard_a.put_blob_bytes(obj_id, &payload).await.unwrap();
+        }
+        guard_a.flush().await.unwrap();
+        drop(guard_a);
+
+        let node_b = ClusterNode::start(
+            "b",
+            &toml,
+            0,
+            None,
+            Some(addr_a),
+            dir_b.path().to_path_buf(),
+            sha_a,
+            None,
+        )
+        .await;
+        assert!(node_b.transport.wait_connected(Duration::from_secs(5)).await);
+
+        let repl_b = Arc::clone(&node_b.repl);
+        let bootstrap_task = tokio::spawn(async move { repl_b.bootstrap_repo(&rk, false).await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let shutdown_start = Instant::now();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            node_b.repl.cancel();
+            node_b.transport.shutdown().await;
+            node_b.repl.shutdown().await;
+            node_b.storage.shutdown().await;
+        })
+        .await
+        .expect("node_b peer/storage shutdown hung during active replication");
+        let _ = tokio::time::timeout(Duration::from_secs(2), bootstrap_task)
+            .await
+            .expect("bootstrap_repo did not abort promptly on cancel");
+        assert!(
+            shutdown_start.elapsed() < Duration::from_secs(3),
+            "shutdown took too long: {:?}",
+            shutdown_start.elapsed()
+        );
+
+        let _ = node_b.shut_tx.send(true);
+        let _ = node_b.http_handle.await;
+        node_a.shutdown().await;
     }
 }
