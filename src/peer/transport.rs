@@ -21,7 +21,9 @@ use crate::storage::peer_state::PeerStateStore;
 use crate::storage::unix_now_secs;
 use crate::x509::{TlsCertInfo, parse_x509_leaf};
 
-use super::tls::{PEER_SNI, build_peer_quic_configs};
+use super::tls::{
+    PEER_SNI, PEER_STREAM_PRIORITY_BULK, PEER_STREAM_PRIORITY_CONTROL, build_peer_quic_configs,
+};
 use super::wire::{
     BasicErrorResponse, HelloAck, HelloRequest, PROTOCOL_VERSION, PeerOp, PingRequest,
     PingResponse, WireError, read_frame_header, read_typed_frame, write_frame_header,
@@ -549,7 +551,9 @@ impl PeerTransport {
             }
             active.conn.clone()
         };
-        Ok(conn.open_bi().await?)
+        let (send, recv) = conn.open_bi().await?;
+        let _ = send.set_priority(PEER_STREAM_PRIORITY_CONTROL);
+        Ok((send, recv))
     }
 
     /// Executes an authenticated `Ping` RPC over the active connection and refreshes RTT status.
@@ -833,6 +837,7 @@ impl PeerTransport {
 
     async fn handle_outbound_conn(self: &Arc<Self>, conn: quinn::Connection) -> Result<(), PeerError> {
         let (mut send, mut recv) = conn.open_bi().await?;
+        let _ = send.set_priority(PEER_STREAM_PRIORITY_CONTROL);
         let req = self.build_hello_req();
         write_frame_header(&mut send, PeerOp::Hello, &req).await?;
         send.finish().map_err(|_| PeerError::NotConnected)?;
@@ -881,6 +886,7 @@ impl PeerTransport {
 
     async fn handle_inbound_conn(self: &Arc<Self>, conn: quinn::Connection) -> Result<(), PeerError> {
         let (mut send, mut recv) = conn.accept_bi().await?;
+        let _ = send.set_priority(PEER_STREAM_PRIORITY_CONTROL);
         let req: HelloRequest = read_typed_frame(&mut recv, PeerOp::Hello).await?;
         let local_meta = self.peer_state.meta();
 
@@ -1103,6 +1109,13 @@ impl PeerTransport {
                 return;
             }
         };
+
+        let priority = if op == PeerOp::FetchBlob {
+            PEER_STREAM_PRIORITY_BULK
+        } else {
+            PEER_STREAM_PRIORITY_CONTROL
+        };
+        let _ = send.set_priority(priority);
 
         if op == PeerOp::Ping {
             let req: PingRequest = match serde_json::from_slice(&header_json) {
@@ -1506,5 +1519,126 @@ mod tests {
         let after_tx = socket2::SockRef::from(&udp).send_buffer_size().unwrap();
         assert!(after_rx >= before_rx);
         assert!(after_tx >= before_tx);
+    }
+
+    #[derive(Default)]
+    struct PriorityRecordingRpcHandler {
+        recorded: Arc<parking_lot::Mutex<Vec<(PeerOp, i32)>>>,
+    }
+
+    impl PeerRpcHandler for PriorityRecordingRpcHandler {
+        fn handle_stream<'a>(
+            &'a self,
+            op: PeerOp,
+            _header_json: Vec<u8>,
+            mut send: quinn::SendStream,
+            _recv: quinn::RecvStream,
+        ) -> RpcBoxFuture<'a> {
+            Box::pin(async move {
+                self.recorded
+                    .lock()
+                    .push((op, send.priority().unwrap_or_default()));
+                let err = BasicErrorResponse {
+                    ok: false,
+                    code: "test".to_string(),
+                    message: "ok".to_string(),
+                };
+                let _ = write_frame_header(&mut send, op, &err).await;
+                let _ = send.finish();
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn control_rpcs_get_higher_stream_priority_than_fetch_blob() {
+        use super::super::wire::{FetchBlobRequest, ListReposRequest};
+
+        let cert_dir_a = TempDir::new().unwrap();
+        let cert_dir_b = TempDir::new().unwrap();
+        let (_, _, sha_a) = make_node_certs(cert_dir_a.path(), PeerKeyAlg::MlDsa65, "node-a");
+        let (_, _, sha_b) = make_node_certs(cert_dir_b.path(), PeerKeyAlg::MlDsa65, "node-b");
+
+        let listener_dir = TempDir::new().unwrap();
+        let listener_pool = listener_dir.path().join("pool");
+        std::fs::create_dir_all(&listener_pool).unwrap();
+        let listener_store = Arc::new(PeerStateStore::init_on_base_path(&listener_pool).unwrap());
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_nonblocking(true).unwrap();
+        let recorded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let handler = Arc::new(PriorityRecordingRpcHandler {
+            recorded: Arc::clone(&recorded),
+        });
+        let listener = PeerTransport::start(
+            PeerConfig {
+                enabled: true,
+                tls_cert_file: Some(cert_dir_b.path().join("peer.crt")),
+                tls_key_file: Some(cert_dir_b.path().join("peer.key")),
+                cert_sha256: Some(sha_a),
+                ..PeerConfig::default()
+            },
+            listener_store,
+            vec![udp],
+            Arc::new(|| 123_456_789),
+            Arc::new(|| vec!["alice".to_string()]),
+            handler,
+            CancellationToken::new(),
+        )
+        .unwrap();
+        let listen_addr = listener.local_addrs()[0].to_string();
+
+        let dialer = start_test_node(
+            PeerKeyAlg::MlDsa65,
+            "dialer",
+            false,
+            Some(listen_addr),
+            None,
+            sha_b,
+            cert_dir_a.path(),
+        );
+        assert!(dialer.transport.wait_connected(Duration::from_secs(5)).await);
+        assert!(listener.wait_connected(Duration::from_secs(5)).await);
+
+        // Initiator streams get control priority.
+        let (mut send, mut recv) = dialer.transport.open_bi().await.unwrap();
+        assert_eq!(send.priority().unwrap(), PEER_STREAM_PRIORITY_CONTROL);
+        write_frame_header(
+            &mut send,
+            PeerOp::ListRepos,
+            &ListReposRequest { groups: Vec::new() },
+        )
+        .await
+        .unwrap();
+        send.finish().unwrap();
+        let _: BasicErrorResponse = read_typed_frame(&mut recv, PeerOp::ListRepos).await.unwrap();
+
+        // Bulk FetchBlob responder streams get bulk priority (0 < control priority 10).
+        let (mut send, mut recv) = dialer.transport.open_bi().await.unwrap();
+        assert_eq!(send.priority().unwrap(), PEER_STREAM_PRIORITY_CONTROL);
+        write_frame_header(
+            &mut send,
+            PeerOp::FetchBlob,
+            &FetchBlobRequest {
+                group: "alice".to_string(),
+                repo: "r".to_string(),
+                kind: 0,
+                sha256_hex: None,
+            },
+        )
+        .await
+        .unwrap();
+        send.finish().unwrap();
+        let _: BasicErrorResponse = read_typed_frame(&mut recv, PeerOp::FetchBlob).await.unwrap();
+
+        let observed = recorded.lock().clone();
+        assert_eq!(
+            observed,
+            vec![
+                (PeerOp::ListRepos, PEER_STREAM_PRIORITY_CONTROL),
+                (PeerOp::FetchBlob, PEER_STREAM_PRIORITY_BULK),
+            ]
+        );
+
+        dialer.transport.shutdown().await;
+        listener.shutdown().await;
     }
 }

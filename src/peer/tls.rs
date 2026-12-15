@@ -30,6 +30,11 @@ pub const PEER_SEND_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
 pub const PEER_ACK_ELICITING_THRESHOLD: u32 = 9;
 pub const PEER_MAX_ACK_DELAY: Duration = Duration::from_millis(10);
 pub const PEER_CUBIC_INITIAL_WINDOW_BYTES: u64 = 256 * 1024;
+/// QUIC stream priority for low-latency control, lock, metadata, and ping RPCs
+/// so they preempt bulk `FetchBlob` transfers without head-of-line blocking.
+pub const PEER_STREAM_PRIORITY_CONTROL: i32 = 10;
+/// QUIC stream priority for bulk `FetchBlob` payload responses (Quinn default).
+pub const PEER_STREAM_PRIORITY_BULK: i32 = 0;
 
 /// Returns the dedicated peer `CryptoProvider` using ML-KEM key exchange only
 /// (no 256-bit X25519 / P-256 fallback) over TLS 1.3 cipher suites.
@@ -274,7 +279,10 @@ pub fn build_peer_quic_configs(
     transport_cfg.stream_receive_window(quinn::VarInt::from_u32(PEER_STREAM_RECV_WINDOW_BYTES));
     transport_cfg.receive_window(quinn::VarInt::from_u32(PEER_CONN_RECV_WINDOW_BYTES));
     transport_cfg.send_window(PEER_SEND_WINDOW_BYTES);
-    transport_cfg.send_fairness(false);
+    // Keep send fairness enabled so higher-priority control/ping RPC streams
+    // preempt in-flight bulk FetchBlob transfers instead of stalling behind
+    // multi-MiB packs.
+    transport_cfg.send_fairness(true);
     // Use CUBIC rather than quinn-proto's experimental BBR: quinn-proto calls
     // `Bbr::on_ack` once per packet in an ACK batch with the same `now`, which
     // underestimates bandwidth by ~PEER_ACK_ELICITING_THRESHOLD× when paired
