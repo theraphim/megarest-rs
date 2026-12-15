@@ -39,8 +39,11 @@ pub const PEER_MAX_ACK_DELAY: Duration = Duration::from_millis(10);
 /// CUBIC cwnd cuts on sub-millisecond ECMP/WAN reordering because Quinn
 /// lacks dynamic reordering adaptation and DSACK cwnd undo).
 pub const PEER_PACKET_THRESHOLD: u32 = 32;
-/// Recommended `AckFrequencyConfig::reordering_threshold` (`packet_threshold - 1`).
-pub const PEER_ACK_REORDERING_THRESHOLD: u32 = PEER_PACKET_THRESHOLD - 1;
+/// Disable immediate out-of-order ACKs (`0` per ACK-frequency draft):
+/// `PEER_ACK_ELICITING_THRESHOLD = 9` already ACKs every 10 packets (<1 ms at speed)
+/// and `PEER_MAX_ACK_DELAY = 10ms` bounds idle ACKs, while avoiding ~30-packet
+/// back-to-back immediate ACK storms after burst drops when `reordering_threshold = 31`.
+pub const PEER_ACK_REORDERING_THRESHOLD: u32 = 0;
 pub const PEER_CUBIC_INITIAL_WINDOW_BYTES: u64 = 256 * 1024;
 /// QUIC stream priority for low-latency control, lock, metadata, and ping RPCs
 /// so they preempt bulk `FetchBlob` transfers without head-of-line blocking.
@@ -370,7 +373,7 @@ mod tests {
         );
         const {
             assert!(PEER_PACKET_THRESHOLD >= 3);
-            assert!(PEER_ACK_REORDERING_THRESHOLD == PEER_PACKET_THRESHOLD - 1);
+            assert!(PEER_ACK_REORDERING_THRESHOLD == 0);
         };
     }
 }
