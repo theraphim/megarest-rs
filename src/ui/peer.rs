@@ -77,6 +77,7 @@ pub struct PeerView {
     #[serde(default)]
     pub quic_stats: Option<PeerQuicStats>,
     pub quic_cwnd_human: String,
+    pub quic_rtt_human: String,
     pub last_error: Option<String>,
     pub total_lag_ops: u64,
     pub total_lag_bytes: u64,
@@ -149,6 +150,7 @@ pub fn build_peer_view(state: &AppState, proxy: &ProxyMeta) -> PeerView {
             remote_free_human: "-".to_string(),
             quic_stats: None,
             quic_cwnd_human: "-".to_string(),
+            quic_rtt_human: "-".to_string(),
             last_error: None,
             total_lag_ops: 0,
             total_lag_bytes: 0,
@@ -284,6 +286,10 @@ pub fn build_peer_view(state: &AppState, proxy: &ProxyMeta) -> PeerView {
                 .quic_stats
                 .map(|q| human_bytes(q.cwnd_bytes))
                 .unwrap_or_else(|| "-".to_string()),
+            quic_rtt_human: link
+                .quic_stats
+                .map(|q| format!("{:.1} ms", q.rtt_ms))
+                .unwrap_or_else(|| "-".to_string()),
             last_error: link.last_error,
             total_lag_ops,
             total_lag_bytes,
@@ -323,6 +329,7 @@ pub fn build_peer_view(state: &AppState, proxy: &ProxyMeta) -> PeerView {
             remote_free_human: "-".to_string(),
             quic_stats: None,
             quic_cwnd_human: "-".to_string(),
+            quic_rtt_human: "-".to_string(),
             last_error: None,
             total_lag_ops,
             total_lag_bytes,

@@ -38,7 +38,10 @@
           {% endif %}
         </div>
         <div class="small text-body-secondary mt-1">
-          RTT: <span class="tabular-nums">{{ data.rtt_human }}</span>
+          Ping: <span class="tabular-nums">{{ data.rtt_human }}</span>
+          {% if data.quic_stats.is_some() %}
+          | Path RTT: <span class="tabular-nums">{{ data.quic_rtt_human }}</span>
+          {% endif %}
           {% if data.remote_free_bytes.is_some() %}
           | Peer Free: <span class="tabular-nums">{{ data.remote_free_human }}</span>
           {% endif %}
@@ -48,7 +51,7 @@
           MTU {{ qs.current_mtu }}B | cwnd {{ data.quic_cwnd_human }} | Lost {{ qs.lost_packets }} | Cong {{ qs.congestion_events }}
         </div>
         <div class="small text-body-secondary tabular-nums">
-          UDP TX {{ qs.udp_tx_datagrams }} ({{ qs.udp_tx_ios }} IO) | RX {{ qs.udp_rx_datagrams }} ({{ qs.udp_rx_ios }} IO)
+          UDP TX {{ qs.udp_tx_datagrams }} ({{ qs.udp_tx_ios }} IO) | RX {{ qs.udp_rx_datagrams }} dgrams ({{ qs.udp_rx_ios }} pkts)
         </div>
         {% endif %}
         {% if let Some(err) = data.last_error %}

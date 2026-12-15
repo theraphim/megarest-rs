@@ -932,7 +932,7 @@ fn peer_cli_keygen_init_and_prometheus_metrics() {
         rtt_ms: Some(12.5),
         remote_free_bytes: Some(1024),
         quic_stats: Some(crate::peer::PeerQuicStats {
-            rtt_ms: 12.5,
+            rtt_ms: 8.5,
             cwnd_bytes: 262_144,
             current_mtu: 1452,
             sent_packets: 100,
@@ -960,6 +960,7 @@ fn peer_cli_keygen_init_and_prometheus_metrics() {
         "megarest_peer_needs_rebootstrap 0",
         "megarest_peer_config_version 7",
         "megarest_peer_config_conflict 1",
+        "megarest_peer_quic_rtt_seconds 0.0085",
         "megarest_peer_quic_cwnd_bytes 262144",
         "megarest_peer_quic_mtu_bytes 1452",
         "megarest_peer_quic_lost_packets 2",

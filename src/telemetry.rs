@@ -153,6 +153,10 @@ fn describe_all_metrics() {
         "Whether a concurrent-edit conflict is pending on config.toml or ui-users.toml (1 or 0)"
     );
     metrics::describe_gauge!(
+        "megarest_peer_quic_rtt_seconds",
+        "Active peer QUIC transport path smoothed RTT in seconds"
+    );
+    metrics::describe_gauge!(
         "megarest_peer_quic_cwnd_bytes",
         "Active peer QUIC path congestion window in bytes"
     );
@@ -182,7 +186,7 @@ fn describe_all_metrics() {
     );
     metrics::describe_gauge!(
         "megarest_peer_quic_udp_rx_ios",
-        "Cumulative UDP recvmmsg syscalls on active peer QUIC connection"
+        "Cumulative QUIC packets processed on active peer QUIC connection (Quinn udp_rx.ios)"
     );
     metrics::describe_counter!(
         "megarest_config_store_sync_total",
@@ -587,8 +591,9 @@ pub fn refresh_peer_metrics(status: &crate::peer::PeerLinkStatus) {
             0.0
         },
     );
-    let (cwnd, mtu, lost, cong, tx_d, tx_ios, rx_d, rx_ios) = match status.quic_stats {
+    let (quic_rtt_s, cwnd, mtu, lost, cong, tx_d, tx_ios, rx_d, rx_ios) = match status.quic_stats {
         Some(qs) => (
+            qs.rtt_ms / 1000.0,
             qs.cwnd_bytes as f64,
             qs.current_mtu as f64,
             qs.lost_packets as f64,
@@ -598,8 +603,9 @@ pub fn refresh_peer_metrics(status: &crate::peer::PeerLinkStatus) {
             qs.udp_rx_datagrams as f64,
             qs.udp_rx_ios as f64,
         ),
-        None => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        None => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
     };
+    metrics::gauge!("megarest_peer_quic_rtt_seconds").set(quic_rtt_s);
     metrics::gauge!("megarest_peer_quic_cwnd_bytes").set(cwnd);
     metrics::gauge!("megarest_peer_quic_mtu_bytes").set(mtu);
     metrics::gauge!("megarest_peer_quic_lost_packets").set(lost);
