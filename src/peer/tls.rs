@@ -29,6 +29,13 @@ pub const PEER_CONN_RECV_WINDOW_BYTES: u32 = 64 * 1024 * 1024;
 pub const PEER_SEND_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
 pub const PEER_ACK_ELICITING_THRESHOLD: u32 = 9;
 pub const PEER_MAX_ACK_DELAY: Duration = Duration::from_millis(10);
+/// Reordering tolerance in packet-number space before FACK loss detection
+/// declares a packet lost (Quinn default is 3, which causes spurious 30%
+/// CUBIC cwnd cuts on sub-millisecond ECMP/WAN reordering because Quinn
+/// lacks dynamic reordering adaptation and DSACK cwnd undo).
+pub const PEER_PACKET_THRESHOLD: u32 = 32;
+/// Recommended `AckFrequencyConfig::reordering_threshold` (`packet_threshold - 1`).
+pub const PEER_ACK_REORDERING_THRESHOLD: u32 = PEER_PACKET_THRESHOLD - 1;
 pub const PEER_CUBIC_INITIAL_WINDOW_BYTES: u64 = 256 * 1024;
 /// QUIC stream priority for low-latency control, lock, metadata, and ping RPCs
 /// so they preempt bulk `FetchBlob` transfers without head-of-line blocking.
@@ -290,10 +297,12 @@ pub fn build_peer_quic_configs(
     let mut cubic_cfg = quinn::congestion::CubicConfig::default();
     cubic_cfg.initial_window(PEER_CUBIC_INITIAL_WINDOW_BYTES);
     transport_cfg.congestion_controller_factory(Arc::new(cubic_cfg));
+    transport_cfg.packet_threshold(PEER_PACKET_THRESHOLD);
     let mut ack_cfg = quinn::AckFrequencyConfig::default();
     ack_cfg
         .ack_eliciting_threshold(quinn::VarInt::from_u32(PEER_ACK_ELICITING_THRESHOLD))
-        .max_ack_delay(Some(PEER_MAX_ACK_DELAY));
+        .max_ack_delay(Some(PEER_MAX_ACK_DELAY))
+        .reordering_threshold(quinn::VarInt::from_u32(PEER_ACK_REORDERING_THRESHOLD));
     transport_cfg.ack_frequency_config(Some(ack_cfg));
     let transport_arc = Arc::new(transport_cfg);
 
