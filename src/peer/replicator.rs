@@ -3,7 +3,7 @@
 //! break-glass epoch fencing, and transparent self-healing.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -89,6 +89,91 @@ impl RepoReplicationMetrics {
 #[derive(Debug, Clone, Default)]
 pub struct ReplicationMetricsSnapshot {
     pub repos: Vec<RepoReplicationMetrics>,
+}
+
+/// Snapshot of atomic `FetchBlob` pipeline counters and stage timings (cumulative µs).
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct PeerPipelineStats {
+    pub out_in_flight: u64,
+    pub out_blobs: u64,
+    pub out_bytes: u64,
+    pub out_chunks: u64,
+    pub out_open_index_us: u64,
+    pub out_disk_read_us: u64,
+    pub out_quic_write_us: u64,
+    pub out_finish_us: u64,
+    pub in_in_flight: u64,
+    pub in_blobs: u64,
+    pub in_bytes: u64,
+    pub in_read_chunks: u64,
+    pub in_rpc_header_us: u64,
+    pub in_quic_read_us: u64,
+    pub in_stage_write_us: u64,
+    pub in_commit_us: u64,
+}
+
+#[derive(Default)]
+struct PeerPipelineCounters {
+    out_in_flight: AtomicU64,
+    out_blobs: AtomicU64,
+    out_bytes: AtomicU64,
+    out_chunks: AtomicU64,
+    out_open_index_us: AtomicU64,
+    out_disk_read_us: AtomicU64,
+    out_quic_write_us: AtomicU64,
+    out_finish_us: AtomicU64,
+    in_in_flight: AtomicU64,
+    in_blobs: AtomicU64,
+    in_bytes: AtomicU64,
+    in_read_chunks: AtomicU64,
+    in_rpc_header_us: AtomicU64,
+    in_quic_read_us: AtomicU64,
+    in_stage_write_us: AtomicU64,
+    in_commit_us: AtomicU64,
+}
+
+impl PeerPipelineCounters {
+    fn snapshot(&self) -> PeerPipelineStats {
+        PeerPipelineStats {
+            out_in_flight: self.out_in_flight.load(Ordering::Relaxed),
+            out_blobs: self.out_blobs.load(Ordering::Relaxed),
+            out_bytes: self.out_bytes.load(Ordering::Relaxed),
+            out_chunks: self.out_chunks.load(Ordering::Relaxed),
+            out_open_index_us: self.out_open_index_us.load(Ordering::Relaxed),
+            out_disk_read_us: self.out_disk_read_us.load(Ordering::Relaxed),
+            out_quic_write_us: self.out_quic_write_us.load(Ordering::Relaxed),
+            out_finish_us: self.out_finish_us.load(Ordering::Relaxed),
+            in_in_flight: self.in_in_flight.load(Ordering::Relaxed),
+            in_blobs: self.in_blobs.load(Ordering::Relaxed),
+            in_bytes: self.in_bytes.load(Ordering::Relaxed),
+            in_read_chunks: self.in_read_chunks.load(Ordering::Relaxed),
+            in_rpc_header_us: self.in_rpc_header_us.load(Ordering::Relaxed),
+            in_quic_read_us: self.in_quic_read_us.load(Ordering::Relaxed),
+            in_stage_write_us: self.in_stage_write_us.load(Ordering::Relaxed),
+            in_commit_us: self.in_commit_us.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[inline]
+fn add_us(target: &AtomicU64, d: Duration) {
+    let us = u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+    target.fetch_add(us, Ordering::Relaxed);
+}
+
+struct InFlightGuard<'a>(&'a AtomicU64);
+
+impl<'a> InFlightGuard<'a> {
+    fn enter(counter: &'a AtomicU64) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -247,6 +332,7 @@ pub struct PeerReplicationEngine {
     ack_notify: Arc<Notify>,
     repo_metrics: RwLock<HashMap<ObjectRepo, RepoReplicationMetrics>>,
     active_sync_repos: Arc<AtomicUsize>,
+    pipeline: Arc<PeerPipelineCounters>,
     cancel: CancellationToken,
     tasks: AsyncMutex<Vec<JoinHandle<()>>>,
 }
@@ -289,6 +375,7 @@ impl PeerReplicationEngine {
             ack_notify: Arc::new(Notify::new()),
             repo_metrics: RwLock::new(initial_metrics),
             active_sync_repos: Arc::new(AtomicUsize::new(0)),
+            pipeline: Arc::new(PeerPipelineCounters::default()),
             cancel,
             tasks: AsyncMutex::new(Vec::new()),
         })
@@ -609,6 +696,11 @@ impl PeerReplicationEngine {
             self.repo_metrics.read().values().cloned().collect();
         repos.sort_by(|a, b| a.group.cmp(&b.group).then_with(|| a.repo.cmp(&b.repo)));
         ReplicationMetricsSnapshot { repos }
+    }
+
+    /// Returns a lock-free snapshot of `FetchBlob` pipeline counters and stage timings.
+    pub fn pipeline_stats_snapshot(&self) -> PeerPipelineStats {
+        self.pipeline.snapshot()
     }
 
     /// Enqueues a coalesced outbound `SeqNotify` after a local non-lock write commits.
@@ -1291,11 +1383,12 @@ impl PeerReplicationEngine {
             let rk_c = repo_key.clone();
             let storage_c = Arc::clone(&self.storage);
             let bw_c = Arc::clone(&self.bandwidth);
+            let pipeline_c = Arc::clone(&self.pipeline);
             let cancel_c = self.cancel.clone();
             js.spawn(async move {
                 let _permit = permit;
                 match fetch_and_commit_blob_with_permit(
-                    &pt_c, &storage_c, &bw_c, &cancel_c, &guard_c, &rk_c, id, false,
+                    &pt_c, &storage_c, &bw_c, &pipeline_c, &cancel_c, &guard_c, &rk_c, id, false,
                 )
                 .await?
                 {
@@ -2340,6 +2433,7 @@ impl PeerReplicationEngine {
             &pt,
             &self.storage,
             &self.bandwidth,
+            &self.pipeline,
             &self.cancel,
             &guard,
             repo_key,
@@ -2822,7 +2916,11 @@ impl PeerReplicationEngine {
             group: req.group,
             repo: req.repo,
         };
-        let guard = match self.storage.local().open_repo(&repo_key, pack_target_size).await {
+        let _in_flight = InFlightGuard::enter(&self.pipeline.out_in_flight);
+        let t_open = Instant::now();
+        let guard = self.storage.local().open_repo(&repo_key, pack_target_size).await;
+        add_us(&self.pipeline.out_open_index_us, t_open.elapsed());
+        let guard = match guard {
             Ok(g) => g,
             Err(StorageError::NotFound(m)) => {
                 let _ = send_fetch_err(&mut send, "repo_not_found", m).await;
@@ -2835,6 +2933,7 @@ impl PeerReplicationEngine {
         };
 
         if obj_id.kind == ObjectKind::Config {
+            let t_read = Instant::now();
             let size = match guard.head_blob(&obj_id) {
                 Ok(s) => s,
                 Err(StorageError::NotFound(m)) => {
@@ -2857,9 +2956,11 @@ impl PeerReplicationEngine {
                     return;
                 }
             };
+            add_us(&self.pipeline.out_disk_read_us, t_read.elapsed());
             let sha = sha256_bytes(&bytes);
             let payload_len = bytes.len() as u64;
-            if write_frame_header(
+            let t_write = Instant::now();
+            let wrote_ok = write_frame_header(
                 &mut send,
                 PeerOp::FetchBlob,
                 &FetchBlobResponseHeader {
@@ -2875,17 +2976,31 @@ impl PeerReplicationEngine {
                 && matches!(
                     race_cancel(&self.cancel, send.write_chunk(bytes)).await,
                     Ok(Ok(()))
-                )
-            {
-                telemetry::record_peer_replicated("out", 1, payload_len);
+                );
+            add_us(&self.pipeline.out_quic_write_us, t_write.elapsed());
+            if wrote_ok {
+                self.pipeline.out_chunks.fetch_add(1, Ordering::Relaxed);
+                let t_fin = Instant::now();
+                let fin_ok = send.finish().is_ok();
+                add_us(&self.pipeline.out_finish_us, t_fin.elapsed());
+                if fin_ok {
+                    self.pipeline.out_blobs.fetch_add(1, Ordering::Relaxed);
+                    self.pipeline.out_bytes.fetch_add(payload_len, Ordering::Relaxed);
+                    telemetry::record_peer_replicated("out", 1, payload_len);
+                } else {
+                    let _ = send.reset(1u32.into());
+                }
             } else {
                 let _ = send.reset(1u32.into());
+                let _ = send.finish();
             }
-            let _ = send.finish();
             return;
         }
 
-        let (payload_len, first_chunk, rx_opt) = match guard.stream_blob_uncached(&obj_id).await {
+        let t_read = Instant::now();
+        let stream_res = guard.stream_blob_uncached(&obj_id).await;
+        add_us(&self.pipeline.out_disk_read_us, t_read.elapsed());
+        let (payload_len, first_chunk, rx_opt) = match stream_res {
             Ok(v) => v,
             Err(StorageError::NotFound(m)) => {
                 let _ = send_fetch_err(&mut send, "not_found", m).await;
@@ -2897,7 +3012,8 @@ impl PeerReplicationEngine {
             }
         };
 
-        if write_frame_header(
+        let t_write_hdr = Instant::now();
+        let hdr_res = write_frame_header(
             &mut send,
             PeerOp::FetchBlob,
             &FetchBlobResponseHeader {
@@ -2908,9 +3024,9 @@ impl PeerReplicationEngine {
                 sha256_hex: obj_id.id.map(hex::encode),
             },
         )
-        .await
-        .is_err()
-        {
+        .await;
+        add_us(&self.pipeline.out_quic_write_us, t_write_hdr.elapsed());
+        if hdr_res.is_err() {
             return;
         }
 
@@ -2923,10 +3039,12 @@ impl PeerReplicationEngine {
                 let _ = send.reset(1u32.into());
                 return;
             }
-            if !matches!(
-                race_cancel(&self.cancel, send.write_chunk(first_chunk)).await,
-                Ok(Ok(()))
-            ) {
+            let t_w = Instant::now();
+            let write_res = race_cancel(&self.cancel, send.write_chunk(first_chunk)).await;
+            add_us(&self.pipeline.out_quic_write_us, t_w.elapsed());
+            if matches!(write_res, Ok(Ok(()))) {
+                self.pipeline.out_chunks.fetch_add(1, Ordering::Relaxed);
+            } else {
                 let _ = send.reset(1u32.into());
                 return;
             }
@@ -2934,6 +3052,7 @@ impl PeerReplicationEngine {
 
         if let Some(mut rx) = rx_opt {
             loop {
+                let t_rx = Instant::now();
                 let chunk_opt = tokio::select! {
                     biased;
                     _ = self.cancel.cancelled() => {
@@ -2942,6 +3061,7 @@ impl PeerReplicationEngine {
                     }
                     res = rx.recv() => res,
                 };
+                add_us(&self.pipeline.out_disk_read_us, t_rx.elapsed());
                 let Some(chunk_res) = chunk_opt else {
                     break;
                 };
@@ -2957,17 +3077,24 @@ impl PeerReplicationEngine {
                     let _ = send.reset(1u32.into());
                     return;
                 }
-                if !matches!(
-                    race_cancel(&self.cancel, send.write_chunk(chunk)).await,
-                    Ok(Ok(()))
-                ) {
+                let t_w = Instant::now();
+                let write_res = race_cancel(&self.cancel, send.write_chunk(chunk)).await;
+                add_us(&self.pipeline.out_quic_write_us, t_w.elapsed());
+                if matches!(write_res, Ok(Ok(()))) {
+                    self.pipeline.out_chunks.fetch_add(1, Ordering::Relaxed);
+                } else {
                     let _ = send.reset(1u32.into());
                     return;
                 }
             }
         }
 
-        if send.finish().is_ok() {
+        let t_fin = Instant::now();
+        let fin_ok = send.finish().is_ok();
+        add_us(&self.pipeline.out_finish_us, t_fin.elapsed());
+        if fin_ok {
+            self.pipeline.out_blobs.fetch_add(1, Ordering::Relaxed);
+            self.pipeline.out_bytes.fetch_add(payload_len, Ordering::Relaxed);
             telemetry::record_peer_replicated("out", 1, payload_len);
         } else {
             let _ = send.reset(1u32.into());
@@ -4026,6 +4153,7 @@ async fn fetch_and_commit_blob_with_permit(
     pt: &Arc<PeerTransport>,
     storage: &Arc<StorageManager>,
     bandwidth: &Arc<TokenBucket>,
+    pipeline: &Arc<PeerPipelineCounters>,
     cancel: &CancellationToken,
     guard: &Arc<RepoGuard>,
     repo_key: &ObjectRepo,
@@ -4039,6 +4167,8 @@ async fn fetch_and_commit_blob_with_permit(
         return Ok(FetchOutcome::AlreadyPresent);
     }
 
+    let _in_flight = InFlightGuard::enter(&pipeline.in_in_flight);
+    let t_hdr = Instant::now();
     let (mut send, mut recv) = race_cancel(cancel, pt.open_bi()).await??;
     let req = FetchBlobRequest {
         group: repo_key.group.clone(),
@@ -4051,6 +4181,7 @@ async fn fetch_and_commit_blob_with_permit(
 
     let resp: FetchBlobResponseHeader =
         race_cancel(cancel, read_typed_frame(&mut recv, PeerOp::FetchBlob)).await??;
+    add_us(&pipeline.in_rpc_header_us, t_hdr.elapsed());
     if !resp.ok {
         if resp.code.as_deref() == Some("not_found") && !replace_corrupt {
             return Ok(FetchOutcome::NotFoundOnPeer);
@@ -4103,7 +4234,10 @@ async fn fetch_and_commit_blob_with_permit(
             let want = usize::try_from(resp.payload_len - copied)
                 .unwrap_or(STREAM_CHUNK_BYTES)
                 .min(STREAM_CHUNK_BYTES);
-            let chunk = match race_cancel(cancel, recv.read_chunk(want, true)).await? {
+            let t_read = Instant::now();
+            let read_res = race_cancel(cancel, recv.read_chunk(want, true)).await?;
+            add_us(&pipeline.in_quic_read_us, t_read.elapsed());
+            let chunk = match read_res {
                 Ok(Some(c)) => c,
                 Ok(None) => {
                     return Err(PeerError::Wire(WireError::PayloadLengthMismatch {
@@ -4113,15 +4247,21 @@ async fn fetch_and_commit_blob_with_permit(
                 }
                 Err(e) => return Err(PeerError::Wire(WireError::Io(std::io::Error::other(e)))),
             };
+            pipeline.in_read_chunks.fetch_add(1, Ordering::Relaxed);
             let n = chunk.bytes.len() as u64;
             if !bandwidth.acquire(n, cancel).await {
                 return Err(PeerError::NotConnected);
             }
+            let t_stage = Instant::now();
             hasher.update(&chunk.bytes);
             mem.extend_from_slice(&chunk.bytes);
+            add_us(&pipeline.in_stage_write_us, t_stage.elapsed());
             copied += n;
         }
-        match race_cancel(cancel, recv.read_chunk(1, true)).await? {
+        let t_eof = Instant::now();
+        let eof_res = race_cancel(cancel, recv.read_chunk(1, true)).await?;
+        add_us(&pipeline.in_quic_read_us, t_eof.elapsed());
+        match eof_res {
             Ok(None) => {}
             Ok(Some(_)) => {
                 return Err(PeerError::Wire(WireError::PayloadLengthMismatch {
@@ -4131,17 +4271,23 @@ async fn fetch_and_commit_blob_with_permit(
             }
             Err(e) => return Err(PeerError::Wire(WireError::Io(std::io::Error::other(e)))),
         }
+        let t_fin = Instant::now();
         let digest = hasher.finalize();
+        add_us(&pipeline.in_stage_write_us, t_fin.elapsed());
         if digest != expected_sha {
             return Err(PeerError::Wire(WireError::ChecksumMismatch));
         }
 
+        let t_commit = Instant::now();
         let commit_res = if replace_corrupt {
             guard.heal_blob_bytes(obj_id, &mem).await
         } else {
             guard.put_replicated_blob_bytes(obj_id, &mem).await
         };
+        add_us(&pipeline.in_commit_us, t_commit.elapsed());
         commit_res.map_err(|e| PeerError::Handshake(e.to_string()))?;
+        pipeline.in_blobs.fetch_add(1, Ordering::Relaxed);
+        pipeline.in_bytes.fetch_add(resp.payload_len, Ordering::Relaxed);
         telemetry::record_peer_replicated("in", 1, resp.payload_len);
         storage.note_local_bytes_written(resp.payload_len);
         return Ok(FetchOutcome::Written(resp.payload_len));
@@ -4154,7 +4300,10 @@ async fn fetch_and_commit_blob_with_permit(
         let want = usize::try_from(expected_len - copied)
             .unwrap_or(STREAM_CHUNK_BYTES)
             .min(STREAM_CHUNK_BYTES);
-        let chunk = match race_cancel(cancel, recv.read_chunk(want, true)).await? {
+        let t_read = Instant::now();
+        let read_res = race_cancel(cancel, recv.read_chunk(want, true)).await?;
+        add_us(&pipeline.in_quic_read_us, t_read.elapsed());
+        let chunk = match read_res {
             Ok(Some(c)) => c,
             Ok(None) => {
                 return Err(PeerError::Wire(WireError::PayloadLengthMismatch {
@@ -4164,18 +4313,22 @@ async fn fetch_and_commit_blob_with_permit(
             }
             Err(e) => return Err(PeerError::Wire(WireError::Io(std::io::Error::other(e)))),
         };
+        pipeline.in_read_chunks.fetch_add(1, Ordering::Relaxed);
         let n = chunk.bytes.len() as u64;
         if !bandwidth.acquire(n, cancel).await {
             return Err(PeerError::NotConnected);
         }
-        stager
-            .write_chunk(&chunk.bytes)
-            .await
-            .map_err(|e| PeerError::Handshake(e.to_string()))?;
+        let t_stage = Instant::now();
+        let stage_res = stager.write_chunk(&chunk.bytes).await;
+        add_us(&pipeline.in_stage_write_us, t_stage.elapsed());
+        stage_res.map_err(|e| PeerError::Handshake(e.to_string()))?;
         copied += n;
     }
 
-    match race_cancel(cancel, recv.read_chunk(1, true)).await? {
+    let t_eof = Instant::now();
+    let eof_res = race_cancel(cancel, recv.read_chunk(1, true)).await?;
+    add_us(&pipeline.in_quic_read_us, t_eof.elapsed());
+    match eof_res {
         Ok(None) => {}
         Ok(Some(_)) => {
             return Err(PeerError::Wire(WireError::PayloadLengthMismatch {
@@ -4186,19 +4339,23 @@ async fn fetch_and_commit_blob_with_permit(
         Err(e) => return Err(PeerError::Wire(WireError::Io(std::io::Error::other(e)))),
     }
 
-    let staged = stager
-        .finish()
-        .await
-        .map_err(|e| PeerError::Handshake(e.to_string()))?;
+    let t_fin = Instant::now();
+    let finish_res = stager.finish().await;
+    add_us(&pipeline.in_stage_write_us, t_fin.elapsed());
+    let staged = finish_res.map_err(|e| PeerError::Handshake(e.to_string()))?;
     if staged.sha256() != expected_sha {
         return Err(PeerError::Wire(WireError::ChecksumMismatch));
     }
 
-    match guard
+    let t_commit = Instant::now();
+    let commit_res = guard
         .commit_staged_replicated_blob(obj_id, Some(expected_len), staged, replace_corrupt)
-        .await
-    {
+        .await;
+    add_us(&pipeline.in_commit_us, t_commit.elapsed());
+    match commit_res {
         Ok(()) => {
+            pipeline.in_blobs.fetch_add(1, Ordering::Relaxed);
+            pipeline.in_bytes.fetch_add(expected_len, Ordering::Relaxed);
             telemetry::record_peer_replicated("in", 1, expected_len);
             storage.note_local_bytes_written(expected_len);
             Ok(FetchOutcome::Written(expected_len))
@@ -6164,6 +6321,18 @@ can_delete_repo = true
         let final_verify = gb.verify(CancellationToken::new(), None).await.unwrap();
         assert!(final_verify.corrupt_items.is_empty(), "{:?}", final_verify.corrupt_items);
         drop(gb);
+
+        // Verify pipeline stage telemetry captured both outbound (node_a) and inbound (node_b).
+        let pipe_a = node_a.repl.pipeline_stats_snapshot();
+        assert_eq!(pipe_a.out_in_flight, 0);
+        assert!(pipe_a.out_blobs >= 3, "expected out_blobs >= 3, got {pipe_a:?}");
+        assert!(pipe_a.out_bytes > 0);
+        assert!(pipe_a.out_chunks >= 3);
+        let pipe_b = node_b.repl.pipeline_stats_snapshot();
+        assert_eq!(pipe_b.in_in_flight, 0);
+        assert!(pipe_b.in_blobs >= 3, "expected in_blobs >= 3, got {pipe_b:?}");
+        assert!(pipe_b.in_bytes > 0);
+        assert!(pipe_b.in_read_chunks >= 3);
 
         // `/metrics` smoke check across all 6 Phase 9 metrics.
         telemetry::refresh_replication_metrics(&node_b.repl.metrics_snapshot());

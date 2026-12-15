@@ -10,8 +10,8 @@ pub use cert::{
     GeneratedPeerCert, PeerKeyAlg, generate_self_signed_peer_cert, write_peer_cert_files,
 };
 pub use replicator::{
-    PeerReplicationEngine, ReconcileReport, ReplicationMetricsSnapshot, RepoReplicationMetrics,
-    SyncOpError, VerifyHealReport,
+    PeerPipelineStats, PeerReplicationEngine, ReconcileReport, ReplicationMetricsSnapshot,
+    RepoReplicationMetrics, SyncOpError, VerifyHealReport,
 };
 pub use tls::{PEER_ALPN, PEER_SNI, build_peer_quic_configs, peer_pqc_crypto_provider};
 pub use transport::{
