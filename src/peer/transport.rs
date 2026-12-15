@@ -83,32 +83,220 @@ pub struct PeerTargetMeta {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
 pub struct PeerQuicStats {
     pub rtt_ms: f64,
+    #[serde(default)]
+    pub min_rtt_ms: f64,
     pub cwnd_bytes: u64,
     pub current_mtu: u16,
     pub sent_packets: u64,
     pub lost_packets: u64,
+    #[serde(default)]
+    pub lost_bytes: u64,
     pub congestion_events: u64,
+    #[serde(default)]
+    pub black_holes_detected: u64,
     pub udp_tx_datagrams: u64,
     pub udp_tx_ios: u64,
+    #[serde(default)]
+    pub udp_tx_bytes: u64,
     pub udp_rx_datagrams: u64,
     pub udp_rx_ios: u64,
+    #[serde(default)]
+    pub udp_rx_bytes: u64,
+    #[serde(default)]
+    pub tx_stream_frames: u64,
+    #[serde(default)]
+    pub rx_stream_frames: u64,
+    #[serde(default)]
+    pub tx_acks: u64,
+    #[serde(default)]
+    pub rx_acks: u64,
+    #[serde(default)]
+    pub tx_data_blocked: u64,
+    #[serde(default)]
+    pub rx_data_blocked: u64,
+    #[serde(default)]
+    pub tx_stream_data_blocked: u64,
+    #[serde(default)]
+    pub rx_stream_data_blocked: u64,
+    #[serde(default)]
+    pub tx_max_data: u64,
+    #[serde(default)]
+    pub rx_max_data: u64,
+    #[serde(default)]
+    pub tx_max_stream_data: u64,
+    #[serde(default)]
+    pub rx_max_stream_data: u64,
+    #[serde(default)]
+    pub tx_reset_stream: u64,
+    #[serde(default)]
+    pub rx_reset_stream: u64,
 }
 
 impl PeerQuicStats {
     pub fn from_quinn(s: &quinn::ConnectionStats) -> Self {
         Self {
             rtt_ms: s.path.rtt.as_secs_f64() * 1000.0,
+            min_rtt_ms: s.path.min_rtt.as_secs_f64() * 1000.0,
             cwnd_bytes: s.path.cwnd,
             current_mtu: s.path.current_mtu,
             sent_packets: s.path.sent_packets,
             lost_packets: s.path.lost_packets,
+            lost_bytes: s.path.lost_bytes,
             congestion_events: s.path.congestion_events,
+            black_holes_detected: s.path.black_holes_detected,
             udp_tx_datagrams: s.udp_tx.datagrams,
             udp_tx_ios: s.udp_tx.ios,
+            udp_tx_bytes: s.udp_tx.bytes,
             udp_rx_datagrams: s.udp_rx.datagrams,
             udp_rx_ios: s.udp_rx.ios,
+            udp_rx_bytes: s.udp_rx.bytes,
+            tx_stream_frames: s.frame_tx.stream,
+            rx_stream_frames: s.frame_rx.stream,
+            tx_acks: s.frame_tx.acks,
+            rx_acks: s.frame_rx.acks,
+            tx_data_blocked: s.frame_tx.data_blocked,
+            rx_data_blocked: s.frame_rx.data_blocked,
+            tx_stream_data_blocked: s.frame_tx.stream_data_blocked,
+            rx_stream_data_blocked: s.frame_rx.stream_data_blocked,
+            tx_max_data: s.frame_tx.max_data,
+            rx_max_data: s.frame_rx.max_data,
+            tx_max_stream_data: s.frame_tx.max_stream_data,
+            rx_max_stream_data: s.frame_rx.max_stream_data,
+            tx_reset_stream: s.frame_tx.reset_stream,
+            rx_reset_stream: s.frame_rx.reset_stream,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+pub struct PeerQuicRates {
+    pub window_secs: f64,
+    pub tx_bytes_per_sec: f64,
+    pub rx_bytes_per_sec: f64,
+    pub tx_dgrams_per_sec: f64,
+    pub rx_dgrams_per_sec: f64,
+    pub loss_pct: f64,
+    pub congestion_events_per_min: f64,
+    pub tx_dgrams_per_io: f64,
+    pub rx_dgrams_per_tx_ack: f64,
+}
+
+impl PeerQuicRates {
+    pub fn from_delta(prev: &PeerQuicStats, cur: &PeerQuicStats, window_secs: f64) -> Option<Self> {
+        if !window_secs.is_finite() || window_secs <= 0.0 {
+            return None;
+        }
+        let tx_bytes = cur.udp_tx_bytes.saturating_sub(prev.udp_tx_bytes);
+        let rx_bytes = cur.udp_rx_bytes.saturating_sub(prev.udp_rx_bytes);
+        let tx_dgrams = cur.udp_tx_datagrams.saturating_sub(prev.udp_tx_datagrams);
+        let rx_dgrams = cur.udp_rx_datagrams.saturating_sub(prev.udp_rx_datagrams);
+        let tx_ios = cur.udp_tx_ios.saturating_sub(prev.udp_tx_ios);
+        let sent_pkts = cur.sent_packets.saturating_sub(prev.sent_packets);
+        let lost_pkts = cur.lost_packets.saturating_sub(prev.lost_packets);
+        let cong = cur.congestion_events.saturating_sub(prev.congestion_events);
+        let tx_acks = cur.tx_acks.saturating_sub(prev.tx_acks);
+
+        Some(Self {
+            window_secs,
+            tx_bytes_per_sec: tx_bytes as f64 / window_secs,
+            rx_bytes_per_sec: rx_bytes as f64 / window_secs,
+            tx_dgrams_per_sec: tx_dgrams as f64 / window_secs,
+            rx_dgrams_per_sec: rx_dgrams as f64 / window_secs,
+            loss_pct: if sent_pkts > 0 {
+                (lost_pkts as f64 / sent_pkts as f64) * 100.0
+            } else {
+                0.0
+            },
+            congestion_events_per_min: (cong as f64 / window_secs) * 60.0,
+            tx_dgrams_per_io: if tx_ios > 0 {
+                tx_dgrams as f64 / tx_ios as f64
+            } else {
+                0.0
+            },
+            rx_dgrams_per_tx_ack: if tx_acks > 0 {
+                rx_dgrams as f64 / tx_acks as f64
+            } else {
+                0.0
+            },
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerSocketStats {
+    pub rcvbuf_bytes: u64,
+    pub sndbuf_bytes: u64,
+    pub rmem_alloc_bytes: u64,
+    pub wmem_alloc_bytes: u64,
+    pub drops: u64,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn read_udp_socket_stats(udp: &UdpSocket) -> PeerSocketStats {
+    use std::os::fd::AsRawFd;
+    const SO_MEMINFO_OPT: libc::c_int = 55;
+    const SK_MEMINFO_RMEM_ALLOC: usize = 0;
+    const SK_MEMINFO_RCVBUF: usize = 1;
+    const SK_MEMINFO_WMEM_ALLOC: usize = 2;
+    const SK_MEMINFO_SNDBUF: usize = 3;
+    const SK_MEMINFO_DROPS: usize = 8;
+    const SK_MEMINFO_LEN: usize = 9;
+
+    let mut info = [0u32; SK_MEMINFO_LEN];
+    let mut len = std::mem::size_of_val(&info) as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            udp.as_raw_fd(),
+            libc::SOL_SOCKET,
+            SO_MEMINFO_OPT,
+            info.as_mut_ptr().cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    if rc == 0 && (len as usize) >= std::mem::size_of::<[u32; SK_MEMINFO_LEN]>() {
+        return PeerSocketStats {
+            rcvbuf_bytes: u64::from(info[SK_MEMINFO_RCVBUF]),
+            sndbuf_bytes: u64::from(info[SK_MEMINFO_SNDBUF]),
+            rmem_alloc_bytes: u64::from(info[SK_MEMINFO_RMEM_ALLOC]),
+            wmem_alloc_bytes: u64::from(info[SK_MEMINFO_WMEM_ALLOC]),
+            drops: u64::from(info[SK_MEMINFO_DROPS]),
+        };
+    }
+
+    let sock = socket2::SockRef::from(udp);
+    PeerSocketStats {
+        rcvbuf_bytes: sock.recv_buffer_size().unwrap_or(0) as u64,
+        sndbuf_bytes: sock.send_buffer_size().unwrap_or(0) as u64,
+        rmem_alloc_bytes: 0,
+        wmem_alloc_bytes: 0,
+        drops: 0,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn read_udp_socket_stats(udp: &UdpSocket) -> PeerSocketStats {
+    let sock = socket2::SockRef::from(udp);
+    PeerSocketStats {
+        rcvbuf_bytes: sock.recv_buffer_size().unwrap_or(0) as u64,
+        sndbuf_bytes: sock.send_buffer_size().unwrap_or(0) as u64,
+        rmem_alloc_bytes: 0,
+        wmem_alloc_bytes: 0,
+        drops: 0,
+    }
+}
+
+fn aggregate_socket_stats(sockets: &[UdpSocket]) -> Option<PeerSocketStats> {
+    let first = sockets.first()?;
+    let mut agg = read_udp_socket_stats(first);
+    for udp in &sockets[1..] {
+        let s = read_udp_socket_stats(udp);
+        agg.rcvbuf_bytes = agg.rcvbuf_bytes.min(s.rcvbuf_bytes);
+        agg.sndbuf_bytes = agg.sndbuf_bytes.min(s.sndbuf_bytes);
+        agg.rmem_alloc_bytes = agg.rmem_alloc_bytes.saturating_add(s.rmem_alloc_bytes);
+        agg.wmem_alloc_bytes = agg.wmem_alloc_bytes.saturating_add(s.wmem_alloc_bytes);
+        agg.drops = agg.drops.saturating_add(s.drops);
+    }
+    Some(agg)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -131,6 +319,10 @@ pub struct PeerLinkStatus {
     pub remote_free_bytes: Option<u64>,
     #[serde(default)]
     pub quic_stats: Option<PeerQuicStats>,
+    #[serde(default)]
+    pub quic_rates: Option<PeerQuicRates>,
+    #[serde(default)]
+    pub socket_stats: Option<PeerSocketStats>,
     pub last_error: Option<String>,
     pub config_version: u64,
     pub config_conflict: bool,
@@ -202,15 +394,24 @@ struct ActiveConn {
     accept_task: JoinHandle<()>,
 }
 
+struct QuicRateTracker {
+    conn_id: u64,
+    prev_at: Instant,
+    prev: PeerQuicStats,
+    last_rates: Option<PeerQuicRates>,
+}
+
 pub struct PeerTransport {
     peer_cfg: PeerConfig,
     peer_state: Arc<PeerStateStore>,
     primary_endpoint: quinn::Endpoint,
     client_cfg: quinn::ClientConfig,
     all_endpoints: RwLock<Vec<quinn::Endpoint>>,
+    socket_probes: RwLock<Vec<UdpSocket>>,
     local_addrs: Vec<SocketAddr>,
     status: RwLock<PeerLinkStatus>,
     active_conn: Mutex<Option<ActiveConn>>,
+    quic_rate_tracker: parking_lot::Mutex<Option<QuicRateTracker>>,
     next_conn_id: AtomicU64,
     next_nonce: AtomicU64,
     conn_event_gen: AtomicU64,
@@ -255,10 +456,14 @@ impl PeerTransport {
         let mut server_endpoints = Vec::new();
         let mut local_addrs = Vec::new();
 
+        let mut sockets_for_probe = Vec::new();
         for udp in peer_udp_sockets {
             udp.set_nonblocking(true)
                 .map_err(|e| format!("peer UDP nonblocking: {e}"))?;
             tune_peer_udp_socket(&udp);
+            if let Ok(cloned) = udp.try_clone() {
+                sockets_for_probe.push(cloned);
+            }
             let ep = quinn::Endpoint::new(
                 quinn::EndpointConfig::default(),
                 Some(server_cfg.clone()),
@@ -291,6 +496,9 @@ impl PeerTransport {
             udp.set_nonblocking(true)
                 .map_err(|e| format!("nonblocking dial-only peer UDP: {e}"))?;
             tune_peer_udp_socket(&udp);
+            if let Ok(cloned) = udp.try_clone() {
+                sockets_for_probe.push(cloned);
+            }
             let mut ep = quinn::Endpoint::new(
                 quinn::EndpointConfig::default(),
                 None,
@@ -335,6 +543,8 @@ impl PeerTransport {
             rtt_ms: None,
             remote_free_bytes: None,
             quic_stats: None,
+            quic_rates: None,
+            socket_stats: aggregate_socket_stats(&sockets_for_probe),
             last_error: None,
             config_version: meta.config_version,
             config_conflict: meta.config_conflict,
@@ -351,9 +561,11 @@ impl PeerTransport {
             primary_endpoint,
             client_cfg,
             all_endpoints: RwLock::new(all_endpoints),
+            socket_probes: RwLock::new(sockets_for_probe),
             local_addrs,
             status: RwLock::new(initial_status),
             active_conn: Mutex::new(None),
+            quic_rate_tracker: parking_lot::Mutex::new(None),
             next_conn_id: AtomicU64::new(1),
             next_nonce: AtomicU64::new(1),
             conn_event_gen: AtomicU64::new(0),
@@ -386,6 +598,33 @@ impl PeerTransport {
         &self.local_addrs
     }
 
+    fn sample_quic_stats(&self, conn_id: u64, cur: PeerQuicStats) -> Option<PeerQuicRates> {
+        const MIN_SAMPLE_WINDOW: Duration = Duration::from_secs(2);
+        let now = Instant::now();
+        let mut tracker = self.quic_rate_tracker.lock();
+        match tracker.as_mut() {
+            Some(t) if t.conn_id == conn_id => {
+                let elapsed = now.saturating_duration_since(t.prev_at);
+                if elapsed >= MIN_SAMPLE_WINDOW {
+                    let rates = PeerQuicRates::from_delta(&t.prev, &cur, elapsed.as_secs_f64());
+                    t.prev_at = now;
+                    t.prev = cur;
+                    t.last_rates = rates;
+                }
+                t.last_rates
+            }
+            _ => {
+                *tracker = Some(QuicRateTracker {
+                    conn_id,
+                    prev_at: now,
+                    prev: cur,
+                    last_rates: None,
+                });
+                None
+            }
+        }
+    }
+
     pub fn status(&self) -> PeerLinkStatus {
         let meta = self.peer_state.meta();
         let mut st = self.status.read().clone();
@@ -395,11 +634,14 @@ impl PeerTransport {
         st.config_conflict = meta.config_conflict;
         st.ui_users_version = meta.ui_users_version;
         st.ui_users_conflict = meta.ui_users_conflict;
+        st.socket_stats = aggregate_socket_stats(&self.socket_probes.read());
         if st.state == PeerConnectionState::Connected
             && let Ok(guard) = self.active_conn.try_lock()
             && let Some(active) = guard.as_ref()
         {
-            st.quic_stats = Some(PeerQuicStats::from_quinn(&active.conn.stats()));
+            let qs = PeerQuicStats::from_quinn(&active.conn.stats());
+            st.quic_rates = self.sample_quic_stats(active.id, qs);
+            st.quic_stats = Some(qs);
         }
         st
     }
@@ -470,6 +712,7 @@ impl PeerTransport {
             st.peer_config_meta = None;
             st.peer_ui_users_meta = None;
             st.quic_stats = None;
+            st.quic_rates = None;
             st.last_error = Some("local cluster epoch bumped".to_string());
         }
         let conn_gen = self.conn_event_gen.load(Ordering::Relaxed);
@@ -498,6 +741,7 @@ impl PeerTransport {
             st.peer_config_meta = None;
             st.peer_ui_users_meta = None;
             st.quic_stats = None;
+            st.quic_rates = None;
             st.last_error = None;
         }
         let conn_gen = self.conn_event_gen.load(Ordering::Relaxed);
@@ -570,18 +814,25 @@ impl PeerTransport {
 
         let resp: PingResponse = read_typed_frame(&mut recv, PeerOp::Ping).await?;
         let rtt_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let quic_stats = self
+        let sampled = self
             .active_conn
             .try_lock()
             .ok()
-            .and_then(|guard| guard.as_ref().map(|a| PeerQuicStats::from_quinn(&a.conn.stats())));
+            .and_then(|guard| {
+                guard.as_ref().map(|a| {
+                    let qs = PeerQuicStats::from_quinn(&a.conn.stats());
+                    let rates = self.sample_quic_stats(a.id, qs);
+                    (qs, rates)
+                })
+            });
         {
             let mut st = self.status.write();
             st.rtt_ms = Some(rtt_ms);
             st.last_ping_unix = Some(unix_now_secs());
             st.remote_free_bytes = Some(resp.free_bytes);
-            if let Some(qs) = quic_stats {
+            if let Some((qs, rates)) = sampled {
                 st.quic_stats = Some(qs);
+                st.quic_rates = rates;
             }
         }
         Ok(resp)
@@ -605,6 +856,7 @@ impl PeerTransport {
         for ep in endpoints {
             ep.close(0u32.into(), b"shutdown");
         }
+        drop(std::mem::take(&mut *self.socket_probes.write()));
         let handles = {
             let mut guard = self.tasks.lock().await;
             std::mem::take(&mut *guard)
@@ -613,10 +865,12 @@ impl PeerTransport {
             let _ = h.await;
         }
         let mut st = self.status.write();
+        st.socket_stats = None;
         if st.state == PeerConnectionState::Connected {
             st.state = PeerConnectionState::Disconnected;
             st.remote_addr = None;
             st.quic_stats = None;
+            st.quic_rates = None;
         }
     }
 
@@ -1088,6 +1342,7 @@ impl PeerTransport {
                 st.peer_config_meta = None;
                 st.peer_ui_users_meta = None;
                 st.quic_stats = None;
+                st.quic_rates = None;
             }
             let conn_gen = self.conn_event_gen.load(Ordering::Relaxed);
             let _ = self
@@ -1640,5 +1895,60 @@ mod tests {
 
         dialer.transport.shutdown().await;
         listener.shutdown().await;
+    }
+
+    #[test]
+    fn read_udp_socket_stats_returns_nonzero_buffers() {
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let st = read_udp_socket_stats(&udp);
+        assert!(st.rcvbuf_bytes > 0);
+        assert!(st.sndbuf_bytes > 0);
+        assert_eq!(st.drops, 0);
+    }
+
+    #[test]
+    fn peer_quic_rates_from_delta_computes_rates_and_guards_zero_denominators() {
+        let prev = PeerQuicStats {
+            sent_packets: 100,
+            lost_packets: 2,
+            congestion_events: 1,
+            udp_tx_datagrams: 100,
+            udp_tx_ios: 20,
+            udp_tx_bytes: 100_000,
+            udp_rx_datagrams: 200,
+            udp_rx_bytes: 200_000,
+            tx_acks: 10,
+            ..Default::default()
+        };
+        let cur = PeerQuicStats {
+            sent_packets: 600,
+            lost_packets: 7,
+            congestion_events: 3,
+            udp_tx_datagrams: 600,
+            udp_tx_ios: 120,
+            udp_tx_bytes: 600_000,
+            udp_rx_datagrams: 450,
+            udp_rx_bytes: 450_000,
+            tx_acks: 35,
+            ..Default::default()
+        };
+
+        assert!(PeerQuicRates::from_delta(&prev, &cur, 0.0).is_none());
+        assert!(PeerQuicRates::from_delta(&prev, &cur, f64::NAN).is_none());
+
+        let r = PeerQuicRates::from_delta(&prev, &cur, 5.0).unwrap();
+        assert!((r.tx_bytes_per_sec - 100_000.0).abs() < 1e-6);
+        assert!((r.rx_bytes_per_sec - 50_000.0).abs() < 1e-6);
+        assert!((r.tx_dgrams_per_sec - 100.0).abs() < 1e-6);
+        assert!((r.rx_dgrams_per_sec - 50.0).abs() < 1e-6);
+        assert!((r.loss_pct - 1.0).abs() < 1e-6);
+        assert!((r.congestion_events_per_min - 24.0).abs() < 1e-6);
+        assert!((r.tx_dgrams_per_io - 5.0).abs() < 1e-6);
+        assert!((r.rx_dgrams_per_tx_ack - 10.0).abs() < 1e-6);
+
+        let zero = PeerQuicRates::from_delta(&cur, &cur, 5.0).unwrap();
+        assert_eq!(zero.loss_pct, 0.0);
+        assert_eq!(zero.tx_dgrams_per_io, 0.0);
+        assert_eq!(zero.rx_dgrams_per_tx_ack, 0.0);
     }
 }

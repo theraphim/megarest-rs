@@ -942,7 +942,10 @@ fn peer_cli_keygen_init_and_prometheus_metrics() {
             udp_tx_ios: 12,
             udp_rx_datagrams: 90,
             udp_rx_ios: 30,
+            ..Default::default()
         }),
+        quic_rates: None,
+        socket_stats: None,
         last_error: None,
         config_version: 7,
         config_conflict: true,
