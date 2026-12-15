@@ -6,9 +6,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Registry};
@@ -31,6 +33,10 @@ struct DeltaTracker {
     fd_hits: AtomicU64,
     fd_misses: AtomicU64,
     fd_evictions: AtomicU64,
+    proc_nvcsw: AtomicU64,
+    proc_nivcsw: AtomicU64,
+    peer_fetch_out_chunks: AtomicU64,
+    peer_fetch_in_chunks: AtomicU64,
     s3_ops: Mutex<HashMap<(String, &'static str, &'static str), u64>>,
 }
 
@@ -38,6 +44,119 @@ static DELTAS: OnceLock<DeltaTracker> = OnceLock::new();
 
 fn deltas() -> &'static DeltaTracker {
     DELTAS.get_or_init(DeltaTracker::default)
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+pub struct ProcessResourceStats {
+    pub cpu_user_secs: f64,
+    pub cpu_sys_secs: f64,
+    pub cpu_user_pct: f64,
+    pub cpu_sys_pct: f64,
+    pub voluntary_ctx_switches: u64,
+    pub involuntary_ctx_switches: u64,
+    pub rss_bytes: u64,
+}
+
+struct ProcCpuTracker {
+    prev_at: Instant,
+    prev_user_secs: f64,
+    prev_sys_secs: f64,
+    last_user_pct: f64,
+    last_sys_pct: f64,
+}
+
+static PROC_CPU_TRACKER: OnceLock<Mutex<Option<ProcCpuTracker>>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn read_linux_rss_bytes() -> u64 {
+    let Ok(statm) = std::fs::read_to_string("/proc/self/statm") else {
+        return 0;
+    };
+    let Some(pages) = statm.split_whitespace().nth(1).and_then(|s| s.parse::<u64>().ok()) else {
+        return 0;
+    };
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page_size > 0 {
+        pages.saturating_mul(page_size as u64)
+    } else {
+        0
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_linux_rss_bytes() -> u64 {
+    0
+}
+
+#[cfg(unix)]
+fn raw_rusage_self() -> (f64, f64, u64, u64) {
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
+    if rc != 0 {
+        return (0.0, 0.0, 0, 0);
+    }
+    let user = (ru.ru_utime.tv_sec as f64) + (ru.ru_utime.tv_usec as f64) / 1_000_000.0;
+    let sys = (ru.ru_stime.tv_sec as f64) + (ru.ru_stime.tv_usec as f64) / 1_000_000.0;
+    let nvcsw = u64::try_from(ru.ru_nvcsw).unwrap_or(0);
+    let nivcsw = u64::try_from(ru.ru_nivcsw).unwrap_or(0);
+    (user, sys, nvcsw, nivcsw)
+}
+
+#[cfg(not(unix))]
+fn raw_rusage_self() -> (f64, f64, u64, u64) {
+    (0.0, 0.0, 0, 0)
+}
+
+/// Samples process user/system CPU time, rolling CPU percentage (2s minimum window),
+/// context switches, and resident memory bytes without blocking or spawning subprocesses.
+pub fn sample_process_resources() -> ProcessResourceStats {
+    const MIN_SAMPLE_WINDOW: Duration = Duration::from_secs(2);
+    let (cpu_user_secs, cpu_sys_secs, voluntary_ctx_switches, involuntary_ctx_switches) =
+        raw_rusage_self();
+    let rss_bytes = read_linux_rss_bytes();
+    let now = Instant::now();
+
+    let tracker_lock = PROC_CPU_TRACKER.get_or_init(|| Mutex::new(None));
+    let (cpu_user_pct, cpu_sys_pct) = {
+        let mut guard = tracker_lock.lock();
+        match guard.as_mut() {
+            Some(t) => {
+                let elapsed = now.saturating_duration_since(t.prev_at);
+                if elapsed >= MIN_SAMPLE_WINDOW {
+                    let dt = elapsed.as_secs_f64();
+                    if dt > 0.0 {
+                        t.last_user_pct =
+                            ((cpu_user_secs - t.prev_user_secs).max(0.0) / dt) * 100.0;
+                        t.last_sys_pct = ((cpu_sys_secs - t.prev_sys_secs).max(0.0) / dt) * 100.0;
+                    }
+                    t.prev_at = now;
+                    t.prev_user_secs = cpu_user_secs;
+                    t.prev_sys_secs = cpu_sys_secs;
+                }
+                (t.last_user_pct, t.last_sys_pct)
+            }
+            None => {
+                *guard = Some(ProcCpuTracker {
+                    prev_at: now,
+                    prev_user_secs: cpu_user_secs,
+                    prev_sys_secs: cpu_sys_secs,
+                    last_user_pct: 0.0,
+                    last_sys_pct: 0.0,
+                });
+                (0.0, 0.0)
+            }
+        }
+    };
+
+    ProcessResourceStats {
+        cpu_user_secs,
+        cpu_sys_secs,
+        cpu_user_pct,
+        cpu_sys_pct,
+        voluntary_ctx_switches,
+        involuntary_ctx_switches,
+        rss_bytes,
+    }
 }
 
 #[inline]
@@ -157,6 +276,10 @@ fn describe_all_metrics() {
         "Active peer QUIC transport path smoothed RTT in seconds"
     );
     metrics::describe_gauge!(
+        "megarest_peer_quic_min_rtt_seconds",
+        "Active peer QUIC transport path minimum observed RTT in seconds"
+    );
+    metrics::describe_gauge!(
         "megarest_peer_quic_cwnd_bytes",
         "Active peer QUIC path congestion window in bytes"
     );
@@ -165,12 +288,24 @@ fn describe_all_metrics() {
         "Active peer QUIC path current MTU in bytes"
     );
     metrics::describe_gauge!(
+        "megarest_peer_quic_sent_packets",
+        "Cumulative packets transmitted on active peer QUIC connection"
+    );
+    metrics::describe_gauge!(
         "megarest_peer_quic_lost_packets",
         "Cumulative peer QUIC packets detected lost on active connection"
     );
     metrics::describe_gauge!(
+        "megarest_peer_quic_lost_bytes",
+        "Cumulative peer QUIC payload/packet bytes detected lost on active connection"
+    );
+    metrics::describe_gauge!(
         "megarest_peer_quic_congestion_events",
         "Cumulative peer QUIC congestion events on active connection"
+    );
+    metrics::describe_gauge!(
+        "megarest_peer_quic_black_holes_detected",
+        "Cumulative peer QUIC PMTUD black holes detected on active connection"
     );
     metrics::describe_gauge!(
         "megarest_peer_quic_udp_tx_datagrams",
@@ -181,12 +316,100 @@ fn describe_all_metrics() {
         "Cumulative UDP sendmsg syscalls on active peer QUIC connection"
     );
     metrics::describe_gauge!(
+        "megarest_peer_quic_udp_tx_bytes",
+        "Cumulative UDP datagram bytes transmitted on active peer QUIC connection"
+    );
+    metrics::describe_gauge!(
         "megarest_peer_quic_udp_rx_datagrams",
         "Cumulative UDP datagrams received on active peer QUIC connection"
     );
     metrics::describe_gauge!(
         "megarest_peer_quic_udp_rx_ios",
         "Cumulative QUIC packets processed on active peer QUIC connection (Quinn udp_rx.ios)"
+    );
+    metrics::describe_gauge!(
+        "megarest_peer_quic_udp_rx_bytes",
+        "Cumulative UDP datagram bytes received on active peer QUIC connection"
+    );
+    metrics::describe_gauge!(
+        "megarest_peer_quic_frames",
+        "Cumulative peer QUIC frames by direction and frame type on active connection"
+    );
+    metrics::describe_gauge!(
+        "megarest_peer_quic_tx_bytes_per_second",
+        "Rolling peer QUIC UDP TX rate in bytes/sec over last >=2s sample window"
+    );
+    metrics::describe_gauge!(
+        "megarest_peer_quic_rx_bytes_per_second",
+        "Rolling peer QUIC UDP RX rate in bytes/sec over last >=2s sample window"
+    );
+    metrics::describe_gauge!(
+        "megarest_peer_quic_loss_ratio",
+        "Rolling peer QUIC packet loss percentage over last >=2s sample window"
+    );
+    metrics::describe_gauge!(
+        "megarest_peer_quic_tx_dgrams_per_io",
+        "Rolling peer QUIC UDP TX datagrams per sendmsg IO syscall (GSO batch size)"
+    );
+    metrics::describe_gauge!(
+        "megarest_peer_quic_rx_dgrams_per_tx_ack",
+        "Rolling peer QUIC RX datagrams acknowledged per outgoing ACK frame"
+    );
+    metrics::describe_gauge!(
+        "megarest_peer_udp_socket_rcvbuf_bytes",
+        "Kernel SO_RCVBUF size on active peer UDP socket(s)"
+    );
+    metrics::describe_gauge!(
+        "megarest_peer_udp_socket_sndbuf_bytes",
+        "Kernel SO_SNDBUF size on active peer UDP socket(s)"
+    );
+    metrics::describe_gauge!(
+        "megarest_peer_udp_socket_rmem_alloc_bytes",
+        "Kernel SO_MEMINFO queued receive bytes on peer UDP socket(s)"
+    );
+    metrics::describe_gauge!(
+        "megarest_peer_udp_socket_wmem_alloc_bytes",
+        "Kernel SO_MEMINFO queued transmit bytes on peer UDP socket(s)"
+    );
+    metrics::describe_gauge!(
+        "megarest_peer_udp_socket_drops",
+        "Kernel SO_MEMINFO cumulative UDP receive buffer drops on peer UDP socket(s)"
+    );
+    metrics::describe_gauge!(
+        "megarest_peer_fetch_in_flight",
+        "Currently active FetchBlob streams by replication direction"
+    );
+    metrics::describe_counter!(
+        "megarest_peer_fetch_chunks_total",
+        "Cumulative FetchBlob chunks read or written by replication direction"
+    );
+    metrics::describe_gauge!(
+        "megarest_peer_fetch_stage_seconds",
+        "Cumulative wall-clock seconds spent per FetchBlob pipeline stage by direction"
+    );
+    metrics::describe_gauge!(
+        "megarest_process_cpu_user_seconds",
+        "Total megarest process user-space CPU time in seconds (getrusage)"
+    );
+    metrics::describe_gauge!(
+        "megarest_process_cpu_system_seconds",
+        "Total megarest process kernel CPU time in seconds (getrusage)"
+    );
+    metrics::describe_gauge!(
+        "megarest_process_cpu_user_percent",
+        "Rolling megarest user-space CPU utilization percentage of one core"
+    );
+    metrics::describe_gauge!(
+        "megarest_process_cpu_system_percent",
+        "Rolling megarest kernel CPU utilization percentage of one core"
+    );
+    metrics::describe_gauge!(
+        "megarest_process_resident_memory_bytes",
+        "Megarest process resident set size (RSS) in bytes"
+    );
+    metrics::describe_counter!(
+        "megarest_process_ctx_switches_total",
+        "Cumulative megarest process context switches by kind"
     );
     metrics::describe_counter!(
         "megarest_config_store_sync_total",
@@ -325,6 +548,7 @@ pub fn register_upkeep_hook(hook: &Arc<dyn Fn() + Send + Sync>) {
 }
 
 pub fn run_metrics_upkeep() {
+    refresh_process_metrics();
     if let Some(hooks) = UPKEEP_HOOKS.get() {
         let live: Vec<Arc<dyn Fn() + Send + Sync>> = {
             let mut guard = hooks.lock();
@@ -563,6 +787,25 @@ pub fn record_quota_rejection(reason: &'static str) {
     metrics::counter!("megarest_quota_rejections_total", "reason" => reason).increment(1);
 }
 
+/// Refreshes process CPU time/utilization, context switches, and RSS gauges.
+pub fn refresh_process_metrics() {
+    let _ = init_prometheus();
+    let r = sample_process_resources();
+    metrics::gauge!("megarest_process_cpu_user_seconds").set(r.cpu_user_secs);
+    metrics::gauge!("megarest_process_cpu_system_seconds").set(r.cpu_sys_secs);
+    metrics::gauge!("megarest_process_cpu_user_percent").set(r.cpu_user_pct);
+    metrics::gauge!("megarest_process_cpu_system_percent").set(r.cpu_sys_pct);
+    metrics::gauge!("megarest_process_resident_memory_bytes").set(r.rss_bytes as f64);
+
+    let d = deltas();
+    let dnvcsw = bump_delta(&d.proc_nvcsw, r.voluntary_ctx_switches);
+    metrics::counter!("megarest_process_ctx_switches_total", "kind" => "voluntary")
+        .increment(dnvcsw);
+    let dnivcsw = bump_delta(&d.proc_nivcsw, r.involuntary_ctx_switches);
+    metrics::counter!("megarest_process_ctx_switches_total", "kind" => "involuntary")
+        .increment(dnivcsw);
+}
+
 /// Synchronizes memory-only peer replication gauges from a cached [`crate::peer::PeerLinkStatus`].
 pub fn refresh_peer_metrics(status: &crate::peer::PeerLinkStatus) {
     use crate::peer::PeerConnectionState;
@@ -591,29 +834,85 @@ pub fn refresh_peer_metrics(status: &crate::peer::PeerLinkStatus) {
             0.0
         },
     );
-    let (quic_rtt_s, cwnd, mtu, lost, cong, tx_d, tx_ios, rx_d, rx_ios) = match status.quic_stats {
-        Some(qs) => (
-            qs.rtt_ms / 1000.0,
-            qs.cwnd_bytes as f64,
-            qs.current_mtu as f64,
-            qs.lost_packets as f64,
-            qs.congestion_events as f64,
-            qs.udp_tx_datagrams as f64,
-            qs.udp_tx_ios as f64,
-            qs.udp_rx_datagrams as f64,
-            qs.udp_rx_ios as f64,
-        ),
-        None => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
-    };
-    metrics::gauge!("megarest_peer_quic_rtt_seconds").set(quic_rtt_s);
-    metrics::gauge!("megarest_peer_quic_cwnd_bytes").set(cwnd);
-    metrics::gauge!("megarest_peer_quic_mtu_bytes").set(mtu);
-    metrics::gauge!("megarest_peer_quic_lost_packets").set(lost);
-    metrics::gauge!("megarest_peer_quic_congestion_events").set(cong);
-    metrics::gauge!("megarest_peer_quic_udp_tx_datagrams").set(tx_d);
-    metrics::gauge!("megarest_peer_quic_udp_tx_ios").set(tx_ios);
-    metrics::gauge!("megarest_peer_quic_udp_rx_datagrams").set(rx_d);
-    metrics::gauge!("megarest_peer_quic_udp_rx_ios").set(rx_ios);
+
+    let qs = status.quic_stats.unwrap_or_default();
+    metrics::gauge!("megarest_peer_quic_rtt_seconds").set(qs.rtt_ms / 1000.0);
+    metrics::gauge!("megarest_peer_quic_min_rtt_seconds").set(qs.min_rtt_ms / 1000.0);
+    metrics::gauge!("megarest_peer_quic_cwnd_bytes").set(qs.cwnd_bytes as f64);
+    metrics::gauge!("megarest_peer_quic_mtu_bytes").set(qs.current_mtu as f64);
+    metrics::gauge!("megarest_peer_quic_sent_packets").set(qs.sent_packets as f64);
+    metrics::gauge!("megarest_peer_quic_lost_packets").set(qs.lost_packets as f64);
+    metrics::gauge!("megarest_peer_quic_lost_bytes").set(qs.lost_bytes as f64);
+    metrics::gauge!("megarest_peer_quic_congestion_events").set(qs.congestion_events as f64);
+    metrics::gauge!("megarest_peer_quic_black_holes_detected").set(qs.black_holes_detected as f64);
+    metrics::gauge!("megarest_peer_quic_udp_tx_datagrams").set(qs.udp_tx_datagrams as f64);
+    metrics::gauge!("megarest_peer_quic_udp_tx_ios").set(qs.udp_tx_ios as f64);
+    metrics::gauge!("megarest_peer_quic_udp_tx_bytes").set(qs.udp_tx_bytes as f64);
+    metrics::gauge!("megarest_peer_quic_udp_rx_datagrams").set(qs.udp_rx_datagrams as f64);
+    metrics::gauge!("megarest_peer_quic_udp_rx_ios").set(qs.udp_rx_ios as f64);
+    metrics::gauge!("megarest_peer_quic_udp_rx_bytes").set(qs.udp_rx_bytes as f64);
+
+    for (dir, frame, val) in [
+        ("tx", "stream", qs.tx_stream_frames),
+        ("rx", "stream", qs.rx_stream_frames),
+        ("tx", "acks", qs.tx_acks),
+        ("rx", "acks", qs.rx_acks),
+        ("tx", "data_blocked", qs.tx_data_blocked),
+        ("rx", "data_blocked", qs.rx_data_blocked),
+        ("tx", "stream_data_blocked", qs.tx_stream_data_blocked),
+        ("rx", "stream_data_blocked", qs.rx_stream_data_blocked),
+        ("tx", "max_data", qs.tx_max_data),
+        ("rx", "max_data", qs.rx_max_data),
+        ("tx", "max_stream_data", qs.tx_max_stream_data),
+        ("rx", "max_stream_data", qs.rx_max_stream_data),
+        ("tx", "reset_stream", qs.tx_reset_stream),
+        ("rx", "reset_stream", qs.rx_reset_stream),
+    ] {
+        metrics::gauge!("megarest_peer_quic_frames", "dir" => dir, "frame" => frame).set(val as f64);
+    }
+
+    let qr = status.quic_rates.unwrap_or_default();
+    metrics::gauge!("megarest_peer_quic_tx_bytes_per_second").set(qr.tx_bytes_per_sec);
+    metrics::gauge!("megarest_peer_quic_rx_bytes_per_second").set(qr.rx_bytes_per_sec);
+    metrics::gauge!("megarest_peer_quic_loss_ratio").set(qr.loss_pct);
+    metrics::gauge!("megarest_peer_quic_tx_dgrams_per_io").set(qr.tx_dgrams_per_io);
+    metrics::gauge!("megarest_peer_quic_rx_dgrams_per_tx_ack").set(qr.rx_dgrams_per_tx_ack);
+
+    let ss = status.socket_stats.unwrap_or_default();
+    metrics::gauge!("megarest_peer_udp_socket_rcvbuf_bytes").set(ss.rcvbuf_bytes as f64);
+    metrics::gauge!("megarest_peer_udp_socket_sndbuf_bytes").set(ss.sndbuf_bytes as f64);
+    metrics::gauge!("megarest_peer_udp_socket_rmem_alloc_bytes").set(ss.rmem_alloc_bytes as f64);
+    metrics::gauge!("megarest_peer_udp_socket_wmem_alloc_bytes").set(ss.wmem_alloc_bytes as f64);
+    metrics::gauge!("megarest_peer_udp_socket_drops").set(ss.drops as f64);
+}
+
+/// Synchronizes `FetchBlob` pipeline in-flight, chunk, and stage duration metrics.
+pub fn refresh_peer_pipeline_metrics(stats: &crate::peer::PeerPipelineStats) {
+    let _ = init_prometheus();
+    metrics::gauge!("megarest_peer_fetch_in_flight", "dir" => "out")
+        .set(stats.out_in_flight as f64);
+    metrics::gauge!("megarest_peer_fetch_in_flight", "dir" => "in")
+        .set(stats.in_in_flight as f64);
+
+    let d = deltas();
+    let d_out = bump_delta(&d.peer_fetch_out_chunks, stats.out_chunks);
+    metrics::counter!("megarest_peer_fetch_chunks_total", "dir" => "out").increment(d_out);
+    let d_in = bump_delta(&d.peer_fetch_in_chunks, stats.in_read_chunks);
+    metrics::counter!("megarest_peer_fetch_chunks_total", "dir" => "in").increment(d_in);
+
+    for (dir, stage, us) in [
+        ("out", "open_index", stats.out_open_index_us),
+        ("out", "disk_read", stats.out_disk_read_us),
+        ("out", "quic_write", stats.out_quic_write_us),
+        ("out", "finish", stats.out_finish_us),
+        ("in", "rpc_header", stats.in_rpc_header_us),
+        ("in", "quic_read", stats.in_quic_read_us),
+        ("in", "stage_write", stats.in_stage_write_us),
+        ("in", "commit", stats.in_commit_us),
+    ] {
+        metrics::gauge!("megarest_peer_fetch_stage_seconds", "dir" => dir, "stage" => stage)
+            .set(us as f64 / 1_000_000.0);
+    }
 }
 
 /// Synchronizes memory-only per-repo replication gauges from a cached [`crate::peer::ReplicationMetricsSnapshot`].

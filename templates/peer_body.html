@@ -40,12 +40,17 @@
         <div class="small text-body-secondary mt-1">
           Ping: <span class="tabular-nums">{{ data.rtt_human }}</span>
           {% if data.quic_stats.is_some() %}
-          | Path RTT: <span class="tabular-nums">{{ data.quic_rtt_human }}</span>
+          | Path: <span class="tabular-nums">{{ data.quic_rtt_human }}</span> (min {{ data.quic_min_rtt_human }})
           {% endif %}
           {% if data.remote_free_bytes.is_some() %}
           | Peer Free: <span class="tabular-nums">{{ data.remote_free_human }}</span>
           {% endif %}
         </div>
+        {% if data.quic_rates.is_some() %}
+        <div class="small text-body-secondary mt-1 tabular-nums">
+          Live: TX {{ data.quic_tx_mbps_human }} | RX {{ data.quic_rx_mbps_human }}
+        </div>
+        {% endif %}
         {% if let Some(qs) = data.quic_stats %}
         <div class="small text-body-secondary mt-1 tabular-nums">
           MTU {{ qs.current_mtu }}B | cwnd {{ data.quic_cwnd_human }} | Lost {{ qs.lost_packets }} | Cong {{ qs.congestion_events }}
@@ -92,6 +97,48 @@
     </div>
   </div>
 </div>
+
+{% if data.replication_enabled %}
+<div class="card mb-4">
+  <div class="card-header fw-semibold">Transport, Socket &amp; Pipeline Diagnostics</div>
+  <div class="card-body small">
+    <div class="row g-3">
+      <div class="col-lg-4">
+        <div class="fw-semibold mb-1">QUIC Flow Control &amp; Loss</div>
+        {% if let Some(qs) = data.quic_stats %}
+        <div class="tabular-nums"><strong>Rate:</strong> TX {{ data.quic_tx_mbps_human }} | RX {{ data.quic_rx_mbps_human }}</div>
+        <div class="tabular-nums"><strong>Interval:</strong> Loss {{ data.quic_loss_pct_human }} | Cong {{ data.quic_cong_rate_human }} | GSO {{ data.quic_gso_ratio_human }} | ACK {{ data.quic_ack_ratio_human }}</div>
+        <div class="tabular-nums"><strong>Totals:</strong> Sent {{ qs.sent_packets }} pkts | Lost {{ qs.lost_packets }} ({{ data.quic_lost_bytes_human }}) | Blackholes {{ qs.black_holes_detected }}</div>
+        <div class="tabular-nums"><strong>UDP Bytes:</strong> {{ data.quic_udp_bytes_human }}</div>
+        <div class="tabular-nums"><strong>Frames TX/RX:</strong> STREAM {{ qs.tx_stream_frames }}/{{ qs.rx_stream_frames }} | ACK {{ qs.tx_acks }}/{{ qs.rx_acks }}</div>
+        <div class="tabular-nums"><strong>Flow Blocked:</strong> DATA {{ qs.tx_data_blocked }}/{{ qs.rx_data_blocked }} | STREAM {{ qs.tx_stream_data_blocked }}/{{ qs.rx_stream_data_blocked }}</div>
+        <div class="tabular-nums"><strong>Window Updates:</strong> MAX_DATA {{ qs.tx_max_data }}/{{ qs.rx_max_data }} | MAX_STREAM {{ qs.tx_max_stream_data }}/{{ qs.rx_max_stream_data }} | RST {{ qs.tx_reset_stream }}/{{ qs.rx_reset_stream }}</div>
+        {% else %}
+        <div class="text-body-secondary">Waiting for active QUIC connection.</div>
+        {% endif %}
+      </div>
+      <div class="col-lg-4">
+        <div class="fw-semibold mb-1">Process &amp; Peer UDP Socket</div>
+        <div class="tabular-nums"><strong>CPU:</strong> {{ data.process_cpu_human }}</div>
+        <div class="tabular-nums"><strong>RSS Memory:</strong> {{ data.process_rss_human }}</div>
+        <div class="tabular-nums"><strong>Ctx Switches:</strong> {{ data.process_stats.voluntary_ctx_switches }} vol / {{ data.process_stats.involuntary_ctx_switches }} invol</div>
+        {% if let Some(ss) = data.socket_stats %}
+        <div class="tabular-nums"><strong>UDP Socket Buf:</strong> {{ data.socket_buf_human }}</div>
+        <div class="tabular-nums"><strong>Socket Queued:</strong> {{ data.socket_queued_human }}</div>
+        <div class="tabular-nums"><strong>Kernel Socket Drops:</strong> {{ ss.drops }}</div>
+        {% else %}
+        <div class="text-body-secondary">No peer UDP socket probe active.</div>
+        {% endif %}
+      </div>
+      <div class="col-lg-4">
+        <div class="fw-semibold mb-1">FetchBlob Pipeline</div>
+        <div class="tabular-nums"><strong>Sender (Out):</strong> {{ data.pipeline_out_summary }}</div>
+        <div class="tabular-nums mt-1"><strong>Receiver (In):</strong> {{ data.pipeline_in_summary }}</div>
+      </div>
+    </div>
+  </div>
+</div>
+{% endif %}
 
 <div class="card mb-4">
   <div class="card-header fw-semibold">Node &amp; Peer PQC mTLS Identity</div>

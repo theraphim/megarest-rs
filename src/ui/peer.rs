@@ -14,10 +14,13 @@ use serde::{Deserialize, Serialize};
 use crate::config::human_bytes;
 use crate::http::handlers::{AppState, MegaBody};
 use crate::http::telemetry::{ListenerPolicy, PeerInfo};
-use crate::peer::{PeerConnectionState, PeerQuicStats};
+use crate::peer::{
+    PeerConnectionState, PeerPipelineStats, PeerQuicRates, PeerQuicStats, PeerSocketStats,
+};
 use crate::peer::replicator::RepoReplicationMetrics;
 use crate::storage::ObjectRepo;
 use crate::storage::peer_state::{PeerRepoCursor, RepoSyncState};
+use crate::telemetry::{self, ProcessResourceStats};
 
 use super::auth::{SessionUser, encode_query_value, is_htmx_request};
 use super::flash::FlashStore;
@@ -78,6 +81,29 @@ pub struct PeerView {
     pub quic_stats: Option<PeerQuicStats>,
     pub quic_cwnd_human: String,
     pub quic_rtt_human: String,
+    pub quic_min_rtt_human: String,
+    #[serde(default)]
+    pub quic_rates: Option<PeerQuicRates>,
+    pub quic_tx_mbps_human: String,
+    pub quic_rx_mbps_human: String,
+    pub quic_loss_pct_human: String,
+    pub quic_cong_rate_human: String,
+    pub quic_gso_ratio_human: String,
+    pub quic_ack_ratio_human: String,
+    pub quic_lost_bytes_human: String,
+    pub quic_udp_bytes_human: String,
+    #[serde(default)]
+    pub socket_stats: Option<PeerSocketStats>,
+    pub socket_buf_human: String,
+    pub socket_queued_human: String,
+    #[serde(default)]
+    pub process_stats: ProcessResourceStats,
+    pub process_cpu_human: String,
+    pub process_rss_human: String,
+    #[serde(default)]
+    pub pipeline_stats: PeerPipelineStats,
+    pub pipeline_out_summary: String,
+    pub pipeline_in_summary: String,
     pub last_error: Option<String>,
     pub total_lag_ops: u64,
     pub total_lag_bytes: u64,
@@ -123,9 +149,80 @@ fn conn_state_str(st: PeerConnectionState) -> &'static str {
     }
 }
 
+fn fmt_mbps(bytes_per_sec: f64) -> String {
+    format!("{:.1} Mbps", (bytes_per_sec * 8.0) / 1_000_000.0)
+}
+
+fn fmt_process_cpu(p: &ProcessResourceStats) -> String {
+    format!(
+        "{:.1}% (user {:.1}%, sys {:.1}%) | tot {:.1}s / {:.1}s",
+        p.cpu_user_pct + p.cpu_sys_pct,
+        p.cpu_user_pct,
+        p.cpu_sys_pct,
+        p.cpu_user_secs,
+        p.cpu_sys_secs
+    )
+}
+
+fn fmt_pipeline_out(p: &PeerPipelineStats) -> String {
+    let avg_blob = p
+        .out_bytes
+        .checked_div(p.out_blobs)
+        .map(human_bytes)
+        .unwrap_or_else(|| "-".to_string());
+    let avg_chunk = p
+        .out_bytes
+        .checked_div(p.out_chunks)
+        .map(human_bytes)
+        .unwrap_or_else(|| "-".to_string());
+    format!(
+        "{} active | {} blobs ({}, avg {}) | {} chunks (avg {}) | open {:.1}ms disk {:.1}ms quic {:.1}ms fin {:.1}ms",
+        p.out_in_flight,
+        p.out_blobs,
+        human_bytes(p.out_bytes),
+        avg_blob,
+        p.out_chunks,
+        avg_chunk,
+        p.out_open_index_us as f64 / 1000.0,
+        p.out_disk_read_us as f64 / 1000.0,
+        p.out_quic_write_us as f64 / 1000.0,
+        p.out_finish_us as f64 / 1000.0,
+    )
+}
+
+fn fmt_pipeline_in(p: &PeerPipelineStats) -> String {
+    let avg_blob = p
+        .in_bytes
+        .checked_div(p.in_blobs)
+        .map(human_bytes)
+        .unwrap_or_else(|| "-".to_string());
+    let avg_chunk = p
+        .in_bytes
+        .checked_div(p.in_read_chunks)
+        .map(human_bytes)
+        .unwrap_or_else(|| "-".to_string());
+    format!(
+        "{} active | {} blobs ({}, avg {}) | {} read_chunks (avg {}) | hdr {:.1}ms quic {:.1}ms stage {:.1}ms commit {:.1}ms",
+        p.in_in_flight,
+        p.in_blobs,
+        human_bytes(p.in_bytes),
+        avg_blob,
+        p.in_read_chunks,
+        avg_chunk,
+        p.in_rpc_header_us as f64 / 1000.0,
+        p.in_quic_read_us as f64 / 1000.0,
+        p.in_stage_write_us as f64 / 1000.0,
+        p.in_commit_us as f64 / 1000.0,
+    )
+}
+
 pub fn build_peer_view(state: &AppState, proxy: &ProxyMeta) -> PeerView {
     let resync_action = proxy.prefixed("/peer/resync");
+    let process_stats = telemetry::sample_process_resources();
+    let process_cpu_human = fmt_process_cpu(&process_stats);
+    let process_rss_human = human_bytes(process_stats.rss_bytes);
     let Some(ref repl) = state.peer_replicator else {
+        let pipeline_stats = PeerPipelineStats::default();
         return PeerView {
             replication_enabled: false,
             role: "standalone".to_string(),
@@ -151,6 +248,25 @@ pub fn build_peer_view(state: &AppState, proxy: &ProxyMeta) -> PeerView {
             quic_stats: None,
             quic_cwnd_human: "-".to_string(),
             quic_rtt_human: "-".to_string(),
+            quic_min_rtt_human: "-".to_string(),
+            quic_rates: None,
+            quic_tx_mbps_human: "-".to_string(),
+            quic_rx_mbps_human: "-".to_string(),
+            quic_loss_pct_human: "-".to_string(),
+            quic_cong_rate_human: "-".to_string(),
+            quic_gso_ratio_human: "-".to_string(),
+            quic_ack_ratio_human: "-".to_string(),
+            quic_lost_bytes_human: "-".to_string(),
+            quic_udp_bytes_human: "-".to_string(),
+            socket_stats: None,
+            socket_buf_human: "-".to_string(),
+            socket_queued_human: "-".to_string(),
+            process_stats,
+            process_cpu_human,
+            process_rss_human,
+            pipeline_out_summary: fmt_pipeline_out(&pipeline_stats),
+            pipeline_in_summary: fmt_pipeline_in(&pipeline_stats),
+            pipeline_stats,
             last_error: None,
             total_lag_ops: 0,
             total_lag_bytes: 0,
@@ -249,7 +365,25 @@ pub fn build_peer_view(state: &AppState, proxy: &ProxyMeta) -> PeerView {
         "peer"
     };
 
+    let pipeline_stats = repl.pipeline_stats_snapshot();
+    let pipeline_out_summary = fmt_pipeline_out(&pipeline_stats);
+    let pipeline_in_summary = fmt_pipeline_in(&pipeline_stats);
+
     if let Some(link) = link_opt {
+        let socket_buf_human = link
+            .socket_stats
+            .map(|s| format!("rcv {} / snd {}", human_bytes(s.rcvbuf_bytes), human_bytes(s.sndbuf_bytes)))
+            .unwrap_or_else(|| "-".to_string());
+        let socket_queued_human = link
+            .socket_stats
+            .map(|s| {
+                format!(
+                    "rmem {} / wmem {}",
+                    human_bytes(s.rmem_alloc_bytes),
+                    human_bytes(s.wmem_alloc_bytes)
+                )
+            })
+            .unwrap_or_else(|| "-".to_string());
         PeerView {
             replication_enabled: true,
             role: role.to_string(),
@@ -290,6 +424,52 @@ pub fn build_peer_view(state: &AppState, proxy: &ProxyMeta) -> PeerView {
                 .quic_stats
                 .map(|q| format!("{:.1} ms", q.rtt_ms))
                 .unwrap_or_else(|| "-".to_string()),
+            quic_min_rtt_human: link
+                .quic_stats
+                .map(|q| format!("{:.1} ms", q.min_rtt_ms))
+                .unwrap_or_else(|| "-".to_string()),
+            quic_rates: link.quic_rates,
+            quic_tx_mbps_human: link
+                .quic_rates
+                .map(|r| fmt_mbps(r.tx_bytes_per_sec))
+                .unwrap_or_else(|| "-".to_string()),
+            quic_rx_mbps_human: link
+                .quic_rates
+                .map(|r| fmt_mbps(r.rx_bytes_per_sec))
+                .unwrap_or_else(|| "-".to_string()),
+            quic_loss_pct_human: link
+                .quic_rates
+                .map(|r| format!("{:.2}%", r.loss_pct))
+                .unwrap_or_else(|| "-".to_string()),
+            quic_cong_rate_human: link
+                .quic_rates
+                .map(|r| format!("{:.1}/min", r.congestion_events_per_min))
+                .unwrap_or_else(|| "-".to_string()),
+            quic_gso_ratio_human: link
+                .quic_rates
+                .map(|r| format!("{:.1} pkts/IO", r.tx_dgrams_per_io))
+                .unwrap_or_else(|| "-".to_string()),
+            quic_ack_ratio_human: link
+                .quic_rates
+                .map(|r| format!("{:.1} pkts/ACK", r.rx_dgrams_per_tx_ack))
+                .unwrap_or_else(|| "-".to_string()),
+            quic_lost_bytes_human: link
+                .quic_stats
+                .map(|q| human_bytes(q.lost_bytes))
+                .unwrap_or_else(|| "-".to_string()),
+            quic_udp_bytes_human: link
+                .quic_stats
+                .map(|q| format!("TX {} / RX {}", human_bytes(q.udp_tx_bytes), human_bytes(q.udp_rx_bytes)))
+                .unwrap_or_else(|| "-".to_string()),
+            socket_stats: link.socket_stats,
+            socket_buf_human,
+            socket_queued_human,
+            process_stats,
+            process_cpu_human,
+            process_rss_human,
+            pipeline_stats,
+            pipeline_out_summary,
+            pipeline_in_summary,
             last_error: link.last_error,
             total_lag_ops,
             total_lag_bytes,
@@ -330,6 +510,25 @@ pub fn build_peer_view(state: &AppState, proxy: &ProxyMeta) -> PeerView {
             quic_stats: None,
             quic_cwnd_human: "-".to_string(),
             quic_rtt_human: "-".to_string(),
+            quic_min_rtt_human: "-".to_string(),
+            quic_rates: None,
+            quic_tx_mbps_human: "-".to_string(),
+            quic_rx_mbps_human: "-".to_string(),
+            quic_loss_pct_human: "-".to_string(),
+            quic_cong_rate_human: "-".to_string(),
+            quic_gso_ratio_human: "-".to_string(),
+            quic_ack_ratio_human: "-".to_string(),
+            quic_lost_bytes_human: "-".to_string(),
+            quic_udp_bytes_human: "-".to_string(),
+            socket_stats: None,
+            socket_buf_human: "-".to_string(),
+            socket_queued_human: "-".to_string(),
+            process_stats,
+            process_cpu_human,
+            process_rss_human,
+            pipeline_stats,
+            pipeline_out_summary,
+            pipeline_in_summary,
             last_error: None,
             total_lag_ops,
             total_lag_bytes,

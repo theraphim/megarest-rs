@@ -616,6 +616,7 @@ pub async fn serve(
         }
         if let Some(ref repl) = upkeep_repl {
             telemetry::refresh_replication_metrics(&repl.metrics_snapshot());
+            telemetry::refresh_peer_pipeline_metrics(&repl.pipeline_stats_snapshot());
         }
     });
     telemetry::register_upkeep_hook(&upkeep_hook);
