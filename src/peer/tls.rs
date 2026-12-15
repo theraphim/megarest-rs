@@ -24,14 +24,15 @@ pub const PEER_SNI: &str = "megarest-peer";
 pub const PEER_KEEPALIVE: Duration = Duration::from_secs(5);
 pub const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 pub const PEER_MAX_CONCURRENT_BIDI_STREAMS: u32 = 256;
-/// Per-stream receive window (2 MiB). Kept well below
-/// `PEER_CONN_RECV_WINDOW_BYTES / default_concurrency` (64 MiB / 16 = 4 MiB)
-/// so concurrent bulk `FetchBlob` streams cannot exhaust the connection-level
-/// `send_window` / `max_data` and starve high-priority `Ping` or control RPCs
-/// in `connection_blocked`.
-pub const PEER_STREAM_RECV_WINDOW_BYTES: u32 = 2 * 1024 * 1024;
-pub const PEER_CONN_RECV_WINDOW_BYTES: u32 = 64 * 1024 * 1024;
-pub const PEER_SEND_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
+/// Per-stream receive window (8 MiB). Kept well below
+/// `PEER_CONN_RECV_WINDOW_BYTES / default_concurrency` (256 MiB / 16 = 16 MiB)
+/// so concurrent bulk `FetchBlob` streams are bounded to 128 MiB and leave
+/// 128 MiB of connection-level `send_window` / `max_data` headroom for
+/// high-priority `Ping` and control RPCs while cutting `STREAM_DATA_BLOCKED`
+/// and `MAX_STREAM_DATA` churn on 16+ MiB packs.
+pub const PEER_STREAM_RECV_WINDOW_BYTES: u32 = 8 * 1024 * 1024;
+pub const PEER_CONN_RECV_WINDOW_BYTES: u32 = 256 * 1024 * 1024;
+pub const PEER_SEND_WINDOW_BYTES: u64 = 256 * 1024 * 1024;
 pub const PEER_ACK_ELICITING_THRESHOLD: u32 = 9;
 pub const PEER_MAX_ACK_DELAY: Duration = Duration::from_millis(10);
 /// Reordering tolerance in packet-number space before FACK loss detection
