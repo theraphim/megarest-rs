@@ -4228,7 +4228,7 @@ async fn fetch_and_commit_blob_with_permit(
     if obj_id.kind == ObjectKind::Config {
         let cap = usize::try_from(resp.payload_len).unwrap_or(0);
         let mut mem = Vec::with_capacity(cap.min(1024 * 1024));
-        let mut read_buf = vec![0u8; cap.min(STREAM_CHUNK_BYTES).max(1)];
+        let mut read_buf = vec![0u8; cap.clamp(1, STREAM_CHUNK_BYTES)];
         let mut hasher = Sha256Hasher::new();
         let mut copied = 0u64;
         while copied < resp.payload_len {
@@ -4298,8 +4298,7 @@ async fn fetch_and_commit_blob_with_permit(
     let mut stager = guard.begin_upload_stage(Some(expected_len));
     let buf_cap = usize::try_from(expected_len)
         .unwrap_or(STREAM_CHUNK_BYTES)
-        .min(STREAM_CHUNK_BYTES)
-        .max(1);
+        .clamp(1, STREAM_CHUNK_BYTES);
     let mut read_buf = vec![0u8; buf_cap];
     let mut copied = 0u64;
     while copied < expected_len {
@@ -4703,6 +4702,7 @@ mod tests {
                 max_bandwidth_bytes_per_sec: 0,
                 sync_timeout: Duration::from_secs(5),
                 reconcile_interval: Duration::ZERO,
+                ..PeerConfig::default()
             };
 
             let free_storage = Arc::clone(&storage);

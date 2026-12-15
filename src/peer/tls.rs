@@ -17,7 +17,10 @@ use rustls::{
 };
 use sha2::{Digest, Sha256};
 
+use crate::config::PeerCongestionControl;
 use crate::x509::{TlsCertInfo, parse_x509_leaf};
+
+use super::bbr::PeerBbrConfig;
 
 pub const PEER_ALPN: &[u8] = b"megarest-peer-v1";
 pub const PEER_SNI: &str = "megarest-peer";
@@ -45,7 +48,8 @@ pub const PEER_PACKET_THRESHOLD: u32 = 32;
 /// and `PEER_MAX_ACK_DELAY = 10ms` bounds idle ACKs, while avoiding ~30-packet
 /// back-to-back immediate ACK storms after burst drops when `reordering_threshold = 31`.
 pub const PEER_ACK_REORDERING_THRESHOLD: u32 = 0;
-pub const PEER_CUBIC_INITIAL_WINDOW_BYTES: u64 = 256 * 1024;
+pub const PEER_INITIAL_CWND_BYTES: u64 = 256 * 1024;
+pub const PEER_CUBIC_INITIAL_WINDOW_BYTES: u64 = PEER_INITIAL_CWND_BYTES;
 /// QUIC stream priority for low-latency control, lock, metadata, and ping RPCs
 /// so they preempt bulk `FetchBlob` transfers without head-of-line blocking.
 pub const PEER_STREAM_PRIORITY_CONTROL: i32 = 10;
@@ -229,6 +233,7 @@ pub fn build_peer_quic_configs(
     cert_path: &Path,
     key_path: &Path,
     peer_cert_sha256: [u8; 32],
+    congestion_control: PeerCongestionControl,
 ) -> Result<(quinn::ServerConfig, quinn::ClientConfig, TlsCertInfo), String> {
     let cert_file = File::open(cert_path)
         .map_err(|e| format!("open peer TLS cert {}: {e}", cert_path.display()))?;
@@ -299,13 +304,18 @@ pub fn build_peer_quic_configs(
     // preempt in-flight bulk FetchBlob transfers instead of stalling behind
     // multi-MiB packs.
     transport_cfg.send_fairness(true);
-    // Use CUBIC rather than quinn-proto's experimental BBR: quinn-proto calls
-    // `Bbr::on_ack` once per packet in an ACK batch with the same `now`, which
-    // underestimates bandwidth by ~PEER_ACK_ELICITING_THRESHOLD× when paired
-    // with `AckFrequencyConfig`.
-    let mut cubic_cfg = quinn::congestion::CubicConfig::default();
-    cubic_cfg.initial_window(PEER_CUBIC_INITIAL_WINDOW_BYTES);
-    transport_cfg.congestion_controller_factory(Arc::new(cubic_cfg));
+    match congestion_control {
+        PeerCongestionControl::Bbr => {
+            let mut bbr_cfg = PeerBbrConfig::default();
+            bbr_cfg.initial_window(PEER_INITIAL_CWND_BYTES);
+            transport_cfg.congestion_controller_factory(Arc::new(bbr_cfg));
+        }
+        PeerCongestionControl::Cubic => {
+            let mut cubic_cfg = quinn::congestion::CubicConfig::default();
+            cubic_cfg.initial_window(PEER_CUBIC_INITIAL_WINDOW_BYTES);
+            transport_cfg.congestion_controller_factory(Arc::new(cubic_cfg));
+        }
+    }
     transport_cfg.packet_threshold(PEER_PACKET_THRESHOLD);
     let mut ack_cfg = quinn::AckFrequencyConfig::default();
     ack_cfg

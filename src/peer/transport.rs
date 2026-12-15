@@ -450,8 +450,12 @@ impl PeerTransport {
             .cert_sha256
             .ok_or("MEGAREST_PEER_CERT_SHA256 is required when peer transport starts")?;
 
-        let (server_cfg, client_cfg, local_cert) =
-            build_peer_quic_configs(cert_path, key_path, peer_sha256)?;
+        let (server_cfg, client_cfg, local_cert) = build_peer_quic_configs(
+            cert_path,
+            key_path,
+            peer_sha256,
+            peer_cfg.congestion_control,
+        )?;
 
         let mut server_endpoints = Vec::new();
         let mut local_addrs = Vec::new();

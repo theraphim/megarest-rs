@@ -566,6 +566,7 @@ Every `/portal/groups/{group}/...` handler checks `session.groups.contains(group
 | `MEGAREST_PEER_TLS_KEY_FILE` | *(unset)* | Local node ML-DSA-65/87 peer private key PKCS#8 PEM path (`0600`). |
 | `MEGAREST_PEER_CERT_SHA256` | *(unset)* | Expected 64-hex SHA-256 fingerprint of the peer's DER leaf certificate (enforced during mTLS). |
 | `MEGAREST_PEER_CONCURRENCY` | `16` | Max concurrent blob fetch streams per repository during catch-up/bootstrap. |
+| `MEGAREST_PEER_CONGESTION_CONTROL` | `bbr` | QUIC peer congestion controller (`bbr` delivery-rate `PeerBbr`, or `cubic`). |
 | `MEGAREST_PEER_MAX_BANDWIDTH` | `0` *(unlimited)* | Optional WAN replication rate cap (e.g., `20MiB/s` or `20MiB`). |
 | `MEGAREST_PEER_SYNC_TIMEOUT` | `5s` | Max wait for bidirectional catch-up on synchronous `DELETE` / `init` / `config` / repo delete before `503`. |
 | `MEGAREST_PEER_RECONCILE_INTERVAL` | `24h` | Periodic full anti-entropy hash reconciliation interval (`0` disables periodic sweep). |

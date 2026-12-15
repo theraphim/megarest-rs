@@ -357,6 +357,33 @@ impl Default for PortalConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerCongestionControl {
+    #[default]
+    Bbr,
+    Cubic,
+}
+
+impl PeerCongestionControl {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bbr" => Ok(Self::Bbr),
+            "cubic" => Ok(Self::Cubic),
+            other => Err(format!(
+                "invalid MEGAREST_PEER_CONGESTION_CONTROL {other:?} (expected 'bbr' or 'cubic')"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bbr => "bbr",
+            Self::Cubic => "cubic",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PeerConfig {
     pub enabled: bool,
@@ -369,6 +396,7 @@ pub struct PeerConfig {
     pub max_bandwidth_bytes_per_sec: u64,
     pub sync_timeout: Duration,
     pub reconcile_interval: Duration,
+    pub congestion_control: PeerCongestionControl,
 }
 
 impl Default for PeerConfig {
@@ -384,6 +412,7 @@ impl Default for PeerConfig {
             max_bandwidth_bytes_per_sec: 0,
             sync_timeout: Duration::from_secs(5),
             reconcile_interval: Duration::from_secs(24 * 3600),
+            congestion_control: PeerCongestionControl::Bbr,
         }
     }
 }
@@ -509,6 +538,7 @@ pub struct RedactedPeerConfig {
     pub max_bandwidth_bytes_per_sec: u64,
     pub sync_timeout_secs: u64,
     pub reconcile_interval_secs: u64,
+    pub congestion_control: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -782,6 +812,9 @@ impl Config {
         }
         if let Some(v) = get("MEGAREST_PEER_RECONCILE_INTERVAL") {
             cfg.peer.reconcile_interval = parse_duration(v)?;
+        }
+        if let Some(v) = get("MEGAREST_PEER_CONGESTION_CONTROL") {
+            cfg.peer.congestion_control = PeerCongestionControl::parse(v)?;
         }
 
         if cfg.peer.enabled {
@@ -1149,6 +1182,7 @@ impl Config {
                 max_bandwidth_bytes_per_sec: self.peer.max_bandwidth_bytes_per_sec,
                 sync_timeout_secs: self.peer.sync_timeout.as_secs(),
                 reconcile_interval_secs: self.peer.reconcile_interval.as_secs(),
+                congestion_control: self.peer.congestion_control.as_str().to_string(),
             },
             log_level: self.log_level.clone(),
         }
@@ -1454,7 +1488,18 @@ mod tests {
         assert_eq!(cfg.peer.max_bandwidth_bytes_per_sec, 20 * 1024 * 1024);
         assert_eq!(cfg.peer.sync_timeout, Duration::from_secs(7));
         assert_eq!(cfg.peer.reconcile_interval, Duration::from_secs(12 * 3600));
+        assert_eq!(cfg.peer.congestion_control, PeerCongestionControl::Bbr);
         assert_eq!(cfg.auth_cache_ttl, Duration::from_secs(30));
+
+        let mut cubic_m = m.clone();
+        cubic_m.insert("MEGAREST_PEER_CONGESTION_CONTROL".into(), "CUBIC".into());
+        assert_eq!(
+            Config::from_map(&cubic_m).unwrap().peer.congestion_control,
+            PeerCongestionControl::Cubic
+        );
+        let mut bad_cc = m.clone();
+        bad_cc.insert("MEGAREST_PEER_CONGESTION_CONTROL".into(), "reno".into());
+        assert!(Config::from_map(&bad_cc).is_err());
 
         let summary = cfg.redacted_summary();
         assert!(summary.ui.has_session_secret);

@@ -1,11 +1,13 @@
 //! Post-quantum (`ML-DSA` + `ML-KEM`) QUIC peer transport (`megarest-peer-v1`).
 
+pub mod bbr;
 pub mod cert;
 pub mod replicator;
 pub mod tls;
 pub mod transport;
 pub mod wire;
 
+pub use bbr::{PeerBbr, PeerBbrConfig};
 pub use cert::{
     GeneratedPeerCert, PeerKeyAlg, generate_self_signed_peer_cert, write_peer_cert_files,
 };

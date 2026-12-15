@@ -3342,6 +3342,7 @@ snapshot_retention = "2h:2"
             max_bandwidth_bytes_per_sec: 0,
             sync_timeout: Duration::from_secs(5),
             reconcile_interval: Duration::ZERO,
+            ..PeerConfig::default()
         };
 
         let reloader = Arc::new(Reloader::with_config_store(
