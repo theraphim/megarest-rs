@@ -29,6 +29,7 @@ pub const PEER_CONN_RECV_WINDOW_BYTES: u32 = 64 * 1024 * 1024;
 pub const PEER_SEND_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
 pub const PEER_ACK_ELICITING_THRESHOLD: u32 = 9;
 pub const PEER_MAX_ACK_DELAY: Duration = Duration::from_millis(10);
+pub const PEER_CUBIC_INITIAL_WINDOW_BYTES: u64 = 256 * 1024;
 
 /// Returns the dedicated peer `CryptoProvider` using ML-KEM key exchange only
 /// (no 256-bit X25519 / P-256 fallback) over TLS 1.3 cipher suites.
@@ -274,7 +275,13 @@ pub fn build_peer_quic_configs(
     transport_cfg.receive_window(quinn::VarInt::from_u32(PEER_CONN_RECV_WINDOW_BYTES));
     transport_cfg.send_window(PEER_SEND_WINDOW_BYTES);
     transport_cfg.send_fairness(false);
-    transport_cfg.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    // Use CUBIC rather than quinn-proto's experimental BBR: quinn-proto calls
+    // `Bbr::on_ack` once per packet in an ACK batch with the same `now`, which
+    // underestimates bandwidth by ~PEER_ACK_ELICITING_THRESHOLD× when paired
+    // with `AckFrequencyConfig`.
+    let mut cubic_cfg = quinn::congestion::CubicConfig::default();
+    cubic_cfg.initial_window(PEER_CUBIC_INITIAL_WINDOW_BYTES);
+    transport_cfg.congestion_controller_factory(Arc::new(cubic_cfg));
     let mut ack_cfg = quinn::AckFrequencyConfig::default();
     ack_cfg
         .ack_eliciting_threshold(quinn::VarInt::from_u32(PEER_ACK_ELICITING_THRESHOLD))
