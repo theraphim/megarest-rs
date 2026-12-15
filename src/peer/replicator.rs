@@ -4228,6 +4228,7 @@ async fn fetch_and_commit_blob_with_permit(
     if obj_id.kind == ObjectKind::Config {
         let cap = usize::try_from(resp.payload_len).unwrap_or(0);
         let mut mem = Vec::with_capacity(cap.min(1024 * 1024));
+        let mut read_buf = vec![0u8; cap.min(STREAM_CHUNK_BYTES).max(1)];
         let mut hasher = Sha256Hasher::new();
         let mut copied = 0u64;
         while copied < resp.payload_len {
@@ -4235,11 +4236,11 @@ async fn fetch_and_commit_blob_with_permit(
                 .unwrap_or(STREAM_CHUNK_BYTES)
                 .min(STREAM_CHUNK_BYTES);
             let t_read = Instant::now();
-            let read_res = race_cancel(cancel, recv.read_chunk(want, true)).await?;
+            let read_res = race_cancel(cancel, recv.read(&mut read_buf[..want])).await?;
             add_us(&pipeline.in_quic_read_us, t_read.elapsed());
-            let chunk = match read_res {
-                Ok(Some(c)) => c,
-                Ok(None) => {
+            let n = match read_res {
+                Ok(Some(n)) if n > 0 => n,
+                Ok(None) | Ok(Some(_)) => {
                     return Err(PeerError::Wire(WireError::PayloadLengthMismatch {
                         expected: resp.payload_len,
                         actual: copied,
@@ -4248,25 +4249,25 @@ async fn fetch_and_commit_blob_with_permit(
                 Err(e) => return Err(PeerError::Wire(WireError::Io(std::io::Error::other(e)))),
             };
             pipeline.in_read_chunks.fetch_add(1, Ordering::Relaxed);
-            let n = chunk.bytes.len() as u64;
-            if !bandwidth.acquire(n, cancel).await {
+            if !bandwidth.acquire(n as u64, cancel).await {
                 return Err(PeerError::NotConnected);
             }
             let t_stage = Instant::now();
-            hasher.update(&chunk.bytes);
-            mem.extend_from_slice(&chunk.bytes);
+            hasher.update(&read_buf[..n]);
+            mem.extend_from_slice(&read_buf[..n]);
             add_us(&pipeline.in_stage_write_us, t_stage.elapsed());
-            copied += n;
+            copied += n as u64;
         }
+        let mut eof_buf = [0u8; 1];
         let t_eof = Instant::now();
-        let eof_res = race_cancel(cancel, recv.read_chunk(1, true)).await?;
+        let eof_res = race_cancel(cancel, recv.read(&mut eof_buf)).await?;
         add_us(&pipeline.in_quic_read_us, t_eof.elapsed());
         match eof_res {
-            Ok(None) => {}
-            Ok(Some(_)) => {
+            Ok(None) | Ok(Some(0)) => {}
+            Ok(Some(extra)) => {
                 return Err(PeerError::Wire(WireError::PayloadLengthMismatch {
                     expected: resp.payload_len,
-                    actual: copied + 1,
+                    actual: copied + extra as u64,
                 }));
             }
             Err(e) => return Err(PeerError::Wire(WireError::Io(std::io::Error::other(e)))),
@@ -4295,17 +4296,22 @@ async fn fetch_and_commit_blob_with_permit(
 
     let expected_len = resp.payload_len;
     let mut stager = guard.begin_upload_stage(Some(expected_len));
+    let buf_cap = usize::try_from(expected_len)
+        .unwrap_or(STREAM_CHUNK_BYTES)
+        .min(STREAM_CHUNK_BYTES)
+        .max(1);
+    let mut read_buf = vec![0u8; buf_cap];
     let mut copied = 0u64;
     while copied < expected_len {
         let want = usize::try_from(expected_len - copied)
             .unwrap_or(STREAM_CHUNK_BYTES)
             .min(STREAM_CHUNK_BYTES);
         let t_read = Instant::now();
-        let read_res = race_cancel(cancel, recv.read_chunk(want, true)).await?;
+        let read_res = race_cancel(cancel, recv.read(&mut read_buf[..want])).await?;
         add_us(&pipeline.in_quic_read_us, t_read.elapsed());
-        let chunk = match read_res {
-            Ok(Some(c)) => c,
-            Ok(None) => {
+        let n = match read_res {
+            Ok(Some(n)) if n > 0 => n,
+            Ok(None) | Ok(Some(_)) => {
                 return Err(PeerError::Wire(WireError::PayloadLengthMismatch {
                     expected: expected_len,
                     actual: copied,
@@ -4314,26 +4320,26 @@ async fn fetch_and_commit_blob_with_permit(
             Err(e) => return Err(PeerError::Wire(WireError::Io(std::io::Error::other(e)))),
         };
         pipeline.in_read_chunks.fetch_add(1, Ordering::Relaxed);
-        let n = chunk.bytes.len() as u64;
-        if !bandwidth.acquire(n, cancel).await {
+        if !bandwidth.acquire(n as u64, cancel).await {
             return Err(PeerError::NotConnected);
         }
         let t_stage = Instant::now();
-        let stage_res = stager.write_chunk(&chunk.bytes).await;
+        let stage_res = stager.write_chunk(&read_buf[..n]).await;
         add_us(&pipeline.in_stage_write_us, t_stage.elapsed());
         stage_res.map_err(|e| PeerError::Handshake(e.to_string()))?;
-        copied += n;
+        copied += n as u64;
     }
 
+    let mut eof_buf = [0u8; 1];
     let t_eof = Instant::now();
-    let eof_res = race_cancel(cancel, recv.read_chunk(1, true)).await?;
+    let eof_res = race_cancel(cancel, recv.read(&mut eof_buf)).await?;
     add_us(&pipeline.in_quic_read_us, t_eof.elapsed());
     match eof_res {
-        Ok(None) => {}
-        Ok(Some(_)) => {
+        Ok(None) | Ok(Some(0)) => {}
+        Ok(Some(extra)) => {
             return Err(PeerError::Wire(WireError::PayloadLengthMismatch {
                 expected: expected_len,
-                actual: copied + 1,
+                actual: copied + extra as u64,
             }));
         }
         Err(e) => return Err(PeerError::Wire(WireError::Io(std::io::Error::other(e)))),
