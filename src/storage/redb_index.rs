@@ -326,6 +326,8 @@ pub struct RedbIndex {
     db: RwLock<Option<Database>>,
 }
 
+pub(crate) type BatchLookupState = (HashMap<Vec<u8>, BlobLocation>, HashMap<[u8; 32], u64>);
+
 impl RedbIndex {
     pub fn repo_dir(&self) -> &Path {
         &self.repo_dir
@@ -937,7 +939,7 @@ impl RedbIndex {
         &self,
         blob_keys: &[Vec<u8>],
         lock_ids: &[[u8; 32]],
-    ) -> Result<(HashMap<Vec<u8>, BlobLocation>, HashMap<[u8; 32], u64>), StorageError> {
+    ) -> Result<BatchLookupState, StorageError> {
         if blob_keys.is_empty() && lock_ids.is_empty() {
             return Ok((HashMap::new(), HashMap::new()));
         }

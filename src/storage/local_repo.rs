@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -2283,8 +2283,7 @@ impl LocalRepo {
             if pending_blobs.is_empty() {
                 break;
             }
-            let mut by_vol: BTreeMap<u64, Vec<(ObjectKind, Option<[u8; 32]>, BlobLocation)>> =
-                BTreeMap::new();
+            let mut by_vol: BTreeMap<u64, Vec<_>> = BTreeMap::new();
             for item in std::mem::take(&mut pending_blobs) {
                 by_vol.entry(item.2.vol_id).or_default().push(item);
             }
@@ -2541,21 +2540,21 @@ impl LocalRepo {
                     if let Ok(Some(info)) = seal_lane_sync(&mut lane, &packs_dir) {
                         sealed.push(info);
                     }
-                } else if lane.vol_id != 0 {
-                    if let Some(f) = lane.file.take() {
-                        if lane.dirty_sync {
-                            let t = Instant::now();
-                            let _ = f.sync_data();
-                            crate::telemetry::record_writer_fdatasync(t.elapsed());
-                            lane.dirty_sync = false;
-                        }
-                        if let Ok(meta) = f.metadata() {
-                            updates.push(UnsealedPackBytes {
-                                vol_id: lane.vol_id,
-                                apparent_bytes: meta.len(),
-                                allocated_bytes: file_allocated_bytes(&meta),
-                            });
-                        }
+                } else if lane.vol_id != 0
+                    && let Some(f) = lane.file.take()
+                {
+                    if lane.dirty_sync {
+                        let t = Instant::now();
+                        let _ = f.sync_data();
+                        crate::telemetry::record_writer_fdatasync(t.elapsed());
+                        lane.dirty_sync = false;
+                    }
+                    if let Ok(meta) = f.metadata() {
+                        updates.push(UnsealedPackBytes {
+                            vol_id: lane.vol_id,
+                            apparent_bytes: meta.len(),
+                            allocated_bytes: file_allocated_bytes(&meta),
+                        });
                     }
                 }
             }
@@ -3054,11 +3053,10 @@ impl LaneDriverCtx {
                     sealed_pack,
                     created_pack,
                     items,
-                }) {
-                    if let CommitCmd::PackBatchCommitted { items, .. } = err.0 {
-                        for it in items {
-                            let _ = it.reply.send(Err(StorageError::Cancelled));
-                        }
+                }) && let CommitCmd::PackBatchCommitted { items, .. } = err.0
+                {
+                    for it in items {
+                        let _ = it.reply.send(Err(StorageError::Cancelled));
                     }
                 }
             }
@@ -4529,6 +4527,7 @@ fn fail_replies(replies: Vec<BatchReply>, msg: &str) {
 mod tests {
     use super::*;
     use crate::storage::pack_format::PACK_FILE_HEADER_LEN;
+    use std::io::Read;
 
     fn test_cfg(pack_target_size: u64) -> LocalRepoConfig {
         LocalRepoConfig {
@@ -5335,7 +5334,7 @@ mod tests {
                 }));
             }
         }
-        let mut ok_per_unique = vec![0usize; 12];
+        let mut ok_per_unique = [0usize; 12];
         for f in futs {
             let (idx, _is_dup_task, res) = f.await.unwrap();
             match res {
@@ -5456,7 +5455,7 @@ mod tests {
         cfg.punch_hole_min_bytes = 512 * 1024;
         let repo = LocalRepo::open(&repo_dir, cfg, fd_cache).unwrap();
 
-        let mut big = vec![0u8; 2 * 1024 * 1024];
+        let mut big = vec![0u8; 6 * 1024 * 1024];
         for (i, b) in big.iter_mut().enumerate() {
             *b = ((i * 29 + 3) & 0xff) as u8;
         }

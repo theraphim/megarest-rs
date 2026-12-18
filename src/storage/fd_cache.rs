@@ -817,7 +817,7 @@ mod tests {
         let hdr_start = 16u64;
         let payload_len = 2 * 1024 * 1024u64; // 2 MiB
         f.write_all(&vec![0x11u8; hdr_start as usize]).unwrap();
-        f.write_all(&vec![0x22u8; NEEDLE_HEADER_LEN]).unwrap();
+        f.write_all(&[0x22u8; NEEDLE_HEADER_LEN]).unwrap();
         f.write_all(&vec![0x33u8; payload_len as usize]).unwrap();
         f.write_all(&vec![0x44u8; 256]).unwrap();
         f.sync_data().unwrap();
