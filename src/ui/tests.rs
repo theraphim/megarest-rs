@@ -467,7 +467,23 @@ async fn ui_end_to_end_tabs_security_sse_confirmations_and_actions() {
     assert_eq!(st, StatusCode::UNAUTHORIZED);
     assert!(extract_cookie(&hdr, SESSION_COOKIE_NAME).unwrap().is_empty());
 
-    // 6. Login as op & test all 5 tabs (HTML + ?format=json)
+    // 6. Login as op & issue a real POST so /requests displays Bytes + phase timing breakdown
+    let probe_payload = vec![0x5Au8; 4096];
+    let probe_hex = hex::encode(Sha256::digest(&probe_payload));
+    let auth_basic = base64::engine::general_purpose::STANDARD.encode("restic:repo-pass");
+    let (st, _, _) = send(
+        h.main_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/backup/localgrp/host01/data/{probe_hex}"))
+            .header("authorization", format!("Basic {auth_basic}"))
+            .header("content-length", probe_payload.len().to_string())
+            .body(Full::new(Bytes::from(probe_payload)))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
     let (st, hdr, _) = send(
         h.ui_addr,
         Request::builder()
@@ -504,6 +520,11 @@ async fn ui_end_to_end_tabs_security_sse_confirmations_and_actions() {
         .await;
         assert_eq!(st, StatusCode::OK, "HTML {path}");
         assert!(!html_body.is_empty());
+        if path == "/requests" {
+            let html = std::str::from_utf8(&html_body).unwrap();
+            assert!(html.contains("<th>Bytes</th>"));
+            assert!(html.contains("read ") && html.contains("store "));
+        }
 
         let (st, _, json_body) = send(
             h.ui_addr,
@@ -516,7 +537,19 @@ async fn ui_end_to_end_tabs_security_sse_confirmations_and_actions() {
         )
         .await;
         assert_eq!(st, StatusCode::OK, "JSON {path}");
-        let _: serde_json::Value = serde_json::from_slice(&json_body).unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&json_body).unwrap();
+        if path == "/requests" {
+            let recent = val["recent"].as_array().unwrap();
+            let put_entry = recent
+                .iter()
+                .find(|e| e["op"] == "put_blob" && e["group"] == "localgrp")
+                .expect("put_blob entry present in /requests?format=json");
+            assert_eq!(put_entry["bytes_in"].as_u64(), Some(4096));
+            assert!(put_entry["body_read_ms"].as_u64().is_some());
+            assert!(put_entry["body_read_us"].as_u64().is_some());
+            assert!(put_entry["storage_ms"].as_u64().is_some());
+            assert!(put_entry["storage_us"].as_u64().is_some());
+        }
     }
 
     // Pack detail route

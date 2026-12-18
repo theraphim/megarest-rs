@@ -32,7 +32,7 @@
   <div class="card-header fw-semibold">Recent Requests (Newest First, Queries &amp; Secrets Redacted)</div>
   <div class="table-responsive">
     <table class="table table-sm table-striped mb-0 tabular-nums">
-      <thead><tr><th>Time</th><th>Status</th><th>Method</th><th>Op</th><th>Group/Repo</th><th>Duration</th><th>Path</th></tr></thead>
+      <thead><tr><th>Time</th><th>Status</th><th>Method</th><th>Op</th><th>Group/Repo</th><th>Bytes</th><th>Duration</th><th>Path</th></tr></thead>
       <tbody>
         {% for r in snapshot.recent %}
         <tr>
@@ -41,12 +41,18 @@
           <td>{{ r.method }}</td>
           <td>{{ r.op.as_str() }}</td>
           <td>{% if !r.group.is_empty() %}{{ r.group }}/{{ r.repo }}{% endif %}</td>
-          <td>{{ r.duration_ms }} ms</td>
+          <td class="text-nowrap">{{ r.bytes_summary() }}</td>
+          <td class="text-nowrap">
+            {{ r.duration_ms }} ms
+            {% if let Some(phase) = r.phase_timing_summary() %}
+            <div class="small text-body-secondary">{{ phase }}</div>
+            {% endif %}
+          </td>
           <td><code>{{ r.path }}</code></td>
         </tr>
         {% endfor %}
         {% if snapshot.recent.is_empty() %}
-        <tr><td colspan="7" class="text-center text-body-secondary py-3">No matching requests</td></tr>
+        <tr><td colspan="8" class="text-center text-body-secondary py-3">No matching requests</td></tr>
         {% endif %}
       </tbody>
     </table>

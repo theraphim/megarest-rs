@@ -36,7 +36,8 @@ use super::redb_index::{
 };
 use super::{
     unix_now_secs, BlobEntry, CompactOptions, CompactProgress, CompactReport, ObjectId,
-    ObjectKind, ObjectRepo, PackSummary, RepoStats, StorageError, VerifyProgress, VerifyReport,
+    ObjectKind, ObjectRepo, PackSummary, RepoStats, StorageError, UploadTimings, VerifyProgress,
+    VerifyReport,
 };
 
 const IO_BUF_BYTES: usize = 256 * 1024;
@@ -1030,6 +1031,22 @@ impl LocalRepo {
             .await
     }
 
+    pub async fn put_blob_from_reader_timed<R: AsyncRead + Unpin>(
+        &self,
+        id: ObjectId,
+        expected_len: Option<u64>,
+        reader: R,
+    ) -> (Result<(), StorageError>, UploadTimings) {
+        self.put_blob_from_reader_with_origin_timed(
+            id,
+            expected_len,
+            reader,
+            WriteOrigin::Local,
+            false,
+        )
+        .await
+    }
+
     pub async fn put_replicated_blob_from_reader<R: AsyncRead + Unpin>(
         &self,
         id: ObjectId,
@@ -1169,55 +1186,156 @@ impl LocalRepo {
         &self,
         id: ObjectId,
         expected_len: Option<u64>,
-        mut reader: R,
+        reader: R,
         origin: WriteOrigin,
         replace_corrupt: bool,
     ) -> Result<(), StorageError> {
+        self.put_blob_from_reader_with_origin_timed(id, expected_len, reader, origin, replace_corrupt)
+            .await
+            .0
+    }
+
+    async fn put_blob_from_reader_with_origin_timed<R: AsyncRead + Unpin>(
+        &self,
+        id: ObjectId,
+        expected_len: Option<u64>,
+        mut reader: R,
+        origin: WriteOrigin,
+        replace_corrupt: bool,
+    ) -> (Result<(), StorageError>, UploadTimings) {
         if self.closed.load(Ordering::Acquire) {
-            return Err(StorageError::Cancelled);
+            return (Err(StorageError::Cancelled), UploadTimings::default());
         }
         if let Some(len) = expected_len
             && len > self.cfg.max_upload_size
         {
-            return Err(StorageError::PayloadTooLarge(len));
+            return (Err(StorageError::PayloadTooLarge(len)), UploadTimings::default());
         }
 
         if id.kind == ObjectKind::Locks {
-            let digest = id
-                .id
-                .ok_or_else(|| StorageError::InvalidInput("lock missing SHA-256 id".to_string()))?;
-            if self.index.get_lock_size(&digest)?.is_some() {
-                return Err(StorageError::AlreadyExists(format!(
-                    "lock {}",
-                    hex::encode(digest)
-                )));
+            let digest = match id.id {
+                Some(d) => d,
+                None => {
+                    return (
+                        Err(StorageError::InvalidInput("lock missing SHA-256 id".to_string())),
+                        UploadTimings::default(),
+                    );
+                }
+            };
+            match self.index.get_lock_size(&digest) {
+                Ok(Some(_)) => {
+                    return (
+                        Err(StorageError::AlreadyExists(format!(
+                            "lock {}",
+                            hex::encode(digest)
+                        ))),
+                        UploadTimings::default(),
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => return (Err(e), UploadTimings::default()),
             }
-            let staged = self.stage_upload(&mut reader, expected_len).await?;
+            let t_read = Instant::now();
+            let staged = match self.stage_upload(&mut reader, expected_len).await {
+                Ok(s) => s,
+                Err(e) => {
+                    return (
+                        Err(e),
+                        UploadTimings {
+                            body_read: t_read.elapsed(),
+                            storage: Duration::ZERO,
+                        },
+                    );
+                }
+            };
+            let body_read = t_read.elapsed();
             if staged.sha256() != digest {
-                return Err(StorageError::ChecksumMismatch);
+                return (
+                    Err(StorageError::ChecksumMismatch),
+                    UploadTimings {
+                        body_read,
+                        storage: Duration::ZERO,
+                    },
+                );
             }
+            let t_store = Instant::now();
             let data = match staged.payload {
                 StagedPayload::Mem(v) => v,
-                StagedPayload::File { guard, .. } => fs::read(guard.path())?,
+                StagedPayload::File { guard, .. } => match fs::read(guard.path()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return (
+                            Err(StorageError::Io(e)),
+                            UploadTimings {
+                                body_read,
+                                storage: t_store.elapsed(),
+                            },
+                        );
+                    }
+                },
             };
             let (tx, rx) = oneshot::channel();
-            self.commit_tx
+            if self
+                .commit_tx
                 .send(CommitCmd::PutLock {
                     id: digest,
                     data,
                     reply: tx,
                 })
-                .map_err(|_| StorageError::Cancelled)?;
-            return rx.await.map_err(|_| StorageError::Cancelled)?;
+                .is_err()
+            {
+                return (
+                    Err(StorageError::Cancelled),
+                    UploadTimings {
+                        body_read,
+                        storage: t_store.elapsed(),
+                    },
+                );
+            }
+            let res = rx.await.map_err(|_| StorageError::Cancelled).and_then(|r| r);
+            return (
+                res,
+                UploadTimings {
+                    body_read,
+                    storage: t_store.elapsed(),
+                },
+            );
         }
 
-        if !replace_corrupt && id.kind.is_immutable() && self.index.get_blob(&id)?.is_some() {
-            return Err(StorageError::AlreadyExists(format!("{id:?}")));
+        if !replace_corrupt && id.kind.is_immutable() {
+            match self.index.get_blob(&id) {
+                Ok(Some(_)) => {
+                    return (
+                        Err(StorageError::AlreadyExists(format!("{id:?}"))),
+                        UploadTimings::default(),
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => return (Err(e), UploadTimings::default()),
+            }
         }
 
-        let staged = self.stage_upload(&mut reader, expected_len).await?;
-        self.commit_staged_non_lock_blob(id, expected_len, staged, origin, replace_corrupt)
-            .await
+        let t_read = Instant::now();
+        let staged = match self.stage_upload(&mut reader, expected_len).await {
+            Ok(s) => s,
+            Err(e) => {
+                return (
+                    Err(e),
+                    UploadTimings {
+                        body_read: t_read.elapsed(),
+                        storage: Duration::ZERO,
+                    },
+                );
+            }
+        };
+        let body_read = t_read.elapsed();
+
+        let t_store = Instant::now();
+        let res = self
+            .commit_staged_non_lock_blob(id, expected_len, staged, origin, replace_corrupt)
+            .await;
+        let storage = t_store.elapsed();
+        (res, UploadTimings { body_read, storage })
     }
 
     async fn stage_upload<R: AsyncRead + Unpin>(

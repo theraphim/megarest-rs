@@ -11,7 +11,7 @@ pub mod s3_repo;
 pub mod verify;
 
 use std::fmt;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use thiserror::Error;
@@ -313,6 +313,12 @@ impl VerifyReport {
     pub fn corrupt_count(&self) -> usize {
         self.corrupt_items.len()
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UploadTimings {
+    pub body_read: Duration,
+    pub storage: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

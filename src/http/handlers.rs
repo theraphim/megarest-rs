@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use bytes::Bytes;
@@ -36,6 +36,7 @@ use crate::telemetry;
 use super::ranges::{RangeError, RangeOutcome, parse_single_byte_range};
 use super::telemetry::{
     HttpOp, HttpTelemetry, ListenerDescription, ListenerKind, ListenerPolicy, PeerInfo,
+    RequestPhaseTimings,
 };
 
 const MAX_UI_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -290,6 +291,7 @@ struct HandlerOutcome {
     bytes_in: u64,
     bytes_out: u64,
     error_detail: Option<String>,
+    timings: RequestPhaseTimings,
 }
 
 impl HandlerOutcome {
@@ -307,6 +309,7 @@ impl HandlerOutcome {
             bytes_in: 0,
             bytes_out: 0,
             error_detail,
+            timings: RequestPhaseTimings::default(),
         }
     }
 }
@@ -368,7 +371,7 @@ pub async fn handle_request_with_meta(
         outcome.bytes_out,
     );
 
-    guard.finish(
+    guard.finish_with_timings(
         status_u16,
         outcome.op,
         &outcome.post_auth_group,
@@ -376,6 +379,7 @@ pub async fn handle_request_with_meta(
         outcome.bytes_in,
         outcome.bytes_out,
         outcome.error_detail,
+        outcome.timings,
     );
 
     outcome.resp
@@ -455,6 +459,7 @@ async fn forward_to_ui_router(
         post_auth_repo: String::new(),
         bytes_in,
         bytes_out,
+        timings: RequestPhaseTimings::default(),
     }
 }
 
@@ -672,6 +677,7 @@ fn handle_metrics(state: &Arc<AppState>, method: &Method) -> HandlerOutcome {
         bytes_in: 0,
         bytes_out: if method == Method::HEAD { 0 } else { len as u64 },
         error_detail: None,
+        timings: RequestPhaseTimings::default(),
     }
 }
 
@@ -1007,6 +1013,7 @@ async fn execute_authenticated_repo_request(
         repo: repo.clone(),
     };
 
+    let mut timings = RequestPhaseTimings::default();
     let (resp, bytes_in, bytes_out, err_detail) = match &group_cfg.backend {
         EffectiveBackend::Local { pack_target_size } => {
             dispatch_local(
@@ -1018,6 +1025,7 @@ async fn execute_authenticated_repo_request(
                 method,
                 target,
                 req,
+                &mut timings,
             )
             .await
         }
@@ -1034,6 +1042,7 @@ async fn execute_authenticated_repo_request(
                     bytes_in: 0,
                     bytes_out: 0,
                     error_detail: Some("S3 client missing".to_string()),
+                    timings,
                 };
             };
             dispatch_s3(
@@ -1045,6 +1054,7 @@ async fn execute_authenticated_repo_request(
                 method,
                 target,
                 req,
+                &mut timings,
             )
             .await
         }
@@ -1058,6 +1068,7 @@ async fn execute_authenticated_repo_request(
         bytes_in,
         bytes_out,
         error_detail: err_detail,
+        timings,
     }
 }
 
@@ -1071,6 +1082,7 @@ async fn dispatch_local(
     method: &Method,
     target: BackupTarget,
     req: Request<hyper::body::Incoming>,
+    timings: &mut RequestPhaseTimings,
 ) -> (Response<MegaBody>, u64, u64, Option<String>) {
     let local = state.storage.local();
     let repl = if replicate {
@@ -1258,6 +1270,7 @@ async fn dispatch_local(
                         obj_id,
                         size,
                         range_plan,
+                        timings,
                     )
                     .await
                 }
@@ -1292,14 +1305,16 @@ async fn dispatch_local(
                         } else {
                             state.storage.storage_cfg().max_upload_size
                         };
-                        let data = match read_incoming_body_limited(
+                        let t_read = Instant::now();
+                        let read_res = read_incoming_body_limited(
                             req.into_body(),
                             expected_len,
                             max_bytes,
                             &bytes_counter,
                         )
-                        .await
-                        {
+                        .await;
+                        timings.body_read = Some(t_read.elapsed());
+                        let data = match read_res {
                             Ok(b) => b,
                             Err(e) => {
                                 let bytes_in = bytes_counter.load(Ordering::Relaxed);
@@ -1310,7 +1325,10 @@ async fn dispatch_local(
                         let bytes_in = bytes_counter.load(Ordering::Relaxed);
 
                         if obj_id.kind == ObjectKind::Config {
-                            match r.sync_put_config(repo_key, pack_target_size, &data).await {
+                            let t_store = Instant::now();
+                            let sync_res = r.sync_put_config(repo_key, pack_target_size, &data).await;
+                            timings.storage = Some(t_store.elapsed());
+                            match sync_res {
                                 Ok(()) => {
                                     return (
                                         Response::builder()
@@ -1331,20 +1349,24 @@ async fn dispatch_local(
                         }
 
                         // `Locks` on replicated repo: commit locally, then best-effort 2s peer mirror.
+                        let t_store = Instant::now();
                         let guard2 = match local.open_repo(repo_key, pack_target_size).await {
                             Ok(g) => g,
                             Err(e) => {
+                                timings.storage = Some(t_store.elapsed());
                                 let (resp, _, _, msg) = map_storage_error(&e, false);
                                 return (resp, bytes_in, 0, msg);
                             }
                         };
-                        match guard2.put_blob_bytes(obj_id, &data).await {
+                        let put_res = guard2.put_blob_bytes(obj_id, &data).await;
+                        match put_res {
                             Ok(()) => {
                                 drop(guard2);
                                 state.storage.note_local_bytes_written(bytes_in);
                                 if let Some(digest) = obj_id.id {
                                     r.mirror_lock_put(repo_key, digest, &data).await;
                                 }
+                                timings.storage = Some(t_store.elapsed());
                                 return (
                                     Response::builder()
                                         .status(StatusCode::OK)
@@ -1357,6 +1379,7 @@ async fn dispatch_local(
                                 );
                             }
                             Err(e) => {
+                                timings.storage = Some(t_store.elapsed());
                                 let (resp, _, _, msg) = map_storage_error(&e, false);
                                 return (resp, bytes_in, 0, msg);
                             }
@@ -1365,9 +1388,11 @@ async fn dispatch_local(
 
                     let reader =
                         IncomingBodyReader::new(req.into_body(), Arc::clone(&bytes_counter));
-                    let res = guard
-                        .put_blob_from_reader(obj_id, expected_len, reader)
+                    let (res, up_timings) = guard
+                        .put_blob_from_reader_timed(obj_id, expected_len, reader)
                         .await;
+                    timings.body_read = Some(up_timings.body_read);
+                    timings.storage = Some(up_timings.storage);
                     let bytes_in = bytes_counter.load(Ordering::Relaxed);
                     match res {
                         Ok(()) => {
@@ -1398,6 +1423,7 @@ async fn dispatch_local(
                 Method::DELETE => {
                     if let Some(r) = repl {
                         if obj_id.kind == ObjectKind::Locks {
+                            let t_store = Instant::now();
                             let local_res = guard.delete_blob(&obj_id).await;
                             drop(guard);
                             let peer_deleted = if let Some(digest) = obj_id.id {
@@ -1405,6 +1431,7 @@ async fn dispatch_local(
                             } else {
                                 false
                             };
+                            timings.storage = Some(t_store.elapsed());
                             match local_res {
                                 Ok(_) => {
                                     state.storage.invalidate_free_bytes_cache();
@@ -1436,8 +1463,10 @@ async fn dispatch_local(
                             }
                         } else {
                             drop(guard);
-                            return match r.sync_delete_blob(repo_key, pack_target_size, &obj_id).await
-                            {
+                            let t_store = Instant::now();
+                            let del_res = r.sync_delete_blob(repo_key, pack_target_size, &obj_id).await;
+                            timings.storage = Some(t_store.elapsed());
+                            return match del_res {
                                 Ok(_) => (
                                     Response::builder()
                                         .status(StatusCode::OK)
@@ -1453,7 +1482,10 @@ async fn dispatch_local(
                         }
                     }
 
-                    match guard.delete_blob(&obj_id).await {
+                    let t_store = Instant::now();
+                    let del_res = guard.delete_blob(&obj_id).await;
+                    timings.storage = Some(t_store.elapsed());
+                    match del_res {
                         Ok(_) => {
                             state.storage.invalidate_free_bytes_cache();
                             (
@@ -1519,6 +1551,7 @@ fn serve_full_or_partial_bytes(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_local_blob_get(
     repo_key: &ObjectRepo,
     pack_target_size: u64,
@@ -1527,6 +1560,7 @@ async fn serve_local_blob_get(
     obj_id: ObjectId,
     mut size: u64,
     mut range_plan: RangeOutcome,
+    timings: &mut RequestPhaseTimings,
 ) -> (Response<MegaBody>, u64, u64, Option<String>) {
     let (start, mut len, partial_end) = match range_plan {
         RangeOutcome::IgnoreServeFull => (0u64, size, None),
@@ -1536,6 +1570,7 @@ async fn serve_local_blob_get(
         } => (start, end_inclusive - start + 1, Some(end_inclusive)),
     };
 
+    let t_store = Instant::now();
     let rx = match guard.stream_blob_range(&obj_id, start, len).await {
         Ok(rx) => rx,
         Err(
@@ -1557,14 +1592,22 @@ async fn serve_local_blob_get(
                 }
                 match guard.stream_blob_range(&obj_id, start, len).await {
                     Ok(rx2) => rx2,
-                    Err(e2) => return map_storage_error(&e2, false),
+                    Err(e2) => {
+                        timings.storage = Some(t_store.elapsed());
+                        return map_storage_error(&e2, false);
+                    }
                 }
             } else {
+                timings.storage = Some(t_store.elapsed());
                 return map_storage_error(&e, false);
             }
         }
-        Err(e) => return map_storage_error(&e, false),
+        Err(e) => {
+            timings.storage = Some(t_store.elapsed());
+            return map_storage_error(&e, false);
+        }
     };
+    timings.storage = Some(t_store.elapsed());
 
     match range_plan {
         RangeOutcome::IgnoreServeFull => {
@@ -1652,6 +1695,7 @@ async fn dispatch_s3(
     method: &Method,
     target: BackupTarget,
     req: Request<hyper::body::Incoming>,
+    timings: &mut RequestPhaseTimings,
 ) -> (Response<MegaBody>, u64, u64, Option<String>) {
     match target {
         BackupTarget::RepoRoot => match *method {
@@ -1717,9 +1761,14 @@ async fn dispatch_s3(
                         .and_then(|v| v.to_str().ok())
                         .map(ToOwned::to_owned);
                     if let Some(h) = range_hdr {
-                        let size = match s3.head_blob(repo, &obj_id).await {
+                        let t_store = Instant::now();
+                        let head_res = s3.head_blob(repo, &obj_id).await;
+                        let size = match head_res {
                             Ok(s) => s,
-                            Err(e) => return map_storage_error(&e, true),
+                            Err(e) => {
+                                timings.storage = Some(t_store.elapsed());
+                                return map_storage_error(&e, true);
+                            }
                         };
                         match parse_single_byte_range(&h, size) {
                             Ok(RangeOutcome::Partial {
@@ -1727,7 +1776,10 @@ async fn dispatch_s3(
                                 end_inclusive,
                             }) => {
                                 let len = end_inclusive - start + 1;
-                                match s3.open_get(repo, &obj_id, Some(start..end_inclusive + 1)).await {
+                                let get_res =
+                                    s3.open_get(repo, &obj_id, Some(start..end_inclusive + 1)).await;
+                                timings.storage = Some(t_store.elapsed());
+                                match get_res {
                                     Ok(s) => {
                                         let resp = Response::builder()
                                             .status(StatusCode::PARTIAL_CONTENT)
@@ -1750,7 +1802,9 @@ async fn dispatch_s3(
                                 }
                             }
                             Ok(RangeOutcome::IgnoreServeFull) => {
-                                match s3.open_get(repo, &obj_id, None).await {
+                                let get_res = s3.open_get(repo, &obj_id, None).await;
+                                timings.storage = Some(t_store.elapsed());
+                                match get_res {
                                     Ok(s) => {
                                         let total = s.total_size;
                                         let resp = Response::builder()
@@ -1769,18 +1823,25 @@ async fn dispatch_s3(
                                     Err(e) => map_storage_error(&e, true),
                                 }
                             }
-                            Err(RangeError::BadRequest(msg)) => (
-                                status_text(StatusCode::BAD_REQUEST, msg),
-                                0,
-                                0,
-                                Some(msg.to_string()),
-                            ),
+                            Err(RangeError::BadRequest(msg)) => {
+                                timings.storage = Some(t_store.elapsed());
+                                (
+                                    status_text(StatusCode::BAD_REQUEST, msg),
+                                    0,
+                                    0,
+                                    Some(msg.to_string()),
+                                )
+                            }
                             Err(RangeError::NotSatisfiable { size }) => {
+                                timings.storage = Some(t_store.elapsed());
                                 range_not_satisfiable_resp(size)
                             }
                         }
                     } else {
-                        match s3.open_get(repo, &obj_id, None).await {
+                        let t_store = Instant::now();
+                        let get_res = s3.open_get(repo, &obj_id, None).await;
+                        timings.storage = Some(t_store.elapsed());
+                        match get_res {
                             Ok(s) => {
                                 let total = s.total_size;
                                 let resp = Response::builder()
@@ -1823,9 +1884,11 @@ async fn dispatch_s3(
                     let bytes_counter = Arc::new(AtomicU64::new(0));
                     let reader =
                         IncomingBodyReader::new(req.into_body(), Arc::clone(&bytes_counter));
-                    let res = s3
-                        .put_blob_from_reader(repo, obj_id, expected_len, reader)
+                    let (res, up_timings) = s3
+                        .put_blob_from_reader_timed(repo, obj_id, expected_len, reader)
                         .await;
+                    timings.body_read = Some(up_timings.body_read);
+                    timings.storage = Some(up_timings.storage);
                     let bytes_in = bytes_counter.load(Ordering::Relaxed);
                     match res {
                         Ok(()) => (
@@ -1844,19 +1907,24 @@ async fn dispatch_s3(
                         }
                     }
                 }
-                Method::DELETE => match s3.delete_blob(repo, &obj_id).await {
-                    Ok(_) => (
-                        Response::builder()
-                            .status(StatusCode::OK)
-                            .header(CONTENT_LENGTH, "0")
-                            .body(MegaBody::empty())
-                            .unwrap(),
-                        0,
-                        0,
-                        None,
-                    ),
-                    Err(e) => map_storage_error(&e, true),
-                },
+                Method::DELETE => {
+                    let t_store = Instant::now();
+                    let del_res = s3.delete_blob(repo, &obj_id).await;
+                    timings.storage = Some(t_store.elapsed());
+                    match del_res {
+                        Ok(_) => (
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_LENGTH, "0")
+                                .body(MegaBody::empty())
+                                .unwrap(),
+                            0,
+                            0,
+                            None,
+                        ),
+                        Err(e) => map_storage_error(&e, true),
+                    }
+                }
                 _ => (
                     status_text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
                     0,

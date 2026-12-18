@@ -13,7 +13,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::StreamExt;
@@ -33,8 +33,8 @@ use crate::config::StorageConfig;
 use crate::hash::Sha256Hasher;
 
 use super::{
-    BlobEntry, ObjectId, ObjectKind, ObjectRepo, RepoStats, StorageError, VerifyProgress,
-    VerifyReport, parse_hex_sha256, unix_now_secs, validate_repo_or_group_name,
+    BlobEntry, ObjectId, ObjectKind, ObjectRepo, RepoStats, StorageError, UploadTimings,
+    VerifyProgress, VerifyReport, parse_hex_sha256, unix_now_secs, validate_repo_or_group_name,
 };
 
 const IO_BUF_BYTES: usize = 256 * 1024;
@@ -513,16 +513,36 @@ impl S3GroupClient {
         repo: &str,
         id: ObjectId,
         expected_len: Option<u64>,
-        mut reader: R,
+        reader: R,
     ) -> Result<(), StorageError> {
-        validate_repo_or_group_name(repo).map_err(StorageError::InvalidInput)?;
+        self.put_blob_from_reader_timed(repo, id, expected_len, reader)
+            .await
+            .0
+    }
+
+    /// Timed variant of [`Self::put_blob_from_reader`], accumulating `body_read` and S3 `storage`
+    /// wait durations separately.
+    pub async fn put_blob_from_reader_timed<R: AsyncRead + Unpin>(
+        &self,
+        repo: &str,
+        id: ObjectId,
+        expected_len: Option<u64>,
+        mut reader: R,
+    ) -> (Result<(), StorageError>, UploadTimings) {
+        let mut timings = UploadTimings::default();
+        if let Err(e) = validate_repo_or_group_name(repo) {
+            return (Err(StorageError::InvalidInput(e)), timings);
+        }
         if let Some(len) = expected_len
             && len > self.max_upload_size
         {
-            return Err(StorageError::PayloadTooLarge(len));
+            return (Err(StorageError::PayloadTooLarge(len)), timings);
         }
 
-        let path = self.object_path(repo, &id)?;
+        let path = match self.object_path(repo, &id) {
+            Ok(p) => p,
+            Err(e) => return (Err(e), timings),
+        };
         let mut hasher = Sha256Hasher::new();
         let mut buf = vec![0u8; IO_BUF_BYTES];
         let mut mem = Vec::new();
@@ -530,16 +550,21 @@ impl S3GroupClient {
         let mut multipart: Option<Box<dyn object_store::MultipartUpload>> = None;
 
         loop {
-            let n = match reader.read(&mut buf).await {
+            let t_read = Instant::now();
+            let read_res = reader.read(&mut buf).await;
+            timings.body_read += t_read.elapsed();
+            let n = match read_res {
                 Ok(n) => n,
                 Err(e) => {
                     if let Some(mut up) = multipart {
+                        let t_s3 = Instant::now();
                         let _ = up.abort().await;
+                        timings.storage += t_s3.elapsed();
                         self.counters
                             .multipart_abort
                             .fetch_add(1, Ordering::Relaxed);
                     }
-                    return Err(StorageError::Io(e));
+                    return (Err(StorageError::Io(e)), timings);
                 }
             };
             if n == 0 {
@@ -549,14 +574,19 @@ impl S3GroupClient {
                 Some(v) if v <= self.max_upload_size => v,
                 _ => {
                     if let Some(mut up) = multipart {
+                        let t_s3 = Instant::now();
                         let _ = up.abort().await;
+                        timings.storage += t_s3.elapsed();
                         self.counters
                             .multipart_abort
                             .fetch_add(1, Ordering::Relaxed);
                     }
-                    return Err(StorageError::PayloadTooLarge(
-                        total_len.saturating_add(n as u64),
-                    ));
+                    return (
+                        Err(StorageError::PayloadTooLarge(
+                            total_len.saturating_add(n as u64),
+                        )),
+                        timings,
+                    );
                 }
             };
 
@@ -567,13 +597,21 @@ impl S3GroupClient {
                 mem.extend_from_slice(slice);
                 while mem.len() >= MULTIPART_PART_BYTES {
                     let chunk: Vec<u8> = mem.drain(..MULTIPART_PART_BYTES).collect();
-                    if let Err(e) = up.put_part(PutPayload::from(Bytes::from(chunk))).await {
+                    let t_s3 = Instant::now();
+                    let part_res = up.put_part(PutPayload::from(Bytes::from(chunk))).await;
+                    timings.storage += t_s3.elapsed();
+                    if let Err(e) = part_res {
+                        let t_abort = Instant::now();
                         let _ = up.abort().await;
+                        timings.storage += t_abort.elapsed();
                         self.counters
                             .multipart_abort
                             .fetch_add(1, Ordering::Relaxed);
                         self.counters.multipart_err.fetch_add(1, Ordering::Relaxed);
-                        return Err(StorageError::Other(format!("s3 multipart part {path}: {e}")));
+                        return (
+                            Err(StorageError::Other(format!("s3 multipart part {path}: {e}"))),
+                            timings,
+                        );
                     }
                 }
             } else if (mem.len() as u64) + (n as u64) <= self.stage_mem_limit {
@@ -581,33 +619,59 @@ impl S3GroupClient {
             } else {
                 // Exceeded RAM staging limit: switch to streaming multipart upload.
                 if id.kind.is_immutable() {
-                    match self.store.head(&path).await {
+                    let t_s3 = Instant::now();
+                    let head_res = self.store.head(&path).await;
+                    timings.storage += t_s3.elapsed();
+                    match head_res {
                         Ok(_) => {
                             self.counters.put_exists.fetch_add(1, Ordering::Relaxed);
-                            return Err(StorageError::AlreadyExists(format!("s3 object {path}")));
+                            return (
+                                Err(StorageError::AlreadyExists(format!("s3 object {path}"))),
+                                timings,
+                            );
                         }
                         Err(object_store::Error::NotFound { .. }) => {}
                         Err(e) => {
                             self.counters.head_err.fetch_add(1, Ordering::Relaxed);
-                            return Err(StorageError::Other(format!("s3 head {path}: {e}")));
+                            return (
+                                Err(StorageError::Other(format!("s3 head {path}: {e}"))),
+                                timings,
+                            );
                         }
                     }
                 }
 
-                let mut up = self.store.put_multipart(&path).await.map_err(|e| {
-                    self.counters.multipart_err.fetch_add(1, Ordering::Relaxed);
-                    StorageError::Other(format!("s3 put_multipart {path}: {e}"))
-                })?;
+                let t_s3 = Instant::now();
+                let mp_res = self.store.put_multipart(&path).await;
+                timings.storage += t_s3.elapsed();
+                let mut up = match mp_res {
+                    Ok(u) => u,
+                    Err(e) => {
+                        self.counters.multipart_err.fetch_add(1, Ordering::Relaxed);
+                        return (
+                            Err(StorageError::Other(format!("s3 put_multipart {path}: {e}"))),
+                            timings,
+                        );
+                    }
+                };
                 mem.extend_from_slice(slice);
                 while mem.len() >= MULTIPART_PART_BYTES {
                     let chunk: Vec<u8> = mem.drain(..MULTIPART_PART_BYTES).collect();
-                    if let Err(e) = up.put_part(PutPayload::from(Bytes::from(chunk))).await {
+                    let t_part = Instant::now();
+                    let part_res = up.put_part(PutPayload::from(Bytes::from(chunk))).await;
+                    timings.storage += t_part.elapsed();
+                    if let Err(e) = part_res {
+                        let t_abort = Instant::now();
                         let _ = up.abort().await;
+                        timings.storage += t_abort.elapsed();
                         self.counters
                             .multipart_abort
                             .fetch_add(1, Ordering::Relaxed);
                         self.counters.multipart_err.fetch_add(1, Ordering::Relaxed);
-                        return Err(StorageError::Other(format!("s3 multipart part {path}: {e}")));
+                        return (
+                            Err(StorageError::Other(format!("s3 multipart part {path}: {e}"))),
+                            timings,
+                        );
                     }
                 }
                 multipart = Some(up);
@@ -620,60 +684,82 @@ impl S3GroupClient {
             if let Some(expected) = id.id
                 && actual_sha != expected
             {
+                let t_abort = Instant::now();
                 let _ = up.abort().await;
+                timings.storage += t_abort.elapsed();
                 self.counters
                     .multipart_abort
                     .fetch_add(1, Ordering::Relaxed);
-                return Err(StorageError::ChecksumMismatch);
+                return (Err(StorageError::ChecksumMismatch), timings);
             }
             if let Some(len) = expected_len
                 && total_len != len
             {
+                let t_abort = Instant::now();
                 let _ = up.abort().await;
+                timings.storage += t_abort.elapsed();
                 self.counters
                     .multipart_abort
                     .fetch_add(1, Ordering::Relaxed);
-                return Err(StorageError::InvalidInput(format!(
-                    "Content-Length {len} does not match read body length {total_len}"
-                )));
+                return (
+                    Err(StorageError::InvalidInput(format!(
+                        "Content-Length {len} does not match read body length {total_len}"
+                    ))),
+                    timings,
+                );
             }
             if !mem.is_empty() {
                 let tail = Bytes::from(std::mem::take(&mut mem));
-                if let Err(e) = up.put_part(PutPayload::from(tail)).await {
+                let t_part = Instant::now();
+                let part_res = up.put_part(PutPayload::from(tail)).await;
+                timings.storage += t_part.elapsed();
+                if let Err(e) = part_res {
+                    let t_abort = Instant::now();
                     let _ = up.abort().await;
+                    timings.storage += t_abort.elapsed();
                     self.counters
                         .multipart_abort
                         .fetch_add(1, Ordering::Relaxed);
                     self.counters.multipart_err.fetch_add(1, Ordering::Relaxed);
-                    return Err(StorageError::Other(format!("s3 multipart tail {path}: {e}")));
+                    return (
+                        Err(StorageError::Other(format!("s3 multipart tail {path}: {e}"))),
+                        timings,
+                    );
                 }
             }
-            if let Err(e) = up.complete().await {
+            let t_comp = Instant::now();
+            let comp_res = up.complete().await;
+            timings.storage += t_comp.elapsed();
+            if let Err(e) = comp_res {
+                let t_abort = Instant::now();
                 let _ = up.abort().await;
+                timings.storage += t_abort.elapsed();
                 self.counters.multipart_err.fetch_add(1, Ordering::Relaxed);
-                return match e {
+                let mapped = match e {
                     object_store::Error::AlreadyExists { .. }
                     | object_store::Error::Precondition { .. } => {
-                        Err(StorageError::AlreadyExists(format!("s3 object {path}")))
+                        StorageError::AlreadyExists(format!("s3 object {path}"))
                     }
-                    other => Err(StorageError::Other(format!(
-                        "s3 multipart complete {path}: {other}"
-                    ))),
+                    other => StorageError::Other(format!("s3 multipart complete {path}: {other}")),
                 };
+                return (Err(mapped), timings);
             }
             self.counters.multipart_ok.fetch_add(1, Ordering::Relaxed);
         } else {
             if let Some(expected) = id.id
                 && actual_sha != expected
             {
-                return Err(StorageError::ChecksumMismatch);
+                return (Err(StorageError::ChecksumMismatch), timings);
             }
             if let Some(len) = expected_len
                 && total_len != len
             {
-                return Err(StorageError::InvalidInput(format!(
-                    "Content-Length {len} does not match read body length {total_len}"
-                )));
+                return (
+                    Err(StorageError::InvalidInput(format!(
+                        "Content-Length {len} does not match read body length {total_len}"
+                    ))),
+                    timings,
+                );
             }
             let mode = if id.kind.is_immutable() {
                 PutMode::Create
@@ -684,22 +770,30 @@ impl S3GroupClient {
                 mode,
                 ..Default::default()
             };
-            match self
+            let t_put = Instant::now();
+            let put_res = self
                 .store
                 .put_opts(&path, PutPayload::from(Bytes::from(mem)), opts)
-                .await
-            {
+                .await;
+            timings.storage += t_put.elapsed();
+            match put_res {
                 Ok(_) => {
                     self.counters.put_ok.fetch_add(1, Ordering::Relaxed);
                 }
                 Err(object_store::Error::AlreadyExists { .. })
                 | Err(object_store::Error::Precondition { .. }) => {
                     self.counters.put_exists.fetch_add(1, Ordering::Relaxed);
-                    return Err(StorageError::AlreadyExists(format!("s3 object {path}")));
+                    return (
+                        Err(StorageError::AlreadyExists(format!("s3 object {path}"))),
+                        timings,
+                    );
                 }
                 Err(e) => {
                     self.counters.put_err.fetch_add(1, Ordering::Relaxed);
-                    return Err(StorageError::Other(format!("s3 put {path}: {e}")));
+                    return (
+                        Err(StorageError::Other(format!("s3 put {path}: {e}"))),
+                        timings,
+                    );
                 }
             }
         }
@@ -710,7 +804,7 @@ impl S3GroupClient {
                 .invalidate_s3_object(&rk, ObjectKind::Config, [0; 32]);
         }
         self.record_put_stats(rk, id.kind, total_len);
-        Ok(())
+        (Ok(()), timings)
     }
 
     pub async fn list_blobs(

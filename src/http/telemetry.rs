@@ -162,6 +162,12 @@ impl HttpOp {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RequestPhaseTimings {
+    pub body_read: Option<Duration>,
+    pub storage: Option<Duration>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RequestLogEntry {
     pub id: u64,
@@ -174,6 +180,14 @@ pub struct RequestLogEntry {
     pub status: u16,
     pub duration_ms: u64,
     pub duration_us: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_read_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_read_us: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_us: Option<u64>,
     pub group: String,
     pub repo: String,
     pub listener_kind: ListenerKind,
@@ -182,6 +196,30 @@ pub struct RequestLogEntry {
     pub bytes_in: u64,
     pub bytes_out: u64,
     pub error_detail: Option<String>,
+}
+
+impl RequestLogEntry {
+    pub fn bytes_summary(&self) -> String {
+        match (self.bytes_in, self.bytes_out) {
+            (0, 0) => "-".to_string(),
+            (bi, 0) => format!("in {}", crate::config::human_bytes(bi)),
+            (0, bo) => format!("out {}", crate::config::human_bytes(bo)),
+            (bi, bo) => format!(
+                "in {} / out {}",
+                crate::config::human_bytes(bi),
+                crate::config::human_bytes(bo)
+            ),
+        }
+    }
+
+    pub fn phase_timing_summary(&self) -> Option<String> {
+        match (self.body_read_ms, self.storage_ms) {
+            (Some(r), Some(s)) => Some(format!("read {r} ms / store {s} ms")),
+            (Some(r), None) => Some(format!("read {r} ms")),
+            (None, Some(s)) => Some(format!("store {s} ms")),
+            (None, None) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -629,6 +667,29 @@ impl<'a> InFlightGuard<'a> {
     }
 
     pub fn finish(
+        self,
+        status: u16,
+        op: HttpOp,
+        group: &str,
+        repo: &str,
+        bytes_in: u64,
+        bytes_out: u64,
+        error_detail: Option<String>,
+    ) {
+        self.finish_with_timings(
+            status,
+            op,
+            group,
+            repo,
+            bytes_in,
+            bytes_out,
+            error_detail,
+            RequestPhaseTimings::default(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_with_timings(
         mut self,
         status: u16,
         op: HttpOp,
@@ -637,6 +698,7 @@ impl<'a> InFlightGuard<'a> {
         bytes_in: u64,
         bytes_out: u64,
         error_detail: Option<String>,
+        timings: RequestPhaseTimings,
     ) {
         self.finished = true;
         let elapsed = self.started.elapsed();
@@ -653,6 +715,10 @@ impl<'a> InFlightGuard<'a> {
             status,
             duration_ms: elapsed.as_millis() as u64,
             duration_us: elapsed.as_micros() as u64,
+            body_read_ms: timings.body_read.map(|d| d.as_millis() as u64),
+            body_read_us: timings.body_read.map(|d| d.as_micros() as u64),
+            storage_ms: timings.storage.map(|d| d.as_millis() as u64),
+            storage_us: timings.storage.map(|d| d.as_micros() as u64),
             group: group.to_string(),
             repo: repo.to_string(),
             listener_kind: self.listener_kind,
@@ -861,5 +927,56 @@ mod tests {
         let snap = tel.snapshot(None);
         let json = serde_json::to_string(&snap).unwrap();
         assert!(!json.contains("mr1_never_leak_this_token"));
+    }
+
+    #[test]
+    fn telemetry_records_optional_phase_timings_and_summaries() {
+        let tel = Arc::new(HttpTelemetry::new(Duration::from_millis(500)));
+        let peer = PeerInfo::default();
+        let policy = ListenerPolicy::main_storage(ListenerKind::Unix, false);
+
+        let g_timed = tel.begin_request("POST", "/backup/g/r/data/abcd", peer, policy, "req_timed");
+        g_timed.finish_with_timings(
+            200,
+            HttpOp::PutBlob,
+            "g",
+            "r",
+            2 * 1024 * 1024,
+            0,
+            None,
+            RequestPhaseTimings {
+                body_read: Some(Duration::from_micros(42_500)),
+                storage: Some(Duration::from_micros(7_250)),
+            },
+        );
+
+        let g_untimed = tel.begin_request("GET", "/backup/g/r/config", peer, policy, "req_plain");
+        g_untimed.finish(200, HttpOp::GetBlob, "g", "r", 0, 512, None);
+
+        let snap = tel.snapshot(None);
+        let timed = &snap.recent[1];
+        assert_eq!(timed.body_read_ms, Some(42));
+        assert_eq!(timed.body_read_us, Some(42_500));
+        assert_eq!(timed.storage_ms, Some(7));
+        assert_eq!(timed.storage_us, Some(7_250));
+        assert_eq!(timed.bytes_summary(), "in 2.00 MiB");
+        assert_eq!(
+            timed.phase_timing_summary().as_deref(),
+            Some("read 42 ms / store 7 ms")
+        );
+
+        let plain = &snap.recent[0];
+        assert_eq!(plain.body_read_ms, None);
+        assert_eq!(plain.storage_ms, None);
+        assert_eq!(plain.bytes_summary(), "out 512 B");
+        assert_eq!(plain.phase_timing_summary(), None);
+
+        let plain_json = serde_json::to_string(plain).unwrap();
+        assert!(!plain_json.contains("body_read_ms"));
+        assert!(!plain_json.contains("storage_ms"));
+
+        let timed_json = serde_json::to_string(timed).unwrap();
+        assert!(timed_json.contains("\"body_read_ms\":42"));
+        assert!(timed_json.contains("\"storage_us\":7250"));
     }
 }
