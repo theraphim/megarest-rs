@@ -777,6 +777,23 @@ pub fn record_reindex(trigger: &'static str) {
     metrics::counter!("megarest_reindex_total", "trigger" => trigger).increment(1);
 }
 
+pub fn record_writer_batch_size(count: usize) {
+    let _ = init_prometheus();
+    metrics::histogram!("megarest_writer_batch_size").record(count as f64);
+}
+
+pub fn record_writer_fdatasync(dur: Duration) {
+    let _ = init_prometheus();
+    metrics::histogram!("megarest_writer_fdatasync_duration_seconds").record(dur.as_secs_f64());
+}
+
+pub fn record_punch_hole_reclaimed(bytes: u64) {
+    if bytes > 0 {
+        let _ = init_prometheus();
+        metrics::counter!("megarest_punch_hole_reclaimed_bytes_total").increment(bytes);
+    }
+}
+
 pub fn record_auth_token_request(result: &'static str) {
     let _ = init_prometheus();
     metrics::counter!("megarest_auth_token_requests_total", "result" => result).increment(1);

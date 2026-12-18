@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use redb::ReadableTable;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio::sync::{mpsc, oneshot, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -22,7 +22,8 @@ use crate::config::{DurabilityMode, StorageConfig};
 use crate::hash::{Sha256Hasher, sha256_bytes};
 
 use super::fd_cache::{
-    file_allocated_bytes, pread_exact, pread_exact_into, punch_hole_interior, sync_dir, FdCache,
+    advise_dontneed_range, file_allocated_bytes, pread_exact, pread_exact_into,
+    punch_hole_interior, sync_dir, FdCache,
 };
 use super::pack_format::{
     pack_filename, scan_deletes_log, scan_pack_needles, write_pack_toc_and_footer, DeleteRecord,
@@ -40,6 +41,8 @@ use super::{
 };
 
 const IO_BUF_BYTES: usize = 256 * 1024;
+const STREAM_CHUNK_BYTES: usize = 512 * 1024;
+const DEFAULT_READ_IO_CONCURRENCY: usize = 64;
 const MAX_BATCH_COMMANDS: usize = 128;
 const MAX_BATCH_BYTES: u64 = 64 * 1024 * 1024;
 const REDB_DURABLE_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
@@ -305,6 +308,46 @@ impl Drop for CompactionFlagGuard {
     }
 }
 
+/// Tracks active streaming/verify readers per pack `vol_id` when `punch_hole` is enabled
+/// so background hole punching defers rather than zeroing blocks underneath an in-flight reader.
+#[derive(Default)]
+struct ActiveVolPins {
+    counts: parking_lot::Mutex<HashMap<u64, usize>>,
+}
+
+impl ActiveVolPins {
+    fn pin(self: &Arc<Self>, vol_id: u64) -> VolReadPin {
+        let mut guard = self.counts.lock();
+        *guard.entry(vol_id).or_insert(0) += 1;
+        VolReadPin {
+            vol_id,
+            pins: Arc::clone(self),
+        }
+    }
+
+    fn is_pinned(&self, vol_id: u64) -> bool {
+        self.counts.lock().contains_key(&vol_id)
+    }
+}
+
+struct VolReadPin {
+    vol_id: u64,
+    pins: Arc<ActiveVolPins>,
+}
+
+impl Drop for VolReadPin {
+    fn drop(&mut self) {
+        let mut guard = self.pins.counts.lock();
+        if let Some(cnt) = guard.get_mut(&self.vol_id) {
+            if *cnt <= 1 {
+                guard.remove(&self.vol_id);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+}
+
 pub struct LocalRepo {
     repo_dir: PathBuf,
     cfg: LocalRepoConfig,
@@ -313,6 +356,8 @@ pub struct LocalRepo {
     cache: Option<Arc<S3FifoCache>>,
     repo_key: Option<Arc<ObjectRepo>>,
     io_lock: Arc<RwLock<()>>,
+    active_vol_pins: Arc<ActiveVolPins>,
+    read_io_sem: Arc<Semaphore>,
     compact_lock: tokio::sync::Mutex<()>,
     stats: Arc<parking_lot::RwLock<RepoStats>>,
     writer_tx: mpsc::Sender<WriterCmd>,
@@ -336,12 +381,31 @@ impl LocalRepo {
         cache: Option<Arc<S3FifoCache>>,
         repo_key: Option<ObjectRepo>,
     ) -> Result<Self, StorageError> {
+        Self::open_with_cache_and_read_sem(
+            repo_dir,
+            cfg,
+            fd_cache,
+            cache,
+            repo_key,
+            Arc::new(Semaphore::new(DEFAULT_READ_IO_CONCURRENCY)),
+        )
+    }
+
+    pub fn open_with_cache_and_read_sem(
+        repo_dir: impl Into<PathBuf>,
+        cfg: LocalRepoConfig,
+        fd_cache: Arc<FdCache>,
+        cache: Option<Arc<S3FifoCache>>,
+        repo_key: Option<ObjectRepo>,
+        read_io_sem: Arc<Semaphore>,
+    ) -> Result<Self, StorageError> {
         let repo_dir = repo_dir.into();
         let repo_key = repo_key.map(Arc::new);
         let open_res = RedbIndex::open_or_rebuild(&repo_dir)?;
         let index = Arc::new(open_res.index);
         let stats = Arc::new(parking_lot::RwLock::new(open_res.stats));
         let io_lock = Arc::new(RwLock::new(()));
+        let active_vol_pins = Arc::new(ActiveVolPins::default());
 
         let actor_state = WriterActorState::open(
             repo_dir.clone(),
@@ -351,6 +415,7 @@ impl LocalRepo {
             cache.clone(),
             repo_key.clone(),
             Arc::clone(&io_lock),
+            Arc::clone(&active_vol_pins),
             Arc::clone(&stats),
             open_res.watermark,
             open_res.max_vol_id,
@@ -369,6 +434,8 @@ impl LocalRepo {
             cache,
             repo_key,
             io_lock,
+            active_vol_pins,
+            read_io_sem,
             compact_lock: tokio::sync::Mutex::new(()),
             stats,
             writer_tx,
@@ -472,23 +539,45 @@ impl LocalRepo {
         self.index.list_kind_hashes(kind, after_hex, limit)
     }
 
+    /// Atomically looks up `id` in `index.redb` and opens (or gets cached) the pack `Arc<File>`
+    /// under a short `io_lock.read()` guard, optionally pinning `vol_id` when `punch_hole` is on.
+    async fn open_blob_for_read(
+        &self,
+        id: &ObjectId,
+    ) -> Result<(BlobLocation, Arc<File>, Option<VolReadPin>), StorageError> {
+        let io_guard = Arc::clone(&self.io_lock).read_owned().await;
+        let loc = self
+            .index
+            .get_blob(id)?
+            .ok_or_else(|| StorageError::NotFound(format!("blob {id:?}")))?;
+        let pack_path = self.repo_dir.join("packs").join(pack_filename(loc.vol_id));
+        let file = if let Some(cached) = self.fd_cache.get_cached(&pack_path) {
+            cached
+        } else {
+            let fd_cache = Arc::clone(&self.fd_cache);
+            tokio::task::spawn_blocking(move || fd_cache.open_or_get(&pack_path))
+                .await
+                .map_err(|e| StorageError::Other(format!("open_or_get panicked: {e}")))??
+        };
+        let pin = if self.cfg.punch_hole {
+            Some(self.active_vol_pins.pin(loc.vol_id))
+        } else {
+            None
+        };
+        drop(io_guard);
+        Ok((loc, file, pin))
+    }
+
     /// Reads the SHA-256 digest of a live blob (reading the needle header for `config`).
     pub async fn read_blob_sha256(&self, id: &ObjectId) -> Result<[u8; 32], StorageError> {
         if let Some(d) = id.id {
             let _ = self.head_blob(id)?;
             return Ok(d);
         }
-        let loc = self
-            .index
-            .get_blob(id)?
-            .ok_or_else(|| StorageError::NotFound(format!("blob {id:?}")))?;
-        let pack_path = self.repo_dir.join("packs").join(pack_filename(loc.vol_id));
-        let io_guard = Arc::clone(&self.io_lock).read_owned().await;
-        let fd_cache = Arc::clone(&self.fd_cache);
+        let (loc, file, pin) = self.open_blob_for_read(id).await?;
         let expected_kind = id.kind;
         tokio::task::spawn_blocking(move || {
-            let _guard = io_guard;
-            let file = fd_cache.open_or_get(&pack_path)?;
+            let _pin = pin;
             let mut hbuf = [0u8; NEEDLE_HEADER_LEN];
             pread_exact_into(&file, loc.needle_offset, &mut hbuf)?;
             let hdr = NeedleHeader::decode(&hbuf)
@@ -783,10 +872,32 @@ impl LocalRepo {
             ));
         }
 
-        let loc = self
-            .index
-            .get_blob(id)?
-            .ok_or_else(|| StorageError::NotFound(format!("blob {id:?}")))?;
+        // Fast lock-free S3-FIFO cache probe before touching pack FDs or io_lock.
+        let mut probed_cache_key: Option<CacheKey> = None;
+        if len > 0
+            && len <= CACHE_MAX_RANGE_BYTES
+            && let Some((c, rk)) = self.cache.as_ref().zip(self.repo_key.as_ref())
+            && let Some(loc_fast) = self.index.get_blob(id)?
+        {
+            let end = start
+                .checked_add(len)
+                .ok_or_else(|| StorageError::InvalidInput("range overflow".to_string()))?;
+            if end > loc_fast.payload_len {
+                return Err(StorageError::InvalidInput("range out of bounds".to_string()));
+            }
+            let abs_offset = loc_fast
+                .needle_offset
+                .checked_add(NEEDLE_HEADER_LEN as u64)
+                .and_then(|x| x.checked_add(start))
+                .ok_or_else(|| StorageError::InvalidInput("offset overflow".to_string()))?;
+            let key = CacheKey::local_slice(Arc::clone(rk), loc_fast.vol_id, abs_offset, len as u32);
+            if let Some((cached, _)) = c.get(&key) {
+                return Ok(cached);
+            }
+            probed_cache_key = Some(key);
+        }
+
+        let (loc, file, pin) = self.open_blob_for_read(id).await?;
         let end = start
             .checked_add(len)
             .ok_or_else(|| StorageError::InvalidInput("range overflow".to_string()))?;
@@ -814,23 +925,20 @@ impl LocalRepo {
             None
         };
         if let Some((cache, key)) = &cache_key
+            && probed_cache_key.as_ref() != Some(key)
             && let Some((cached, _)) = cache.get(key)
         {
             return Ok(cached);
         }
 
-        let pack_path = self.repo_dir.join("packs").join(pack_filename(loc.vol_id));
         let full_verified_read = start == 0 && len == loc.payload_len;
         let expected_kind = id.kind;
         let expected_id = id.id;
         let expected_len = loc.payload_len;
         let needle_offset = loc.needle_offset;
 
-        let io_guard = Arc::clone(&self.io_lock).read_owned().await;
-        let fd_cache = Arc::clone(&self.fd_cache);
         let bytes = tokio::task::spawn_blocking(move || {
-            let _guard = io_guard;
-            let file = fd_cache.open_or_get(&pack_path)?;
+            let _pin = pin;
             if full_verified_read {
                 let total = NEEDLE_HEADER_LEN
                     .checked_add(target)
@@ -891,10 +999,7 @@ impl LocalRepo {
             return Ok(rx);
         }
 
-        let loc = self
-            .index
-            .get_blob(id)?
-            .ok_or_else(|| StorageError::NotFound(format!("blob {id:?}")))?;
+        let (loc, file, pin) = self.open_blob_for_read(id).await?;
         let end = start
             .checked_add(len)
             .ok_or_else(|| StorageError::InvalidInput("range overflow".to_string()))?;
@@ -907,7 +1012,6 @@ impl LocalRepo {
             .checked_add(NEEDLE_HEADER_LEN as u64)
             .and_then(|x| x.checked_add(start))
             .ok_or_else(|| StorageError::InvalidInput("offset overflow".to_string()))?;
-        let pack_path = self.repo_dir.join("packs").join(pack_filename(loc.vol_id));
         let validate_hdr = start == 0;
         let expected_kind = id.kind;
         let expected_id = id.id;
@@ -917,15 +1021,11 @@ impl LocalRepo {
 
         // Read/validate header and first chunk synchronously BEFORE returning Ok(rx) so missing/
         // corrupt pack files can be transparently healed before HTTP response headers are committed.
-        let io_guard = Arc::clone(&self.io_lock).read_owned().await;
-        let fd_cache = Arc::clone(&self.fd_cache);
-        let first_path = pack_path.clone();
+        let file_first = Arc::clone(&file);
         let first_chunk = tokio::task::spawn_blocking(move || -> Result<Bytes, StorageError> {
-            let _guard = io_guard;
-            let file = fd_cache.open_or_get(&first_path)?;
             if validate_hdr {
                 let mut hbuf = [0u8; NEEDLE_HEADER_LEN];
-                pread_exact_into(&file, needle_offset, &mut hbuf)?;
+                pread_exact_into(&file_first, needle_offset, &mut hbuf)?;
                 let hdr = NeedleHeader::decode(&hbuf).map_err(|e| {
                     StorageError::Corrupt(format!("corrupt needle header: {e}"))
                 })?;
@@ -942,7 +1042,7 @@ impl LocalRepo {
                     ));
                 }
             }
-            let chunk = pread_exact(&file, abs_start, first_len)?;
+            let chunk = pread_exact(&file_first, abs_start, first_len)?;
             Ok(chunk)
         })
         .await
@@ -955,39 +1055,59 @@ impl LocalRepo {
 
         let rem_total = len.saturating_sub(first_len as u64);
         if rem_total == 0 {
+            if len >= 1024 * 1024 {
+                let f = Arc::clone(&file);
+                tokio::task::spawn_blocking(move || {
+                    let _pin = pin;
+                    advise_dontneed_range(&f, abs_start, len);
+                });
+            }
             return Ok(rx);
         }
 
         let rem_start = abs_start + first_len as u64;
-        let io_guard_bg = Arc::clone(&self.io_lock).read_owned().await;
-        let fd_cache_bg = Arc::clone(&self.fd_cache);
+        let read_sem = Arc::clone(&self.read_io_sem);
 
-        tokio::task::spawn_blocking(move || {
-            let _guard = io_guard_bg;
-            let file = match fd_cache_bg.open_or_get(&pack_path) {
-                Ok(f) => f,
-                Err(e) => {
-                    let _ = tx.blocking_send(Err(StorageError::Io(e)));
-                    return;
-                }
-            };
+        tokio::spawn(async move {
+            let _pin = pin;
             let mut cur = rem_start;
             let mut rem = rem_total;
             while rem > 0 {
-                let chunk = rem.min(IO_BUF_BYTES as u64) as usize;
-                match pread_exact(&file, cur, chunk) {
-                    Ok(bytes) => {
-                        if tx.blocking_send(Ok(bytes)).is_err() {
-                            return;
-                        }
-                        cur += chunk as u64;
-                        rem -= chunk as u64;
+                let chunk = rem.min(STREAM_CHUNK_BYTES as u64) as usize;
+                let is_last = rem == chunk as u64;
+                let Ok(permit) = Arc::clone(&read_sem).acquire_owned().await else {
+                    return;
+                };
+                let f = Arc::clone(&file);
+                let read_res = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let out = pread_exact(&f, cur, chunk);
+                    if out.is_ok() && is_last && len >= 1024 * 1024 {
+                        advise_dontneed_range(&f, abs_start, len);
                     }
-                    Err(e) => {
-                        let _ = tx.blocking_send(Err(StorageError::Io(e)));
+                    out
+                })
+                .await;
+                let bytes = match read_res {
+                    Ok(Ok(b)) => b,
+                    Ok(Err(e)) => {
+                        let _ = tx.send(Err(StorageError::Io(e))).await;
                         return;
                     }
+                    Err(e) => {
+                        let _ = tx
+                            .send(Err(StorageError::Other(format!(
+                                "stream pread panicked: {e}"
+                            ))))
+                            .await;
+                        return;
+                    }
+                };
+                if tx.send(Ok(bytes)).await.is_err() {
+                    return;
                 }
+                cur += chunk as u64;
+                rem -= chunk as u64;
             }
         });
 
@@ -1006,27 +1126,19 @@ impl LocalRepo {
             ));
         }
 
-        let loc = self
-            .index
-            .get_blob(id)?
-            .ok_or_else(|| StorageError::NotFound(format!("blob {id:?}")))?;
-        let pack_path = self.repo_dir.join("packs").join(pack_filename(loc.vol_id));
+        let (loc, file, pin) = self.open_blob_for_read(id).await?;
         let first_len = loc.payload_len.min(IO_BUF_BYTES as u64) as usize;
         let expected_kind = id.kind;
         let expected_id = id.id;
         let expected_len = loc.payload_len;
         let needle_offset = loc.needle_offset;
 
-        let io_guard = Arc::clone(&self.io_lock).read_owned().await;
-        let fd_cache = Arc::clone(&self.fd_cache);
-        let first_path = pack_path.clone();
+        let file_first = Arc::clone(&file);
         let first_chunk = tokio::task::spawn_blocking(move || -> Result<Bytes, StorageError> {
-            let _guard = io_guard;
-            let file = fd_cache.open_or_get(&first_path)?;
             let total = NEEDLE_HEADER_LEN
                 .checked_add(first_len)
                 .ok_or_else(|| StorageError::InvalidInput("read length overflow".to_string()))?;
-            let raw = pread_exact(&file, needle_offset, total)?;
+            let raw = pread_exact(&file_first, needle_offset, total)?;
             let hdr_arr: &[u8; NEEDLE_HEADER_LEN] = raw[..NEEDLE_HEADER_LEN]
                 .try_into()
                 .map_err(|_| StorageError::Corrupt("short needle header".to_string()))?;
@@ -1058,41 +1170,56 @@ impl LocalRepo {
             return Ok((loc.payload_len, first_chunk, None));
         }
 
-        let rem_start = loc
+        let abs_payload_start = loc
             .needle_offset
             .checked_add(NEEDLE_HEADER_LEN as u64)
-            .and_then(|x| x.checked_add(first_len as u64))
+            .ok_or_else(|| StorageError::InvalidInput("offset overflow".to_string()))?;
+        let rem_start = abs_payload_start
+            .checked_add(first_len as u64)
             .ok_or_else(|| StorageError::InvalidInput("offset overflow".to_string()))?;
         let (tx, rx) = mpsc::channel(8);
-        let io_guard_bg = Arc::clone(&self.io_lock).read_owned().await;
-        let fd_cache_bg = Arc::clone(&self.fd_cache);
+        let read_sem = Arc::clone(&self.read_io_sem);
 
-        tokio::task::spawn_blocking(move || {
-            let _guard = io_guard_bg;
-            let file = match fd_cache_bg.open_or_get(&pack_path) {
-                Ok(f) => f,
-                Err(e) => {
-                    let _ = tx.blocking_send(Err(StorageError::Io(e)));
-                    return;
-                }
-            };
+        tokio::spawn(async move {
+            let _pin = pin;
             let mut cur = rem_start;
             let mut rem = rem_total;
             while rem > 0 {
-                let chunk = rem.min(IO_BUF_BYTES as u64) as usize;
-                match pread_exact(&file, cur, chunk) {
-                    Ok(bytes) => {
-                        if tx.blocking_send(Ok(bytes)).is_err() {
-                            return;
-                        }
-                        cur += chunk as u64;
-                        rem -= chunk as u64;
+                let chunk = rem.min(STREAM_CHUNK_BYTES as u64) as usize;
+                let is_last = rem == chunk as u64;
+                let Ok(permit) = Arc::clone(&read_sem).acquire_owned().await else {
+                    return;
+                };
+                let f = Arc::clone(&file);
+                let read_res = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let out = pread_exact(&f, cur, chunk);
+                    if out.is_ok() && is_last && expected_len >= 1024 * 1024 {
+                        advise_dontneed_range(&f, abs_payload_start, expected_len);
                     }
-                    Err(e) => {
-                        let _ = tx.blocking_send(Err(StorageError::Io(e)));
+                    out
+                })
+                .await;
+                let bytes = match read_res {
+                    Ok(Ok(b)) => b,
+                    Ok(Err(e)) => {
+                        let _ = tx.send(Err(StorageError::Io(e))).await;
                         return;
                     }
+                    Err(e) => {
+                        let _ = tx
+                            .send(Err(StorageError::Other(format!(
+                                "stream_blob_uncached pread panicked: {e}"
+                            ))))
+                            .await;
+                        return;
+                    }
+                };
+                if tx.send(Ok(bytes)).await.is_err() {
+                    return;
                 }
+                cur += chunk as u64;
+                rem -= chunk as u64;
             }
         });
 
@@ -1257,7 +1384,50 @@ impl LocalRepo {
                 return Err(StorageError::Cancelled);
             }
 
+            let src_path = self.repo_dir.join("packs").join(pack_filename(pack.vol_id));
+            let io_guard = Arc::clone(&self.io_lock).read_owned().await;
             let entries = self.index.list_blobs_in_pack(pack.vol_id)?;
+            if entries.is_empty() {
+                drop(io_guard);
+                if self.index.get_pack(pack.vol_id)?.is_some() {
+                    let (tx, rx) = oneshot::channel();
+                    self.writer_tx
+                        .send(WriterCmd::DropEmptySealedPacks {
+                            vol_ids: vec![pack.vol_id],
+                            reply: tx,
+                        })
+                        .await
+                        .map_err(|_| StorageError::Cancelled)?;
+                    let (unlinked, reclaimed) = rx.await.map_err(|_| StorageError::Cancelled)??;
+                    report.packs_unlinked += unlinked;
+                    report.reclaimed_bytes += reclaimed;
+                }
+                continue;
+            }
+            let src_file_res = if let Some(f) = self.fd_cache.get_cached(&src_path) {
+                Ok(f)
+            } else {
+                let fd_cache = Arc::clone(&self.fd_cache);
+                let p = src_path.clone();
+                tokio::task::spawn_blocking(move || fd_cache.open_or_get(&p))
+                    .await
+                    .map_err(|e| StorageError::Other(format!("compact open_or_get panicked: {e}")))?
+            };
+            let src_file = match src_file_res {
+                Ok(f) => f,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    drop(io_guard);
+                    continue;
+                }
+                Err(e) => return Err(StorageError::Io(e)),
+            };
+            let pin = if self.cfg.punch_hole {
+                Some(self.active_vol_pins.pin(pack.vol_id))
+            } else {
+                None
+            };
+            drop(io_guard);
+
             let (tx_vid, rx_vid) = oneshot::channel();
             self.writer_tx
                 .send(WriterCmd::ReserveVolId { reply: tx_vid })
@@ -1270,13 +1440,13 @@ impl LocalRepo {
             let tmp_path = tmp_dir.join(format!("compact-{new_vol_id:016x}.mrpk"));
             let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
 
-            let src_path = self.repo_dir.join("packs").join(pack_filename(pack.vol_id));
-            let io_lock = Arc::clone(&self.io_lock);
-            let fd_cache = Arc::clone(&self.fd_cache);
             let cancel_copy = cancel.clone();
+            let pack_vol_id = pack.vol_id;
+            let pack_apparent = pack.apparent_bytes;
 
-            // Copy live, SHA-256-verified needles into `tmp_path` without holding writer_actor!
+            // Single-pass verified copy into `tmp_path` without holding writer_actor or io_lock!
             let copy_res = tokio::task::spawn_blocking(move || -> Result<CopyPackOutcome, StorageError> {
+                let _pin = pin;
                 let mut out_file = BufWriter::with_capacity(
                     IO_BUF_BYTES,
                     OpenOptions::new()
@@ -1310,85 +1480,66 @@ impl LocalRepo {
                         continue;
                     }
 
-                    // Stream needle under short read lock; verify CRC + SHA-256 into a staging buffer
-                    // or stream into tmp_file only if verified! Since packs contain needles <= max_upload_size
-                    // and we want to avoid writing damaged bytes into `tmp_path`, stage small needles or
-                    // verify first then copy in 256 KiB chunks.
-                    let (hdr, actual_sha) = {
-                        let _rg = io_lock.blocking_read();
-                        let src_file = fd_cache.open_or_get(&src_path)?;
-                        let mut hbuf = [0u8; NEEDLE_HEADER_LEN];
-                        if let Err(e) = pread_exact_into(&src_file, loc.needle_offset, &mut hbuf) {
-                            tracing::error!(vol_id = pack.vol_id, offset = loc.needle_offset, error = %e, "compact: unreadable needle header, dropping");
-                            damaged += 1;
-                            continue;
-                        }
-                        let Ok(hdr) = NeedleHeader::decode(&hbuf) else {
-                            tracing::error!(vol_id = pack.vol_id, offset = loc.needle_offset, "compact: corrupt needle header, dropping");
-                            damaged += 1;
-                            continue;
-                        };
-                        if hdr.kind != kind || hdr.payload_len != loc.payload_len {
-                            tracing::error!(vol_id = pack.vol_id, offset = loc.needle_offset, "compact: needle metadata mismatch, dropping");
-                            damaged += 1;
-                            continue;
-                        }
-                        // Pass 1: hash payload to verify integrity before accepting into `seen` / `tmp_path`.
-                        let mut hasher = Sha256Hasher::new();
-                        let mut rem = hdr.payload_len;
-                        let mut cur = loc.needle_offset + NEEDLE_HEADER_LEN as u64;
-                        let mut read_ok = true;
-                        while rem > 0 {
-                            let chunk = rem.min(scratch.len() as u64) as usize;
-                            if let Err(e) = pread_exact_into(&src_file, cur, &mut scratch[..chunk]) {
-                                tracing::error!(vol_id = pack.vol_id, offset = loc.needle_offset, error = %e, "compact: unreadable payload, dropping");
-                                read_ok = false;
-                                break;
-                            }
-                            hasher.update(&scratch[..chunk]);
-                            cur += chunk as u64;
-                            rem -= chunk as u64;
-                        }
-                        if !read_ok {
-                            damaged += 1;
-                            continue;
-                        }
-                        let actual_sha = hasher.finalize();
-                        if actual_sha != hdr.sha256 {
-                            tracing::error!(vol_id = pack.vol_id, offset = loc.needle_offset, "compact: payload SHA-256 mismatch, dropping damaged needle without marking seen");
-                            damaged += 1;
-                            continue;
-                        }
-                        if let Some(expected_id) = digest_opt
-                            && actual_sha != expected_id
-                        {
-                            tracing::error!(vol_id = pack.vol_id, offset = loc.needle_offset, "compact: key SHA-256 mismatch, dropping");
-                            damaged += 1;
-                            continue;
-                        }
-                        (hdr, actual_sha)
+                    let mut hbuf = [0u8; NEEDLE_HEADER_LEN];
+                    if let Err(e) = pread_exact_into(&src_file, loc.needle_offset, &mut hbuf) {
+                        tracing::error!(vol_id = pack_vol_id, offset = loc.needle_offset, error = %e, "compact: unreadable needle header, dropping");
+                        damaged += 1;
+                        continue;
+                    }
+                    let Ok(hdr) = NeedleHeader::decode(&hbuf) else {
+                        tracing::error!(vol_id = pack_vol_id, offset = loc.needle_offset, "compact: corrupt needle header, dropping");
+                        damaged += 1;
+                        continue;
                     };
-
-                    // Verified healthy: mark `seen` and stream needle into `tmp_path`.
-                    seen.insert(key.clone());
-                    let new_nh = NeedleHeader::new(kind, loc.seq, hdr.payload_len, actual_sha)?;
-                    out_file.write_all(&new_nh.encode()?)?;
+                    if hdr.kind != kind || hdr.payload_len != loc.payload_len {
+                        tracing::error!(vol_id = pack_vol_id, offset = loc.needle_offset, "compact: needle metadata mismatch, dropping");
+                        damaged += 1;
+                        continue;
+                    }
+                    if let Some(expected_id) = digest_opt
+                        && hdr.sha256 != expected_id
                     {
-                        let _rg = io_lock.blocking_read();
-                        let src_file = fd_cache.open_or_get(&src_path)?;
-                        let mut rem = hdr.payload_len;
-                        let mut cur = loc.needle_offset + NEEDLE_HEADER_LEN as u64;
-                        while rem > 0 {
-                            let chunk = rem.min(scratch.len() as u64) as usize;
-                            pread_exact_into(&src_file, cur, &mut scratch[..chunk])?;
-                            out_file.write_all(&scratch[..chunk])?;
-                            cur += chunk as u64;
-                            rem -= chunk as u64;
-                        }
+                        tracing::error!(vol_id = pack_vol_id, offset = loc.needle_offset, "compact: header SHA-256 != key digest, dropping");
+                        damaged += 1;
+                        continue;
                     }
 
+                    let header_pos = write_off;
+                    let new_nh = NeedleHeader::new(kind, loc.seq, hdr.payload_len, hdr.sha256)?;
+                    out_file.write_all(&new_nh.encode()?)?;
+
+                    let mut hasher = Sha256Hasher::new();
+                    let mut rem = hdr.payload_len;
+                    let mut cur = loc.needle_offset + NEEDLE_HEADER_LEN as u64;
+                    let mut read_ok = true;
+                    while rem > 0 {
+                        let chunk = rem.min(scratch.len() as u64) as usize;
+                        if let Err(e) = pread_exact_into(&src_file, cur, &mut scratch[..chunk]) {
+                            tracing::error!(vol_id = pack_vol_id, offset = loc.needle_offset, error = %e, "compact: unreadable payload, dropping");
+                            read_ok = false;
+                            break;
+                        }
+                        hasher.update(&scratch[..chunk]);
+                        out_file.write_all(&scratch[..chunk])?;
+                        cur += chunk as u64;
+                        rem -= chunk as u64;
+                    }
+                    let actual_sha = hasher.finalize();
+                    if !read_ok || actual_sha != hdr.sha256 {
+                        if read_ok {
+                            tracing::error!(vol_id = pack_vol_id, offset = loc.needle_offset, "compact: payload SHA-256 mismatch, dropping damaged needle without marking seen");
+                        }
+                        out_file.flush()?;
+                        out_file.get_mut().set_len(header_pos)?;
+                        out_file.seek(SeekFrom::Start(header_pos))?;
+                        damaged += 1;
+                        continue;
+                    }
+
+                    // Verified healthy: mark `seen` and record copied entry.
+                    seen.insert(key.clone());
                     toc.push(TocEntry {
-                        needle_offset: write_off,
+                        needle_offset: header_pos,
                         payload_len: hdr.payload_len,
                         seq: loc.seq,
                         kind,
@@ -1398,15 +1549,17 @@ impl LocalRepo {
                     copied.push(CopiedNeedle {
                         key,
                         kind,
-                        new_offset: write_off,
-                        old_vol_id: pack.vol_id,
+                        new_offset: header_pos,
+                        old_vol_id: pack_vol_id,
                         old_offset: loc.needle_offset,
                         payload_len: hdr.payload_len,
                         seq: loc.seq,
                     });
-                    write_off += NEEDLE_HEADER_LEN as u64 + hdr.payload_len;
+                    write_off = header_pos + NEEDLE_HEADER_LEN as u64 + hdr.payload_len;
                     copied_bytes += hdr.payload_len;
                 }
+
+                advise_dontneed_range(&src_file, 0, pack_apparent);
 
                 if copied.is_empty() {
                     return Ok(CopyPackOutcome {
@@ -1526,79 +1679,203 @@ impl LocalRepo {
         let mut done = 0u64;
 
         let packs_dir = self.repo_dir.join("packs");
-        let io_lock = Arc::clone(&self.io_lock);
+        let mut pending_blobs = blobs;
 
-        for (kind, expected_digest, loc) in blobs {
-            if cancel.is_cancelled() {
-                return Err(StorageError::Cancelled);
+        for pass in 0..2 {
+            if pending_blobs.is_empty() {
+                break;
+            }
+            let mut by_vol: BTreeMap<u64, Vec<(ObjectKind, Option<[u8; 32]>, BlobLocation)>> =
+                BTreeMap::new();
+            for item in std::mem::take(&mut pending_blobs) {
+                by_vol.entry(item.2.vol_id).or_default().push(item);
             }
 
-            let pack_path = packs_dir.join(pack_filename(loc.vol_id));
-            let io_guard = Arc::clone(&io_lock).read_owned().await;
-            let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
-                let _rg = io_guard;
-                let file = File::open(&pack_path)
-                    .map_err(|e| format!("open {}: {e}", pack_path.display()))?;
-                let mut hbuf = [0u8; NEEDLE_HEADER_LEN];
-                pread_exact_into(&file, loc.needle_offset, &mut hbuf)
-                    .map_err(|e| format!("read header at {}: {e}", loc.needle_offset))?;
-                let hdr = NeedleHeader::decode(&hbuf).map_err(|e| format!("decode header: {e}"))?;
-                if hdr.kind != kind || hdr.payload_len != loc.payload_len {
-                    return Err("needle header metadata mismatch".to_string());
+            for (vol_id, mut vol_blobs) in by_vol {
+                if cancel.is_cancelled() {
+                    return Err(StorageError::Cancelled);
                 }
-                if let Some(exp) = expected_digest
-                    && hdr.sha256 != exp
-                {
-                    return Err("header sha256 != key digest".to_string());
-                }
-                let mut hasher = Sha256Hasher::new();
-                let mut buf = vec![0u8; IO_BUF_BYTES];
-                let mut rem = hdr.payload_len;
-                let mut cur = loc.needle_offset + NEEDLE_HEADER_LEN as u64;
-                while rem > 0 {
-                    let chunk = rem.min(buf.len() as u64) as usize;
-                    pread_exact_into(&file, cur, &mut buf[..chunk])
-                        .map_err(|e| format!("read payload at {cur}: {e}"))?;
-                    hasher.update(&buf[..chunk]);
-                    cur += chunk as u64;
-                    rem -= chunk as u64;
-                }
-                let actual = hasher.finalize();
-                if actual != hdr.sha256 {
-                    return Err("payload sha256 mismatch".to_string());
-                }
-                Ok(())
-            })
-            .await
-            .map_err(|e| StorageError::Other(format!("verify task panicked: {e}")))?;
+                vol_blobs.sort_by_key(|(_, _, loc)| loc.needle_offset);
+                let pack_path = packs_dir.join(pack_filename(vol_id));
 
-            match res {
-                Ok(()) => {
-                    report.blobs_verified += 1;
-                    report.bytes_verified += loc.payload_len;
-                }
-                Err(reason) => {
-                    let label = match expected_digest {
-                        Some(d) => {
-                            corrupt_ids.push(ObjectId { kind, id: Some(d) });
-                            format!("{kind}/{}: {reason}", hex::encode(d))
+                let io_guard = Arc::clone(&self.io_lock).read_owned().await;
+                let open_path = pack_path.clone();
+                let open_res = tokio::task::spawn_blocking(move || File::open(&open_path))
+                    .await
+                    .map_err(|e| StorageError::Other(format!("verify open panicked: {e}")))?;
+
+                let file = match open_res {
+                    Ok(f) => Arc::new(f),
+                    Err(e) => {
+                        drop(io_guard);
+                        let reason = format!("open {}: {e}", pack_path.display());
+                        for (kind, expected_digest, loc) in vol_blobs {
+                            if cancel.is_cancelled() {
+                                return Err(StorageError::Cancelled);
+                            }
+                            let obj_id = match expected_digest {
+                                Some(d) => ObjectId { kind, id: Some(d) },
+                                None => ObjectId::config(),
+                            };
+                            if e.kind() == ErrorKind::NotFound {
+                                match self.index.get_blob(&obj_id)? {
+                                    None => {
+                                        done += 1;
+                                        continue;
+                                    }
+                                    Some(cur_loc)
+                                        if (cur_loc.vol_id, cur_loc.needle_offset)
+                                            != (loc.vol_id, loc.needle_offset) =>
+                                    {
+                                        if pass == 0 {
+                                            pending_blobs.push((kind, expected_digest, cur_loc));
+                                            continue;
+                                        }
+                                    }
+                                    Some(_) => {}
+                                }
+                            }
+                            let label = match expected_digest {
+                                Some(d) => {
+                                    corrupt_ids.push(ObjectId { kind, id: Some(d) });
+                                    format!("{kind}/{}: {reason}", hex::encode(d))
+                                }
+                                None => {
+                                    corrupt_ids.push(ObjectId::config());
+                                    format!("{kind}: {reason}")
+                                }
+                            };
+                            report.corrupt_items.push(label);
+                            done += 1;
+                            if let Some(cb) = progress.as_mut() {
+                                cb(VerifyProgress {
+                                    objects_done: done,
+                                    objects_total,
+                                    bytes_verified: report.bytes_verified,
+                                    corrupt_count: report.corrupt_items.len() as u64,
+                                });
+                            }
                         }
-                        None => {
-                            corrupt_ids.push(ObjectId::config());
-                            format!("{kind}: {reason}")
+                        continue;
+                    }
+                };
+                let pin = if self.cfg.punch_hole {
+                    Some(self.active_vol_pins.pin(vol_id))
+                } else {
+                    None
+                };
+                drop(io_guard);
+
+                for (kind, expected_digest, loc) in vol_blobs {
+                    if cancel.is_cancelled() {
+                        return Err(StorageError::Cancelled);
+                    }
+                    let f = Arc::clone(&file);
+                    let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                        let mut hbuf = [0u8; NEEDLE_HEADER_LEN];
+                        pread_exact_into(&f, loc.needle_offset, &mut hbuf)
+                            .map_err(|e| format!("read header at {}: {e}", loc.needle_offset))?;
+                        let hdr = NeedleHeader::decode(&hbuf)
+                            .map_err(|e| format!("decode header: {e}"))?;
+                        if hdr.kind != kind || hdr.payload_len != loc.payload_len {
+                            return Err("needle header metadata mismatch".to_string());
                         }
-                    };
-                    report.corrupt_items.push(label);
+                        if let Some(exp) = expected_digest
+                            && hdr.sha256 != exp
+                        {
+                            return Err("header sha256 != key digest".to_string());
+                        }
+                        let mut hasher = Sha256Hasher::new();
+                        let mut buf = vec![0u8; IO_BUF_BYTES];
+                        let mut rem = hdr.payload_len;
+                        let mut cur = loc.needle_offset + NEEDLE_HEADER_LEN as u64;
+                        while rem > 0 {
+                            let chunk = rem.min(buf.len() as u64) as usize;
+                            pread_exact_into(&f, cur, &mut buf[..chunk])
+                                .map_err(|e| format!("read payload at {cur}: {e}"))?;
+                            hasher.update(&buf[..chunk]);
+                            cur += chunk as u64;
+                            rem -= chunk as u64;
+                        }
+                        let actual = hasher.finalize();
+                        if actual != hdr.sha256 {
+                            return Err("payload sha256 mismatch".to_string());
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| StorageError::Other(format!("verify task panicked: {e}")))?;
+
+                    match res {
+                        Ok(()) => {
+                            report.blobs_verified += 1;
+                            report.bytes_verified += loc.payload_len;
+                        }
+                        Err(reason) => {
+                            let obj_id = match expected_digest {
+                                Some(d) => ObjectId { kind, id: Some(d) },
+                                None => ObjectId::config(),
+                            };
+                            match self.index.get_blob(&obj_id)? {
+                                None => {
+                                    done += 1;
+                                    continue;
+                                }
+                                Some(cur_loc)
+                                    if (cur_loc.vol_id, cur_loc.needle_offset)
+                                        != (loc.vol_id, loc.needle_offset) =>
+                                {
+                                    if pass == 0 {
+                                        pending_blobs.push((kind, expected_digest, cur_loc));
+                                        continue;
+                                    }
+                                    let label = match expected_digest {
+                                        Some(d) => {
+                                            corrupt_ids.push(ObjectId { kind, id: Some(d) });
+                                            format!("{kind}/{}: {reason}", hex::encode(d))
+                                        }
+                                        None => {
+                                            corrupt_ids.push(ObjectId::config());
+                                            format!("{kind}: {reason}")
+                                        }
+                                    };
+                                    report.corrupt_items.push(label);
+                                }
+                                Some(_) => {
+                                    let label = match expected_digest {
+                                        Some(d) => {
+                                            corrupt_ids.push(ObjectId { kind, id: Some(d) });
+                                            format!("{kind}/{}: {reason}", hex::encode(d))
+                                        }
+                                        None => {
+                                            corrupt_ids.push(ObjectId::config());
+                                            format!("{kind}: {reason}")
+                                        }
+                                    };
+                                    report.corrupt_items.push(label);
+                                }
+                            }
+                        }
+                    }
+                    done += 1;
+                    if let Some(cb) = progress.as_mut() {
+                        cb(VerifyProgress {
+                            objects_done: done,
+                            objects_total,
+                            bytes_verified: report.bytes_verified,
+                            corrupt_count: report.corrupt_items.len() as u64,
+                        });
+                    }
                 }
-            }
-            done += 1;
-            if let Some(cb) = progress.as_mut() {
-                cb(VerifyProgress {
-                    objects_done: done,
-                    objects_total,
-                    bytes_verified: report.bytes_verified,
-                    corrupt_count: report.corrupt_items.len() as u64,
-                });
+
+                let f_adv = Arc::clone(&file);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _pin = pin;
+                    if let Ok(meta) = f_adv.metadata() {
+                        advise_dontneed_range(&f_adv, 0, meta.len());
+                    }
+                })
+                .await;
             }
         }
 
@@ -1683,11 +1960,13 @@ struct WriterActorState {
     cache: Option<Arc<S3FifoCache>>,
     repo_key: Option<Arc<ObjectRepo>>,
     io_lock: Arc<RwLock<()>>,
+    active_vol_pins: Arc<ActiveVolPins>,
     stats: Arc<parking_lot::RwLock<RepoStats>>,
     watermark: Watermark,
     next_vol_id: u64,
     active_file: Option<File>,
     deletes_file: File,
+    deferred_punches: Vec<(u64, u64, u64)>,
     dirty_redb: bool,
     last_durable_redb: Instant,
 }
@@ -1702,6 +1981,7 @@ impl WriterActorState {
         cache: Option<Arc<S3FifoCache>>,
         repo_key: Option<Arc<ObjectRepo>>,
         io_lock: Arc<RwLock<()>>,
+        active_vol_pins: Arc<ActiveVolPins>,
         stats: Arc<parking_lot::RwLock<RepoStats>>,
         watermark: Watermark,
         max_vol_id: u64,
@@ -1729,11 +2009,13 @@ impl WriterActorState {
             cache,
             repo_key,
             io_lock,
+            active_vol_pins,
             stats,
             watermark,
             next_vol_id: max_vol_id.saturating_add(1).max(1),
             active_file,
             deletes_file,
+            deferred_punches: Vec::new(),
             dirty_redb: false,
             last_durable_redb: Instant::now(),
         })
@@ -1864,9 +2146,41 @@ impl WriterActorState {
 
     fn flush_all_durable(&mut self) -> Result<(), StorageError> {
         if let Some(f) = self.active_file.as_mut() {
+            let t = Instant::now();
             f.sync_data()?;
+            crate::telemetry::record_writer_fdatasync(t.elapsed());
         }
+        let td = Instant::now();
         self.deletes_file.sync_data()?;
+        crate::telemetry::record_writer_fdatasync(td.elapsed());
+
+        if self.cfg.punch_hole && !self.deferred_punches.is_empty() {
+            if let Ok(list) = self.index.list_packs() {
+                let mut packs_cache: BTreeMap<u64, PackRecord> = list
+                    .into_iter()
+                    .map(|s| {
+                        (
+                            s.vol_id,
+                            PackRecord {
+                                sealed: s.sealed,
+                                live_blobs: s.live_blobs,
+                                total_blobs: s.total_blobs,
+                                live_bytes: s.live_bytes,
+                                dead_bytes: s.dead_bytes,
+                                punched_bytes: s.punched_bytes,
+                                apparent_bytes: s.apparent_bytes,
+                                allocated_bytes: s.allocated_bytes,
+                                created_unix: s.created_unix,
+                                sealed_unix: s.sealed_unix,
+                            },
+                        )
+                    })
+                    .collect();
+                let mut stats = self.stats.read().clone();
+                let _ = self.process_deferred_punches(Vec::new(), &mut packs_cache, &mut stats);
+            }
+        }
+
         self.index.flush_durable()?;
         self.dirty_redb = false;
         self.last_durable_redb = Instant::now();
@@ -1889,7 +2203,9 @@ impl WriterActorState {
             .open(&pack_path)?;
         f.write_all(&PackFileHeader { vol_id: vid }.encode())?;
         if self.cfg.durability == DurabilityMode::GroupCommit {
+            let t = Instant::now();
             f.sync_data()?;
+            crate::telemetry::record_writer_fdatasync(t.elapsed());
             sync_dir(&packs_dir)?;
         }
         let meta = f.metadata()?;
@@ -1953,7 +2269,9 @@ impl WriterActorState {
 
         f.seek(SeekFrom::Start(data_end))?;
         write_pack_toc_and_footer(&f, data_end, entries)?;
+        let t = Instant::now();
         f.sync_data()?;
+        crate::telemetry::record_writer_fdatasync(t.elapsed());
         let packs_dir = self.repo_dir.join("packs");
         sync_dir(&packs_dir)?;
         let meta = f.metadata()?;
@@ -2008,10 +2326,13 @@ impl WriterActorState {
 
         if is_empty {
             let p = packs_dir.join(pack_filename(vid));
-            let _wg = self.io_lock.blocking_write();
-            self.fd_cache.invalidate(&p);
-            let _ = fs::remove_file(&p);
+            {
+                let _wg = self.io_lock.blocking_write();
+                self.fd_cache.invalidate(&p);
+                let _ = fs::remove_file(&p);
+            }
             let _ = sync_dir(&packs_dir);
+            self.deferred_punches.retain(|(v, _, _)| *v != vid);
         }
 
         Ok(Some(vid))
@@ -2057,7 +2378,8 @@ impl WriterActorState {
         let mut overlay_blobs: HashMap<Vec<u8>, Option<BlobLocation>> = HashMap::new();
         let mut overlay_locks: HashMap<[u8; 32], bool> = HashMap::new();
 
-        let mut replies: Vec<BatchReply> = Vec::with_capacity(batch.len());
+        let batch_len = batch.len();
+        let mut replies: Vec<BatchReply> = Vec::with_capacity(batch_len);
         let mut wrote_pack = false;
         let mut wrote_deletes = false;
         let mut dirty_redb_local = false;
@@ -2348,18 +2670,27 @@ impl WriterActorState {
             }
         }
 
+        crate::telemetry::record_writer_batch_size(batch_len);
+
         // Sync modified pack / deletes.log ONCE for the whole batch before acknowledging 200 OK.
         if self.cfg.durability == DurabilityMode::GroupCommit {
             if wrote_pack
                 && let Some(f) = self.active_file.as_mut()
-                && let Err(e) = f.sync_data()
             {
-                fail_replies(replies, &e.to_string());
-                return;
+                let t = Instant::now();
+                if let Err(e) = f.sync_data() {
+                    fail_replies(replies, &e.to_string());
+                    return;
+                }
+                crate::telemetry::record_writer_fdatasync(t.elapsed());
             }
-            if wrote_deletes && let Err(e) = self.deletes_file.sync_data() {
-                fail_replies(replies, &e.to_string());
-                return;
+            if wrote_deletes {
+                let t = Instant::now();
+                if let Err(e) = self.deletes_file.sync_data() {
+                    fail_replies(replies, &e.to_string());
+                    return;
+                }
+                crate::telemetry::record_writer_fdatasync(t.elapsed());
             }
         }
 
@@ -2372,35 +2703,6 @@ impl WriterActorState {
         {
             p.apparent_bytes = meta.len();
             p.allocated_bytes = file_allocated_bytes(&meta);
-        }
-
-        // Optional interior hole punching strictly AFTER deletes.log has been fdatasynced!
-        if self.cfg.punch_hole && !pending_deletes.is_empty() {
-            let mut touched_vols = HashSet::new();
-            for (vid, off, plen) in pending_deletes {
-                if plen < self.cfg.punch_hole_min_bytes {
-                    continue;
-                }
-                if !packs_cache.contains_key(&vid) {
-                    continue;
-                }
-                let punched = self.punch_needle_hole(vid, off, plen);
-                if punched > 0
-                    && let Some(p) = packs_cache.get_mut(&vid)
-                {
-                    p.punched_bytes += punched;
-                    touched_vols.insert(vid);
-                }
-            }
-            for vid in touched_vols {
-                let pack_path = self.repo_dir.join("packs").join(pack_filename(vid));
-                if let Ok(meta) = fs::metadata(&pack_path)
-                    && let Some(p) = packs_cache.get_mut(&vid)
-                {
-                    p.apparent_bytes = meta.len();
-                    p.allocated_bytes = file_allocated_bytes(&meta);
-                }
-            }
         }
 
         // Identify sealed packs that reached 0 live blobs for O(1) unlink.
@@ -2482,25 +2784,107 @@ impl WriterActorState {
             }
         }
 
-        *self.stats.write() = stats;
+        *self.stats.write() = stats.clone();
 
         if !dead_sealed_vols.is_empty() {
+            let dead_set: HashSet<u64> = dead_sealed_vols.iter().copied().collect();
+            self.deferred_punches.retain(|(v, _, _)| !dead_set.contains(v));
             let packs_dir = self.repo_dir.join("packs");
             {
                 let _wg = self.io_lock.blocking_write();
                 for vid in &dead_sealed_vols {
                     let p = packs_dir.join(pack_filename(*vid));
                     self.fd_cache.invalidate(&p);
+                    if let (Some(cache), Some(rk)) = (&self.cache, &self.repo_key) {
+                        cache.invalidate_vol(rk, *vid);
+                    }
                     let _ = fs::remove_file(&p);
                 }
-                let _ = sync_dir(&packs_dir);
             }
+            let _ = sync_dir(&packs_dir);
             let _ = self.compact_deletes_log_if_needed(DELETES_LOG_COMPACT_MIN_BYTES);
+        }
+
+        // Optional interior hole punching strictly AFTER deletes.log fdatasync AND redb commit!
+        if self.cfg.punch_hole {
+            let _ = self.process_deferred_punches(pending_deletes, &mut packs_cache, &mut stats);
         }
 
         for r in replies {
             r.send();
         }
+    }
+
+    fn process_deferred_punches(
+        &mut self,
+        new_deletes: Vec<(u64, u64, u64)>,
+        packs_cache: &mut BTreeMap<u64, PackRecord>,
+        stats: &mut RepoStats,
+    ) -> Result<(), StorageError> {
+        let mut candidates = std::mem::take(&mut self.deferred_punches);
+        candidates.extend(new_deletes);
+        if candidates.is_empty() {
+            return Ok(());
+        }
+
+        let mut pinned_cache: HashMap<u64, bool> = HashMap::new();
+        let mut touched_vols: HashSet<u64> = HashSet::new();
+        let mut still_deferred: Vec<(u64, u64, u64)> = Vec::new();
+
+        for (vid, off, plen) in candidates {
+            if plen < self.cfg.punch_hole_min_bytes || !packs_cache.contains_key(&vid) {
+                continue;
+            }
+            let is_pinned = *pinned_cache.entry(vid).or_insert_with(|| {
+                let _wg = self.io_lock.blocking_write();
+                self.active_vol_pins.is_pinned(vid)
+            });
+            if is_pinned {
+                still_deferred.push((vid, off, plen));
+                continue;
+            }
+            let punched = self.punch_needle_hole_unpinned(vid, off, plen);
+            if punched > 0
+                && let Some(p) = packs_cache.get_mut(&vid)
+            {
+                p.punched_bytes += punched;
+                touched_vols.insert(vid);
+                crate::telemetry::record_punch_hole_reclaimed(punched);
+            }
+        }
+
+        self.deferred_punches = still_deferred;
+        if touched_vols.is_empty() {
+            return Ok(());
+        }
+
+        for &vid in &touched_vols {
+            let pack_path = self.repo_dir.join("packs").join(pack_filename(vid));
+            if let Ok(meta) = fs::metadata(&pack_path)
+                && let Some(p) = packs_cache.get_mut(&vid)
+            {
+                p.apparent_bytes = meta.len();
+                p.allocated_bytes = file_allocated_bytes(&meta);
+            }
+        }
+
+        recompute_stats_from_packs(stats, packs_cache);
+        self.index.write_txn(false, |_, packs_tbl, _, meta_tbl, _| {
+            for &vid in &touched_vols {
+                if let Some(p) = packs_cache.get(&vid) {
+                    packs_tbl
+                        .insert(vid, p.encode().as_slice())
+                        .map_err(|e| StorageError::Db(e.to_string()))?;
+                }
+            }
+            meta_tbl
+                .insert(META_STATS, encode_stats(stats).as_slice())
+                .map_err(|e| StorageError::Db(e.to_string()))?;
+            Ok(())
+        })?;
+        self.dirty_redb = true;
+        *self.stats.write() = stats.clone();
+        Ok(())
     }
 
     fn append_delete_record(&mut self, rec: DeleteRecord) -> Result<(), StorageError> {
@@ -2512,8 +2896,7 @@ impl WriterActorState {
         Ok(())
     }
 
-    fn punch_needle_hole(&mut self, vol_id: u64, needle_offset: u64, payload_len: u64) -> u64 {
-        let _wg = self.io_lock.blocking_write();
+    fn punch_needle_hole_unpinned(&mut self, vol_id: u64, needle_offset: u64, payload_len: u64) -> u64 {
         if vol_id == self.watermark.active_vol_id {
             if let Some(f) = self.active_file.as_ref() {
                 return punch_hole_interior(f, needle_offset, payload_len).unwrap_or(0);
@@ -2571,6 +2954,8 @@ impl WriterActorState {
         self.last_durable_redb = Instant::now();
 
         let packs_dir = self.repo_dir.join("packs");
+        let rm_set: HashSet<u64> = to_remove.iter().copied().collect();
+        self.deferred_punches.retain(|(v, _, _)| !rm_set.contains(v));
         {
             let _wg = self.io_lock.blocking_write();
             for &vid in &to_remove {
@@ -2581,8 +2966,8 @@ impl WriterActorState {
                 }
                 let _ = fs::remove_file(&p);
             }
-            let _ = sync_dir(&packs_dir);
         }
+        let _ = sync_dir(&packs_dir);
         let _ = self.compact_deletes_log_if_needed(DELETES_LOG_COMPACT_MIN_BYTES);
         Ok((to_remove.len() as u64, reclaimed))
     }
@@ -2708,6 +3093,8 @@ impl WriterActorState {
         self.dirty_redb = false;
         self.last_durable_redb = Instant::now();
 
+        let old_set: HashSet<u64> = old_vol_ids.iter().copied().collect();
+        self.deferred_punches.retain(|(v, _, _)| !old_set.contains(v));
         {
             let _wg = self.io_lock.blocking_write();
             for &old_vid in old_vol_ids {
@@ -2722,8 +3109,8 @@ impl WriterActorState {
                 self.fd_cache.invalidate(&new_pack_path);
                 let _ = fs::remove_file(&new_pack_path);
             }
-            let _ = sync_dir(&packs_dir);
         }
+        let _ = sync_dir(&packs_dir);
 
         let _ = self.compact_deletes_log_if_needed(DELETES_LOG_COMPACT_MIN_BYTES);
         let new_alloc = if new_is_empty { 0 } else { allocated_bytes };
@@ -2812,6 +3199,7 @@ impl WriterActorState {
             let _ = f.sync_data();
         }
         let _ = self.deletes_file.sync_data();
+        self.deferred_punches.clear();
 
         let _wg = self.io_lock.blocking_write();
         self.fd_cache.invalidate_prefix(&self.repo_dir);
