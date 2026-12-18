@@ -336,6 +336,7 @@ async fn offline_reindex_checks_active_flock_and_parallel_verify_detects_corrupt
         pack_target_size: 4096,
         durability: DurabilityMode::GroupCommit,
         group_commit_window: Duration::ZERO,
+        write_lanes: 4,
         stage_mem_limit: 64 * 1024,
         max_upload_size: 16 * 1024 * 1024,
         punch_hole: false,

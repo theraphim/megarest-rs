@@ -1,18 +1,17 @@
 //! Local packed repository engine: concurrent staging, `writer_actor` group commit,
 //! `Range` streaming reads, opt-in `FALLOC_FL_PUNCH_HOLE`, non-blocking compaction, and verification.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use redb::ReadableTable;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot, RwLock, Semaphore};
+use tokio::sync::{mpsc, oneshot, Notify, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -22,8 +21,8 @@ use crate::config::{DurabilityMode, StorageConfig};
 use crate::hash::{Sha256Hasher, sha256_bytes};
 
 use super::fd_cache::{
-    advise_dontneed_range, file_allocated_bytes, pread_exact, pread_exact_into,
-    punch_hole_interior, sync_dir, FdCache,
+    advise_dontneed_range, copy_file_range_to_offset, file_allocated_bytes, pread_exact,
+    pread_exact_into, punch_hole_interior, pwrite_all_at, sync_dir, FdCache,
 };
 use super::pack_format::{
     pack_filename, scan_deletes_log, scan_pack_needles, write_pack_toc_and_footer, DeleteRecord,
@@ -53,6 +52,7 @@ pub struct LocalRepoConfig {
     pub pack_target_size: u64,
     pub durability: DurabilityMode,
     pub group_commit_window: Duration,
+    pub write_lanes: usize,
     pub stage_mem_limit: u64,
     pub max_upload_size: u64,
     pub punch_hole: bool,
@@ -65,6 +65,7 @@ impl LocalRepoConfig {
             pack_target_size,
             durability: storage.durability,
             group_commit_window: storage.group_commit_window,
+            write_lanes: storage.write_lanes.max(1),
             stage_mem_limit: storage.stage_mem_limit,
             max_upload_size: storage.max_upload_size,
             punch_hole: storage.punch_hole,
@@ -233,7 +234,6 @@ impl UploadStager {
 #[derive(Debug, Clone)]
 struct CopiedNeedle {
     key: Vec<u8>,
-    kind: ObjectKind,
     new_offset: u64,
     old_vol_id: u64,
     old_offset: u64,
@@ -241,14 +241,65 @@ struct CopiedNeedle {
     seq: u64,
 }
 
-enum WriterCmd {
-    PutBlob {
-        id: ObjectId,
-        payload: StagedPayload,
-        actual_sha256: [u8; 32],
-        origin: WriteOrigin,
-        replace_corrupt: bool,
-        reply: oneshot::Sender<Result<(), StorageError>>,
+struct PendingPut {
+    id: ObjectId,
+    payload: StagedPayload,
+    actual_sha256: [u8; 32],
+    origin: WriteOrigin,
+    replace_corrupt: bool,
+    reply: oneshot::Sender<Result<(), StorageError>>,
+}
+
+struct CommittedPackItem {
+    id: ObjectId,
+    key: Vec<u8>,
+    needle_offset: u64,
+    payload_len: u64,
+    seq: u64,
+    origin: WriteOrigin,
+    replace_corrupt: bool,
+    reply: oneshot::Sender<Result<(), StorageError>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SealedPackInfo {
+    vol_id: u64,
+    apparent_bytes: u64,
+    allocated_bytes: u64,
+    sealed_unix: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CreatedPackInfo {
+    vol_id: u64,
+    apparent_bytes: u64,
+    allocated_bytes: u64,
+    created_unix: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct UnsealedPackBytes {
+    vol_id: u64,
+    apparent_bytes: u64,
+    allocated_bytes: u64,
+}
+
+enum CommitCmd {
+    PackBatchCommitted {
+        ticket: u64,
+        vol_id: u64,
+        apparent_bytes: u64,
+        allocated_bytes: u64,
+        sealed_pack: Option<SealedPackInfo>,
+        created_pack: Option<CreatedPackInfo>,
+        items: Vec<CommittedPackItem>,
+    },
+    PackBatchFailed {
+        ticket: u64,
+        sealed_pack: Option<SealedPackInfo>,
+        created_pack: Option<CreatedPackInfo>,
+        error: String,
+        replies: Vec<oneshot::Sender<Result<(), StorageError>>>,
     },
     DeleteBlob {
         id: ObjectId,
@@ -263,10 +314,8 @@ enum WriterCmd {
         id: [u8; 32],
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
-    ReserveVolId {
-        reply: oneshot::Sender<u64>,
-    },
-    SealIfDirty {
+    PacksSealed {
+        sealed_packs: Vec<SealedPackInfo>,
         reply: oneshot::Sender<Result<Option<u64>, StorageError>>,
     },
     DropEmptySealedPacks {
@@ -291,11 +340,243 @@ enum WriterCmd {
         reply: oneshot::Sender<Result<bool, StorageError>>,
     },
     FlushNow {
+        unsealed_updates: Vec<UnsealedPackBytes>,
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
     Shutdown {
+        sealed_packs: Vec<SealedPackInfo>,
+        unsealed_updates: Vec<UnsealedPackBytes>,
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
+}
+
+/// Per-key async serialization gate ensuring duplicate uploads, `config` overwrites,
+/// and concurrent `Put`/`Delete` on the same object key never race across lanes.
+#[derive(Default)]
+struct InFlightKeys {
+    active: parking_lot::Mutex<HashMap<Vec<u8>, Arc<Notify>>>,
+}
+
+struct InFlightKeyGuard {
+    key: Vec<u8>,
+    notify: Arc<Notify>,
+    table: Arc<InFlightKeys>,
+}
+
+impl Drop for InFlightKeyGuard {
+    fn drop(&mut self) {
+        let mut map = self.table.active.lock();
+        if let Some(cur) = map.get(&self.key)
+            && Arc::ptr_eq(cur, &self.notify)
+        {
+            map.remove(&self.key);
+        }
+        drop(map);
+        self.notify.notify_waiters();
+    }
+}
+
+impl InFlightKeys {
+    async fn acquire(self: &Arc<Self>, key: Vec<u8>) -> InFlightKeyGuard {
+        loop {
+            let existing = {
+                let mut map = self.active.lock();
+                if let Some(n) = map.get(&key) {
+                    Arc::clone(n)
+                } else {
+                    let notify = Arc::new(Notify::new());
+                    map.insert(key.clone(), Arc::clone(&notify));
+                    return InFlightKeyGuard {
+                        key,
+                        notify,
+                        table: Arc::clone(self),
+                    };
+                }
+            };
+            let notified = existing.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let map = self.active.lock();
+                if !map.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &existing)) {
+                    continue;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Monotonic allocator coordinating contiguous `seq` ranges and commit-ordering tickets
+/// across concurrent Stage A write lanes and Stage B delete tombstones.
+struct SeqAllocator {
+    inner: parking_lot::Mutex<(u64, u64)>, // (next_seq, next_ticket)
+}
+
+impl SeqAllocator {
+    fn new(next_seq: u64) -> Self {
+        Self {
+            inner: parking_lot::Mutex::new((next_seq.max(1), 0)),
+        }
+    }
+
+    fn reserve_pack_batch(&self, count: u64) -> (u64, u64) {
+        let mut g = self.inner.lock();
+        let start_seq = g.0;
+        let ticket = g.1;
+        g.0 = g.0.saturating_add(count);
+        g.1 = g.1.saturating_add(1);
+        (ticket, start_seq)
+    }
+
+    fn alloc_delete_seq(&self) -> u64 {
+        let mut g = self.inner.lock();
+        let seq = g.0;
+        g.0 = g.0.saturating_add(1);
+        seq
+    }
+
+    fn peek_next_seq(&self) -> u64 {
+        self.inner.lock().0
+    }
+
+    fn reset_next_seq(&self, next_seq: u64) {
+        self.inner.lock().0 = next_seq.max(1);
+    }
+}
+
+struct WriteLaneState {
+    vol_id: u64,
+    file: Option<File>,
+    offset: u64,
+    toc: Option<Vec<TocEntry>>,
+    dirty_sync: bool,
+}
+
+impl WriteLaneState {
+    fn empty() -> Self {
+        Self {
+            vol_id: 0,
+            file: None,
+            offset: 0,
+            toc: None,
+            dirty_sync: false,
+        }
+    }
+}
+
+struct LaneSchedulerState {
+    lanes: Vec<Arc<parking_lot::Mutex<WriteLaneState>>>,
+    idle_lanes: Vec<usize>,
+    active_drivers: usize,
+    pending: VecDeque<PendingPut>,
+    draining_for_barrier: bool,
+    barrier_notify: Arc<Notify>,
+    pending_notify: Arc<Notify>,
+}
+
+#[derive(Clone)]
+struct LaneDriverCtx {
+    repo_dir: PathBuf,
+    cfg: LocalRepoConfig,
+    scheduler: Arc<parking_lot::Mutex<LaneSchedulerState>>,
+    seq_allocator: Arc<SeqAllocator>,
+    next_vol_id: Arc<AtomicU64>,
+    commit_tx: mpsc::UnboundedSender<CommitCmd>,
+}
+
+struct LaneDriverGuard {
+    lane_idx: usize,
+    scheduler: Arc<parking_lot::Mutex<LaneSchedulerState>>,
+}
+
+impl Drop for LaneDriverGuard {
+    fn drop(&mut self) {
+        let barrier_notify = {
+            let mut st = self.scheduler.lock();
+            st.idle_lanes.push(self.lane_idx);
+            st.active_drivers = st.active_drivers.saturating_sub(1);
+            Arc::clone(&st.barrier_notify)
+        };
+        barrier_notify.notify_waiters();
+    }
+}
+
+struct BarrierGuard<'a> {
+    repo: &'a LocalRepo,
+    _barrier_mutex: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl<'a> BarrierGuard<'a> {
+    async fn acquire(repo: &'a LocalRepo) -> Self {
+        let barrier_mutex = repo.barrier_lock.lock().await;
+        loop {
+            let (active, barrier_notify, pending_notify) = {
+                let mut st = repo.scheduler.lock();
+                st.draining_for_barrier = true;
+                (
+                    st.active_drivers,
+                    Arc::clone(&st.barrier_notify),
+                    Arc::clone(&st.pending_notify),
+                )
+            };
+            pending_notify.notify_waiters();
+            if active == 0 {
+                break;
+            }
+            let notified = barrier_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let st = repo.scheduler.lock();
+                if st.active_drivers == 0 {
+                    break;
+                }
+            }
+            notified.await;
+        }
+        Self {
+            repo,
+            _barrier_mutex: barrier_mutex,
+        }
+    }
+}
+
+impl Drop for BarrierGuard<'_> {
+    fn drop(&mut self) {
+        let mut to_spawn = Vec::new();
+        let pending_notify = {
+            let mut st = self.repo.scheduler.lock();
+            st.draining_for_barrier = false;
+            let closed = self.repo.closed.load(Ordering::Acquire);
+            if !closed && !st.pending.is_empty() {
+                let max_lanes = self.repo.cfg.write_lanes.max(1);
+                let target = st.pending.len().min(max_lanes);
+                while st.active_drivers < target {
+                    let lane_idx = if let Some(idx) = st.idle_lanes.pop() {
+                        idx
+                    } else if st.lanes.len() < max_lanes {
+                        let idx = st.lanes.len();
+                        st.lanes
+                            .push(Arc::new(parking_lot::Mutex::new(WriteLaneState::empty())));
+                        idx
+                    } else {
+                        break;
+                    };
+                    st.active_drivers += 1;
+                    to_spawn.push(lane_idx);
+                }
+            }
+            Arc::clone(&st.pending_notify)
+        };
+        pending_notify.notify_waiters();
+        for lane_idx in to_spawn {
+            let ctx = self.repo.lane_ctx();
+            tokio::spawn(async move {
+                ctx.run_lane_driver(lane_idx).await;
+            });
+        }
+    }
 }
 
 struct CompactionFlagGuard {
@@ -358,10 +639,15 @@ pub struct LocalRepo {
     io_lock: Arc<RwLock<()>>,
     active_vol_pins: Arc<ActiveVolPins>,
     read_io_sem: Arc<Semaphore>,
+    in_flight_keys: Arc<InFlightKeys>,
+    seq_allocator: Arc<SeqAllocator>,
+    next_vol_id: Arc<AtomicU64>,
+    scheduler: Arc<parking_lot::Mutex<LaneSchedulerState>>,
+    barrier_lock: tokio::sync::Mutex<()>,
     compact_lock: tokio::sync::Mutex<()>,
     stats: Arc<parking_lot::RwLock<RepoStats>>,
-    writer_tx: mpsc::Sender<WriterCmd>,
-    writer_handle: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    commit_tx: mpsc::UnboundedSender<CommitCmd>,
+    commit_handle: tokio::sync::Mutex<Option<JoinHandle<()>>>,
     closed: AtomicBool,
 }
 
@@ -393,12 +679,13 @@ impl LocalRepo {
 
     pub fn open_with_cache_and_read_sem(
         repo_dir: impl Into<PathBuf>,
-        cfg: LocalRepoConfig,
+        mut cfg: LocalRepoConfig,
         fd_cache: Arc<FdCache>,
         cache: Option<Arc<S3FifoCache>>,
         repo_key: Option<ObjectRepo>,
         read_io_sem: Arc<Semaphore>,
     ) -> Result<Self, StorageError> {
+        cfg.write_lanes = cfg.write_lanes.max(1);
         let repo_dir = repo_dir.into();
         let repo_key = repo_key.map(Arc::new);
         let open_res = RedbIndex::open_or_rebuild(&repo_dir)?;
@@ -406,8 +693,38 @@ impl LocalRepo {
         let stats = Arc::new(parking_lot::RwLock::new(open_res.stats));
         let io_lock = Arc::new(RwLock::new(()));
         let active_vol_pins = Arc::new(ActiveVolPins::default());
+        let in_flight_keys = Arc::new(InFlightKeys::default());
+        let seq_allocator = Arc::new(SeqAllocator::new(open_res.watermark.next_seq));
+        let next_vol_id = Arc::new(AtomicU64::new(open_res.max_vol_id.saturating_add(1).max(1)));
 
-        let actor_state = WriterActorState::open(
+        let mut lanes = Vec::new();
+        let mut idle_lanes = Vec::new();
+        if open_res.watermark.active_vol_id != 0 {
+            let p = repo_dir
+                .join("packs")
+                .join(pack_filename(open_res.watermark.active_vol_id));
+            let f = OpenOptions::new().read(true).write(true).open(p)?;
+            lanes.push(Arc::new(parking_lot::Mutex::new(WriteLaneState {
+                vol_id: open_res.watermark.active_vol_id,
+                file: Some(f),
+                offset: open_res.watermark.active_vol_offset,
+                toc: None,
+                dirty_sync: false,
+            })));
+            idle_lanes.push(0);
+        }
+
+        let scheduler = Arc::new(parking_lot::Mutex::new(LaneSchedulerState {
+            lanes,
+            idle_lanes,
+            active_drivers: 0,
+            pending: VecDeque::new(),
+            draining_for_barrier: false,
+            barrier_notify: Arc::new(Notify::new()),
+            pending_notify: Arc::new(Notify::new()),
+        }));
+
+        let actor_state = CommitActorState::open(
             repo_dir.clone(),
             cfg.clone(),
             Arc::clone(&index),
@@ -416,14 +733,14 @@ impl LocalRepo {
             repo_key.clone(),
             Arc::clone(&io_lock),
             Arc::clone(&active_vol_pins),
+            Arc::clone(&seq_allocator),
             Arc::clone(&stats),
             open_res.watermark,
-            open_res.max_vol_id,
         )?;
 
-        let (writer_tx, writer_rx) = mpsc::channel(256);
-        let writer_handle = tokio::task::spawn_blocking(move || {
-            actor_state.run(writer_rx);
+        let (commit_tx, commit_rx) = mpsc::unbounded_channel();
+        let commit_handle = tokio::task::spawn_blocking(move || {
+            actor_state.run(commit_rx);
         });
 
         Ok(Self {
@@ -436,12 +753,81 @@ impl LocalRepo {
             io_lock,
             active_vol_pins,
             read_io_sem,
+            in_flight_keys,
+            seq_allocator,
+            next_vol_id,
+            scheduler,
+            barrier_lock: tokio::sync::Mutex::new(()),
             compact_lock: tokio::sync::Mutex::new(()),
             stats,
-            writer_tx,
-            writer_handle: tokio::sync::Mutex::new(Some(writer_handle)),
+            commit_tx,
+            commit_handle: tokio::sync::Mutex::new(Some(commit_handle)),
             closed: AtomicBool::new(false),
         })
+    }
+
+    fn lane_ctx(&self) -> LaneDriverCtx {
+        LaneDriverCtx {
+            repo_dir: self.repo_dir.clone(),
+            cfg: self.cfg.clone(),
+            scheduler: Arc::clone(&self.scheduler),
+            seq_allocator: Arc::clone(&self.seq_allocator),
+            next_vol_id: Arc::clone(&self.next_vol_id),
+            commit_tx: self.commit_tx.clone(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn reserve_vol_id(&self) -> u64 {
+        self.next_vol_id.fetch_add(1, Ordering::AcqRel)
+    }
+
+    async fn submit_put_blob(
+        &self,
+        id: ObjectId,
+        payload: StagedPayload,
+        actual_sha256: [u8; 32],
+        origin: WriteOrigin,
+        replace_corrupt: bool,
+    ) -> Result<(), StorageError> {
+        let (tx, rx) = oneshot::channel();
+        let (spawn_lane, pending_notify) = {
+            let mut st = self.scheduler.lock();
+            if self.closed.load(Ordering::Acquire) {
+                return Err(StorageError::Cancelled);
+            }
+            st.pending.push_back(PendingPut {
+                id,
+                payload,
+                actual_sha256,
+                origin,
+                replace_corrupt,
+                reply: tx,
+            });
+            let mut spawn_lane = None;
+            if !st.draining_for_barrier {
+                let max_lanes = self.cfg.write_lanes.max(1);
+                if let Some(idx) = st.idle_lanes.pop() {
+                    st.active_drivers += 1;
+                    spawn_lane = Some(idx);
+                } else if st.lanes.len() < max_lanes {
+                    let idx = st.lanes.len();
+                    st.lanes
+                        .push(Arc::new(parking_lot::Mutex::new(WriteLaneState::empty())));
+                    st.active_drivers += 1;
+                    spawn_lane = Some(idx);
+                }
+            }
+            (spawn_lane, Arc::clone(&st.pending_notify))
+        };
+        pending_notify.notify_waiters();
+        if let Some(lane_idx) = spawn_lane {
+            let ctx = self.lane_ctx();
+            tokio::spawn(async move {
+                ctx.run_lane_driver(lane_idx).await;
+            });
+        }
+        rx.await.map_err(|_| StorageError::Cancelled)?
     }
 
     pub fn repo_dir(&self) -> &Path {
@@ -739,9 +1125,6 @@ impl LocalRepo {
         {
             return Err(StorageError::PayloadTooLarge(len));
         }
-        if !replace_corrupt && id.kind.is_immutable() && self.index.get_blob(&id)?.is_some() {
-            return Err(StorageError::AlreadyExists(format!("{id:?}")));
-        }
         if let Some(expected) = id.id
             && staged.sha256() != expected
         {
@@ -756,20 +1139,17 @@ impl LocalRepo {
             )));
         }
 
+        let _key_guard = self.in_flight_keys.acquire(id.to_db_key()).await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(StorageError::Cancelled);
+        }
+        if !replace_corrupt && id.kind.is_immutable() && self.index.get_blob(&id)?.is_some() {
+            return Err(StorageError::AlreadyExists(format!("{id:?}")));
+        }
+
         let actual_sha = staged.sha256();
-        let (tx, rx) = oneshot::channel();
-        self.writer_tx
-            .send(WriterCmd::PutBlob {
-                id,
-                payload: staged.payload,
-                actual_sha256: actual_sha,
-                origin,
-                replace_corrupt,
-                reply: tx,
-            })
+        self.submit_put_blob(id, staged.payload, actual_sha, origin, replace_corrupt)
             .await
-            .map_err(|_| StorageError::Cancelled)?;
-        rx.await.map_err(|_| StorageError::Cancelled)?
     }
 
     async fn put_blob_from_reader_with_origin<R: AsyncRead + Unpin>(
@@ -808,13 +1188,12 @@ impl LocalRepo {
                 StagedPayload::File { guard, .. } => fs::read(guard.path())?,
             };
             let (tx, rx) = oneshot::channel();
-            self.writer_tx
-                .send(WriterCmd::PutLock {
+            self.commit_tx
+                .send(CommitCmd::PutLock {
                     id: digest,
                     data,
                     reply: tx,
                 })
-                .await
                 .map_err(|_| StorageError::Cancelled)?;
             return rx.await.map_err(|_| StorageError::Cancelled)?;
         }
@@ -1235,45 +1614,113 @@ impl LocalRepo {
                 .id
                 .ok_or_else(|| StorageError::InvalidInput("lock missing SHA-256 id".to_string()))?;
             let (tx, rx) = oneshot::channel();
-            self.writer_tx
-                .send(WriterCmd::DeleteLock {
+            self.commit_tx
+                .send(CommitCmd::DeleteLock {
                     id: digest,
                     reply: tx,
                 })
-                .await
                 .map_err(|_| StorageError::Cancelled)?;
             rx.await.map_err(|_| StorageError::Cancelled)??;
             return Ok(0);
         }
 
+        let _key_guard = self.in_flight_keys.acquire(id.to_db_key()).await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(StorageError::Cancelled);
+        }
         let (tx, rx) = oneshot::channel();
-        self.writer_tx
-            .send(WriterCmd::DeleteBlob {
+        self.commit_tx
+            .send(CommitCmd::DeleteBlob {
                 id: *id,
                 reply: tx,
             })
-            .await
             .map_err(|_| StorageError::Cancelled)?;
         rx.await.map_err(|_| StorageError::Cancelled)?
     }
 
-    pub async fn flush(&self) -> Result<(), StorageError> {
+    pub(crate) async fn seal_if_dirty(&self) -> Result<Option<u64>, StorageError> {
+        let _barrier = BarrierGuard::acquire(self).await;
+        let lanes: Vec<Arc<parking_lot::Mutex<WriteLaneState>>> =
+            self.scheduler.lock().lanes.clone();
+        let packs_dir = self.repo_dir.join("packs");
+        let sealed_packs = tokio::task::spawn_blocking(move || -> Result<Vec<SealedPackInfo>, StorageError> {
+            let mut sealed = Vec::new();
+            for lane_arc in lanes {
+                let mut lane = lane_arc.lock();
+                if let Some(info) = seal_lane_sync(&mut lane, &packs_dir)? {
+                    sealed.push(info);
+                }
+            }
+            Ok(sealed)
+        })
+        .await
+        .map_err(|e| StorageError::Other(format!("seal_if_dirty panicked: {e}")))??;
+
+        let highest = sealed_packs.iter().map(|s| s.vol_id).max();
+        if sealed_packs.is_empty() {
+            return Ok(None);
+        }
         let (tx, rx) = oneshot::channel();
-        self.writer_tx
-            .send(WriterCmd::FlushNow { reply: tx })
+        self.commit_tx
+            .send(CommitCmd::PacksSealed {
+                sealed_packs,
+                reply: tx,
+            })
+            .map_err(|_| StorageError::Cancelled)?;
+        let res = rx.await.map_err(|_| StorageError::Cancelled)??;
+        Ok(res.or(highest))
+    }
+
+    pub async fn flush(&self) -> Result<(), StorageError> {
+        let _barrier = BarrierGuard::acquire(self).await;
+        let lanes: Vec<Arc<parking_lot::Mutex<WriteLaneState>>> =
+            self.scheduler.lock().lanes.clone();
+        let unsealed_updates =
+            tokio::task::spawn_blocking(move || -> Result<Vec<UnsealedPackBytes>, StorageError> {
+                let mut updates = Vec::new();
+                for lane_arc in lanes {
+                    let mut lane = lane_arc.lock();
+                    if lane.vol_id != 0 && lane.dirty_sync {
+                        let meta_opt = if let Some(ref f) = lane.file {
+                            let t = Instant::now();
+                            f.sync_data()?;
+                            crate::telemetry::record_writer_fdatasync(t.elapsed());
+                            f.metadata().ok()
+                        } else {
+                            None
+                        };
+                        lane.dirty_sync = false;
+                        if let Some(meta) = meta_opt {
+                            updates.push(UnsealedPackBytes {
+                                vol_id: lane.vol_id,
+                                apparent_bytes: meta.len(),
+                                allocated_bytes: file_allocated_bytes(&meta),
+                            });
+                        }
+                    }
+                }
+                Ok(updates)
+            })
             .await
+            .map_err(|e| StorageError::Other(format!("flush lanes panicked: {e}")))??;
+
+        let (tx, rx) = oneshot::channel();
+        self.commit_tx
+            .send(CommitCmd::FlushNow {
+                unsealed_updates,
+                reply: tx,
+            })
             .map_err(|_| StorageError::Cancelled)?;
         rx.await.map_err(|_| StorageError::Cancelled)?
     }
 
     pub async fn compact_deletes_log(&self, min_bytes: u64) -> Result<bool, StorageError> {
         let (tx, rx) = oneshot::channel();
-        self.writer_tx
-            .send(WriterCmd::CompactDeletesLog {
+        self.commit_tx
+            .send(CommitCmd::CompactDeletesLog {
                 min_bytes,
                 reply: tx,
             })
-            .await
             .map_err(|_| StorageError::Cancelled)?;
         rx.await.map_err(|_| StorageError::Cancelled)?
     }
@@ -1281,19 +1728,54 @@ impl LocalRepo {
     /// Rebuilds `index.redb` cleanly from disk packs and `deletes.log` while preserving locks.
     pub async fn reindex(&self) -> Result<RebuildOutcome, StorageError> {
         let _compact_guard = self.compact_lock.lock().await;
+        let _barrier = BarrierGuard::acquire(self).await;
+
+        {
+            let mut st = self.scheduler.lock();
+            for lane_arc in st.lanes.drain(..) {
+                let mut lane = lane_arc.lock();
+                *lane = WriteLaneState::empty();
+            }
+            st.idle_lanes.clear();
+        }
+
         let (tx, rx) = oneshot::channel();
-        self.writer_tx
-            .send(WriterCmd::Reindex {
+        self.commit_tx
+            .send(CommitCmd::Reindex {
                 preserve_locks: true,
                 reply: tx,
             })
-            .await
             .map_err(|_| StorageError::Cancelled)?;
-        rx.await.map_err(|_| StorageError::Cancelled)?
+        let outcome = rx.await.map_err(|_| StorageError::Cancelled)??;
+
+        self.seq_allocator.reset_next_seq(outcome.watermark.next_seq);
+        self.next_vol_id
+            .store(outcome.max_vol_id.saturating_add(1).max(1), Ordering::Release);
+
+        if outcome.watermark.active_vol_id != 0 {
+            let p = self
+                .repo_dir
+                .join("packs")
+                .join(pack_filename(outcome.watermark.active_vol_id));
+            let f = tokio::task::spawn_blocking(move || OpenOptions::new().read(true).write(true).open(p))
+                .await
+                .map_err(|e| StorageError::Other(format!("reindex lane open panicked: {e}")))??;
+            let mut st = self.scheduler.lock();
+            st.lanes.push(Arc::new(parking_lot::Mutex::new(WriteLaneState {
+                vol_id: outcome.watermark.active_vol_id,
+                file: Some(f),
+                offset: outcome.watermark.active_vol_offset,
+                toc: None,
+                dirty_sync: false,
+            })));
+            st.idle_lanes.push(0);
+        }
+
+        Ok(outcome)
     }
 
     /// Non-blocking incremental compaction: copies live verified needles to `tmp/compact-*.mrpk`
-    /// without stalling concurrent `POST`/`GET`/`DELETE`, then commits an atomic swap in `writer_actor`.
+    /// without stalling concurrent `POST`/`GET`/`DELETE`, then commits an atomic swap in `CommitActor`.
     pub async fn compact(
         &self,
         opts: CompactOptions,
@@ -1311,12 +1793,7 @@ impl LocalRepo {
         };
 
         if opts.seal_active_if_dirty {
-            let (tx, rx) = oneshot::channel();
-            self.writer_tx
-                .send(WriterCmd::SealIfDirty { reply: tx })
-                .await
-                .map_err(|_| StorageError::Cancelled)?;
-            let _ = rx.await.map_err(|_| StorageError::Cancelled)??;
+            let _ = self.seal_if_dirty().await?;
         }
 
         let all_packs = self.index.list_packs()?;
@@ -1357,12 +1834,11 @@ impl LocalRepo {
 
         if !dead_vol_ids.is_empty() {
             let (tx, rx) = oneshot::channel();
-            self.writer_tx
-                .send(WriterCmd::DropEmptySealedPacks {
+            self.commit_tx
+                .send(CommitCmd::DropEmptySealedPacks {
                     vol_ids: dead_vol_ids,
                     reply: tx,
                 })
-                .await
                 .map_err(|_| StorageError::Cancelled)?;
             let (unlinked, reclaimed) = rx.await.map_err(|_| StorageError::Cancelled)??;
             report.packs_unlinked += unlinked;
@@ -1391,12 +1867,11 @@ impl LocalRepo {
                 drop(io_guard);
                 if self.index.get_pack(pack.vol_id)?.is_some() {
                     let (tx, rx) = oneshot::channel();
-                    self.writer_tx
-                        .send(WriterCmd::DropEmptySealedPacks {
+                    self.commit_tx
+                        .send(CommitCmd::DropEmptySealedPacks {
                             vol_ids: vec![pack.vol_id],
                             reply: tx,
                         })
-                        .await
                         .map_err(|_| StorageError::Cancelled)?;
                     let (unlinked, reclaimed) = rx.await.map_err(|_| StorageError::Cancelled)??;
                     report.packs_unlinked += unlinked;
@@ -1428,12 +1903,7 @@ impl LocalRepo {
             };
             drop(io_guard);
 
-            let (tx_vid, rx_vid) = oneshot::channel();
-            self.writer_tx
-                .send(WriterCmd::ReserveVolId { reply: tx_vid })
-                .await
-                .map_err(|_| StorageError::Cancelled)?;
-            let new_vol_id = rx_vid.await.map_err(|_| StorageError::Cancelled)?;
+            let new_vol_id = self.reserve_vol_id();
 
             let tmp_dir = self.repo_dir.join("tmp");
             fs::create_dir_all(&tmp_dir)?;
@@ -1548,7 +2018,6 @@ impl LocalRepo {
                     });
                     copied.push(CopiedNeedle {
                         key,
-                        kind,
                         new_offset: header_pos,
                         old_vol_id: pack_vol_id,
                         old_offset: loc.needle_offset,
@@ -1602,12 +2071,11 @@ impl LocalRepo {
             if copy_res.copied.is_empty() {
                 drop(tmp_guard);
                 let (tx, rx) = oneshot::channel();
-                self.writer_tx
-                    .send(WriterCmd::DropEmptySealedPacks {
+                self.commit_tx
+                    .send(CommitCmd::DropEmptySealedPacks {
                         vol_ids: vec![pack.vol_id],
                         reply: tx,
                     })
-                    .await
                     .map_err(|_| StorageError::Cancelled)?;
                 let (unlinked, reclaimed) = rx.await.map_err(|_| StorageError::Cancelled)??;
                 report.packs_unlinked += unlinked;
@@ -1615,8 +2083,8 @@ impl LocalRepo {
             } else {
                 let final_tmp = tmp_guard.disarm().expect("armed guard");
                 let (tx, rx) = oneshot::channel();
-                self.writer_tx
-                    .send(WriterCmd::CompactSwap {
+                self.commit_tx
+                    .send(CommitCmd::CompactSwap {
                         old_vol_ids: vec![pack.vol_id],
                         new_vol_id,
                         tmp_path: final_tmp,
@@ -1625,7 +2093,6 @@ impl LocalRepo {
                         allocated_bytes: copy_res.allocated_bytes,
                         reply: tx,
                     })
-                    .await
                     .map_err(|_| StorageError::Cancelled)?;
                 let reclaimed = rx.await.map_err(|_| StorageError::Cancelled)??;
                 report.packs_compacted += 1;
@@ -1921,23 +2388,71 @@ impl LocalRepo {
         if self.closed.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
+        let _barrier = BarrierGuard::acquire(self).await;
+
+        let cancelled_pending: Vec<PendingPut> = {
+            let mut st = self.scheduler.lock();
+            st.pending.drain(..).collect()
+        };
+        for p in cancelled_pending {
+            let _ = p.reply.send(Err(StorageError::Cancelled));
+        }
+
+        let lanes: Vec<Arc<parking_lot::Mutex<WriteLaneState>>> =
+            self.scheduler.lock().lanes.clone();
+        let packs_dir = self.repo_dir.join("packs");
+        let (sealed_packs, unsealed_updates) = tokio::task::spawn_blocking(move || {
+            let mut sealed = Vec::new();
+            let mut updates = Vec::new();
+            for (idx, lane_arc) in lanes.into_iter().enumerate() {
+                let mut lane = lane_arc.lock();
+                if idx > 0 {
+                    if let Ok(Some(info)) = seal_lane_sync(&mut lane, &packs_dir) {
+                        sealed.push(info);
+                    }
+                } else if lane.vol_id != 0 {
+                    if let Some(f) = lane.file.take() {
+                        if lane.dirty_sync {
+                            let t = Instant::now();
+                            let _ = f.sync_data();
+                            crate::telemetry::record_writer_fdatasync(t.elapsed());
+                            lane.dirty_sync = false;
+                        }
+                        if let Ok(meta) = f.metadata() {
+                            updates.push(UnsealedPackBytes {
+                                vol_id: lane.vol_id,
+                                apparent_bytes: meta.len(),
+                                allocated_bytes: file_allocated_bytes(&meta),
+                            });
+                        }
+                    }
+                }
+            }
+            (sealed, updates)
+        })
+        .await
+        .map_err(|e| StorageError::Other(format!("close lanes panicked: {e}")))?;
+
         let (tx, rx) = oneshot::channel();
         if self
-            .writer_tx
-            .send(WriterCmd::Shutdown { reply: tx })
-            .await
+            .commit_tx
+            .send(CommitCmd::Shutdown {
+                sealed_packs,
+                unsealed_updates,
+                reply: tx,
+            })
             .is_ok()
         {
             let _ = rx.await;
         }
-        if let Some(handle) = self.writer_handle.lock().await.take() {
+        if let Some(handle) = self.commit_handle.lock().await.take() {
             let _ = handle.await;
         }
         self.fd_cache.invalidate_prefix(&self.repo_dir);
         if let (Some(cache), Some(rk)) = (&self.cache, &self.repo_key) {
             cache.invalidate_repo(rk);
         }
-        self.index.close();
+        self.index.close_without_flush();
         Ok(())
     }
 }
@@ -1952,7 +2467,551 @@ struct CopyPackOutcome {
     copied_bytes: u64,
 }
 
-struct WriterActorState {
+fn seal_lane_sync(
+    lane: &mut WriteLaneState,
+    packs_dir: &Path,
+) -> Result<Option<SealedPackInfo>, StorageError> {
+    let vid = lane.vol_id;
+    if vid == 0 {
+        return Ok(None);
+    }
+    let data_end = lane.offset;
+    let mut f = lane
+        .file
+        .take()
+        .ok_or_else(|| StorageError::Db("missing active lane file on seal".to_string()))?;
+
+    let toc_opt = lane.toc.take();
+    let res: Result<SealedPackInfo, StorageError> = (|| {
+        let entries = match toc_opt {
+            Some(toc) => toc,
+            None => {
+                let mut scanned = Vec::new();
+                scan_pack_needles(&mut f, PACK_FILE_HEADER_LEN as u64, data_end, |off, nh| {
+                    scanned.push(TocEntry {
+                        needle_offset: off,
+                        payload_len: nh.payload_len,
+                        seq: nh.seq,
+                        kind: nh.kind,
+                        id_len: nh.id_len,
+                        sha256: nh.sha256,
+                    });
+                })?;
+                scanned
+            }
+        };
+        f.seek(SeekFrom::Start(data_end))?;
+        write_pack_toc_and_footer(&f, data_end, entries)?;
+        let t = Instant::now();
+        f.sync_data()?;
+        crate::telemetry::record_writer_fdatasync(t.elapsed());
+        let meta = f.metadata()?;
+        Ok(SealedPackInfo {
+            vol_id: vid,
+            apparent_bytes: meta.len(),
+            allocated_bytes: file_allocated_bytes(&meta),
+            sealed_unix: unix_now_secs(),
+        })
+    })();
+
+    match res {
+        Ok(info) => {
+            drop(f);
+            lane.vol_id = 0;
+            lane.offset = 0;
+            lane.dirty_sync = false;
+            let _ = packs_dir;
+            Ok(Some(info))
+        }
+        Err(e) => {
+            let _ = f.set_len(data_end);
+            lane.file = Some(f);
+            Err(e)
+        }
+    }
+}
+
+impl LaneDriverCtx {
+    async fn run_lane_driver(self, lane_idx: usize) {
+        let _driver_guard = LaneDriverGuard {
+            lane_idx,
+            scheduler: Arc::clone(&self.scheduler),
+        };
+        let lane_arc = {
+            let st = self.scheduler.lock();
+            Arc::clone(&st.lanes[lane_idx])
+        };
+
+        loop {
+            let should_coalesce = {
+                let st = self.scheduler.lock();
+                !st.draining_for_barrier
+                    && self.cfg.durability == DurabilityMode::GroupCommit
+                    && !self.cfg.group_commit_window.is_zero()
+                    && st.pending.len() == 1
+                    && st
+                        .pending
+                        .front()
+                        .is_some_and(|p| p.payload.len() < IO_BUF_BYTES as u64)
+            };
+
+            if should_coalesce {
+                let deadline = tokio::time::Instant::now() + self.cfg.group_commit_window;
+                loop {
+                    let (done, notify) = {
+                        let st = self.scheduler.lock();
+                        let total_bytes: u64 = st.pending.iter().map(|p| p.payload.len()).sum();
+                        let done = st.draining_for_barrier
+                            || st.pending.is_empty()
+                            || st.pending.len() >= MAX_BATCH_COMMANDS
+                            || total_bytes >= IO_BUF_BYTES as u64;
+                        (done, Arc::clone(&st.pending_notify))
+                    };
+                    if done {
+                        break;
+                    }
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    {
+                        let st = self.scheduler.lock();
+                        let total_bytes: u64 = st.pending.iter().map(|p| p.payload.len()).sum();
+                        if st.draining_for_barrier
+                            || st.pending.is_empty()
+                            || st.pending.len() >= MAX_BATCH_COMMANDS
+                            || total_bytes >= IO_BUF_BYTES as u64
+                        {
+                            break;
+                        }
+                    }
+                    if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                        break;
+                    }
+                }
+            }
+
+            let batch: Vec<PendingPut> = {
+                let mut st = self.scheduler.lock();
+                if st.draining_for_barrier || st.pending.is_empty() {
+                    break;
+                }
+                let mut batch = Vec::new();
+                let mut batch_bytes = 0u64;
+                while let Some(front) = st.pending.front() {
+                    let item_len = front.payload.len();
+                    if !batch.is_empty()
+                        && (batch.len() >= MAX_BATCH_COMMANDS
+                            || batch_bytes.saturating_add(item_len) > MAX_BATCH_BYTES)
+                    {
+                        break;
+                    }
+                    batch_bytes = batch_bytes.saturating_add(item_len);
+                    batch.push(st.pending.pop_front().expect("checked front"));
+                }
+                batch
+            };
+
+            let ctx = self.clone();
+            let lane_clone = Arc::clone(&lane_arc);
+            let res = tokio::task::spawn_blocking(move || {
+                ctx.execute_lane_batch(&lane_clone, batch);
+            })
+            .await;
+            if let Err(e) = res {
+                tracing::error!(error = %e, "write lane blocking task panicked");
+                break;
+            }
+        }
+    }
+
+    fn execute_lane_batch(
+        &self,
+        lane_arc: &Arc<parking_lot::Mutex<WriteLaneState>>,
+        mut batch: Vec<PendingPut>,
+    ) {
+        let mut lane = lane_arc.lock();
+        let packs_dir = self.repo_dir.join("packs");
+        let mut sealed_pack: Option<SealedPackInfo> = None;
+        let mut created_pack: Option<CreatedPackInfo> = None;
+
+        // Seal active lane pack BEFORE batch if item[0] would exceed `pack_target_size`.
+        let first_needed = NEEDLE_HEADER_LEN as u64 + batch[0].payload.len();
+        if lane.vol_id != 0
+            && lane.offset > PACK_FILE_HEADER_LEN as u64
+            && lane.offset.saturating_add(first_needed) > self.cfg.pack_target_size
+        {
+            match seal_lane_sync(&mut lane, &packs_dir) {
+                Ok(info) => sealed_pack = info,
+                Err(e) => {
+                    let msg = e.to_string();
+                    for item in batch {
+                        let _ = item.reply.send(Err(StorageError::Other(msg.clone())));
+                    }
+                    return;
+                }
+            }
+        }
+
+        // Split batch before the first subsequent item that would overflow `pack_target_size`.
+        let start_base = if lane.vol_id == 0 {
+            PACK_FILE_HEADER_LEN as u64
+        } else {
+            lane.offset
+        };
+        let mut projected = start_base.saturating_add(first_needed);
+        let mut split_at = batch.len();
+        for (idx, item) in batch.iter().enumerate().skip(1) {
+            let need = NEEDLE_HEADER_LEN as u64 + item.payload.len();
+            if projected.saturating_add(need) > self.cfg.pack_target_size {
+                split_at = idx;
+                break;
+            }
+            projected = projected.saturating_add(need);
+        }
+        if split_at < batch.len() {
+            let overflow = batch.split_off(split_at);
+            let pending_notify = {
+                let mut st = self.scheduler.lock();
+                for item in overflow.into_iter().rev() {
+                    st.pending.push_front(item);
+                }
+                Arc::clone(&st.pending_notify)
+            };
+            pending_notify.notify_waiters();
+        }
+
+        // Create a fresh pack segment if lane is currently empty.
+        if lane.vol_id == 0 {
+            let vid = self.next_vol_id.fetch_add(1, Ordering::AcqRel);
+            let pack_path = packs_dir.join(pack_filename(vid));
+            let create_res: Result<(File, CreatedPackInfo), StorageError> = (|| {
+                let mut f = OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .read(true)
+                    .write(true)
+                    .open(&pack_path)?;
+                f.write_all(&PackFileHeader { vol_id: vid }.encode())?;
+                if self.cfg.durability == DurabilityMode::GroupCommit {
+                    sync_dir(&packs_dir)?;
+                }
+                let meta = f.metadata()?;
+                Ok((
+                    f,
+                    CreatedPackInfo {
+                        vol_id: vid,
+                        apparent_bytes: meta.len(),
+                        allocated_bytes: file_allocated_bytes(&meta),
+                        created_unix: unix_now_secs(),
+                    },
+                ))
+            })();
+            match create_res {
+                Ok((f, cinfo)) => {
+                    lane.vol_id = vid;
+                    lane.file = Some(f);
+                    lane.offset = PACK_FILE_HEADER_LEN as u64;
+                    lane.toc = Some(Vec::new());
+                    lane.dirty_sync = true;
+                    created_pack = Some(cinfo);
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&pack_path);
+                    let msg = e.to_string();
+                    let replies: Vec<_> = batch.into_iter().map(|b| b.reply).collect();
+                    if sealed_pack.is_some() {
+                        let (ticket, _) = self.seq_allocator.reserve_pack_batch(0);
+                        let _ = self.commit_tx.send(CommitCmd::PackBatchFailed {
+                            ticket,
+                            sealed_pack,
+                            created_pack: None,
+                            error: msg,
+                            replies,
+                        });
+                    } else {
+                        for r in replies {
+                            let _ = r.send(Err(StorageError::Other(msg.clone())));
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+
+        let vol_id = lane.vol_id;
+        let batch_start_offset = lane.offset;
+        let mut offsets = Vec::with_capacity(batch.len());
+        let mut cur_off = batch_start_offset;
+        for item in &batch {
+            offsets.push(cur_off);
+            cur_off += NEEDLE_HEADER_LEN as u64 + item.payload.len();
+        }
+        let batch_end_offset = cur_off;
+
+        // Validate needle metadata BEFORE reserving seq numbers or writing payloads.
+        for item in &batch {
+            if let Err(e) = NeedleHeader::new(
+                item.id.kind,
+                0,
+                item.payload.len(),
+                item.actual_sha256,
+            ) {
+                let msg = StorageError::Format(e).to_string();
+                let replies: Vec<_> = batch.into_iter().map(|b| b.reply).collect();
+                if sealed_pack.is_some() || created_pack.is_some() {
+                    let (ticket, _) = self.seq_allocator.reserve_pack_batch(0);
+                    let _ = self.commit_tx.send(CommitCmd::PackBatchFailed {
+                        ticket,
+                        sealed_pack,
+                        created_pack,
+                        error: msg,
+                        replies,
+                    });
+                } else {
+                    for r in replies {
+                        let _ = r.send(Err(StorageError::Other(msg.clone())));
+                    }
+                }
+                return;
+            }
+        }
+
+        let Some(f) = lane.file.as_ref() else {
+            let msg = "missing active lane file".to_string();
+            let replies: Vec<_> = batch.into_iter().map(|b| b.reply).collect();
+            if sealed_pack.is_some() || created_pack.is_some() {
+                let (ticket, _) = self.seq_allocator.reserve_pack_batch(0);
+                let _ = self.commit_tx.send(CommitCmd::PackBatchFailed {
+                    ticket,
+                    sealed_pack,
+                    created_pack,
+                    error: msg,
+                    replies,
+                });
+            } else {
+                for r in replies {
+                    let _ = r.send(Err(StorageError::Other(msg.clone())));
+                }
+            }
+            return;
+        };
+
+        // Phase 1: write payloads via pwrite / copy_file_range BEFORE reserving seq/ticket.
+        let mut scratch: Vec<u8> = Vec::new();
+        let phase1_res: Result<(), StorageError> = (|| {
+            for (i, item) in batch.iter().enumerate() {
+                let payload_off = offsets[i] + NEEDLE_HEADER_LEN as u64;
+                match &item.payload {
+                    StagedPayload::Mem(bytes) => {
+                        pwrite_all_at(f, payload_off, bytes)?;
+                    }
+                    StagedPayload::File { guard, len } => {
+                        if *len > 0 {
+                            let src = File::open(guard.path())?;
+                            if scratch.is_empty() {
+                                scratch = vec![0u8; IO_BUF_BYTES];
+                            }
+                            copy_file_range_to_offset(&src, f, payload_off, *len, &mut scratch)?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(e) = phase1_res {
+            let _ = f.set_len(batch_start_offset);
+            let msg = e.to_string();
+            let replies: Vec<_> = batch.into_iter().map(|b| b.reply).collect();
+            if sealed_pack.is_some() || created_pack.is_some() {
+                let (ticket, _) = self.seq_allocator.reserve_pack_batch(0);
+                let _ = self.commit_tx.send(CommitCmd::PackBatchFailed {
+                    ticket,
+                    sealed_pack,
+                    created_pack,
+                    error: msg,
+                    replies,
+                });
+            } else {
+                for r in replies {
+                    let _ = r.send(Err(StorageError::Other(msg.clone())));
+                }
+            }
+            return;
+        }
+
+        // Phase 2: reserve contiguous `(ticket, start_seq)`, pwrite 64B headers, sync_data().
+        let (ticket, start_seq) = self.seq_allocator.reserve_pack_batch(batch.len() as u64);
+        let phase2_res: Result<(u64, u64), StorageError> = (|| {
+            for (i, item) in batch.iter().enumerate() {
+                let seq = start_seq + i as u64;
+                let nh = NeedleHeader::new(
+                    item.id.kind,
+                    seq,
+                    item.payload.len(),
+                    item.actual_sha256,
+                )?;
+                let nh_bytes = nh.encode()?;
+                pwrite_all_at(f, offsets[i], &nh_bytes)?;
+            }
+            if self.cfg.durability == DurabilityMode::GroupCommit {
+                let t = Instant::now();
+                f.sync_data()?;
+                crate::telemetry::record_writer_fdatasync(t.elapsed());
+            }
+            let meta = f.metadata()?;
+            Ok((meta.len(), file_allocated_bytes(&meta)))
+        })();
+
+        match phase2_res {
+            Ok((apparent_bytes, allocated_bytes)) => {
+                lane.offset = batch_end_offset;
+                lane.dirty_sync = self.cfg.durability != DurabilityMode::GroupCommit;
+
+                if let Some(ref mut toc) = lane.toc {
+                    for (i, item) in batch.iter().enumerate() {
+                        let seq = start_seq + i as u64;
+                        let id_len = if item.id.kind == ObjectKind::Config {
+                            0
+                        } else {
+                            32
+                        };
+                        toc.push(TocEntry {
+                            needle_offset: offsets[i],
+                            payload_len: item.payload.len(),
+                            seq,
+                            kind: item.id.kind,
+                            id_len,
+                            sha256: item.actual_sha256,
+                        });
+                    }
+                }
+
+                let batch_len = batch.len();
+                crate::telemetry::record_writer_batch_size(batch_len);
+
+                let items = batch
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, item)| {
+                        let seq = start_seq + i as u64;
+                        let key = item.id.to_db_key();
+                        CommittedPackItem {
+                            id: item.id,
+                            key,
+                            needle_offset: offsets[i],
+                            payload_len: item.payload.len(),
+                            seq,
+                            origin: item.origin,
+                            replace_corrupt: item.replace_corrupt,
+                            reply: item.reply,
+                        }
+                    })
+                    .collect();
+
+                if let Err(err) = self.commit_tx.send(CommitCmd::PackBatchCommitted {
+                    ticket,
+                    vol_id,
+                    apparent_bytes,
+                    allocated_bytes,
+                    sealed_pack,
+                    created_pack,
+                    items,
+                }) {
+                    if let CommitCmd::PackBatchCommitted { items, .. } = err.0 {
+                        for it in items {
+                            let _ = it.reply.send(Err(StorageError::Cancelled));
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = f.set_len(batch_start_offset);
+                let msg = e.to_string();
+                let replies: Vec<_> = batch.into_iter().map(|b| b.reply).collect();
+                let _ = self.commit_tx.send(CommitCmd::PackBatchFailed {
+                    ticket,
+                    sealed_pack,
+                    created_pack,
+                    error: msg,
+                    replies,
+                });
+            }
+        }
+    }
+}
+
+enum PendingPackTicket {
+    Committed {
+        vol_id: u64,
+        apparent_bytes: u64,
+        allocated_bytes: u64,
+        sealed_pack: Option<SealedPackInfo>,
+        created_pack: Option<CreatedPackInfo>,
+        items: Vec<CommittedPackItem>,
+    },
+    Failed {
+        sealed_pack: Option<SealedPackInfo>,
+        created_pack: Option<CreatedPackInfo>,
+        error: String,
+        replies: Vec<oneshot::Sender<Result<(), StorageError>>>,
+    },
+}
+
+enum ImmediateCommitCmd {
+    DeleteBlob {
+        id: ObjectId,
+        reply: oneshot::Sender<Result<u64, StorageError>>,
+    },
+    PutLock {
+        id: [u8; 32],
+        data: Vec<u8>,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    DeleteLock {
+        id: [u8; 32],
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+}
+
+enum BarrierCommitCmd {
+    PacksSealed {
+        sealed_packs: Vec<SealedPackInfo>,
+        reply: oneshot::Sender<Result<Option<u64>, StorageError>>,
+    },
+    DropEmptySealedPacks {
+        vol_ids: Vec<u64>,
+        reply: oneshot::Sender<Result<(u64, u64), StorageError>>,
+    },
+    CompactSwap {
+        old_vol_ids: Vec<u64>,
+        new_vol_id: u64,
+        tmp_path: PathBuf,
+        copied: Vec<CopiedNeedle>,
+        apparent_bytes: u64,
+        allocated_bytes: u64,
+        reply: oneshot::Sender<Result<u64, StorageError>>,
+    },
+    Reindex {
+        preserve_locks: bool,
+        reply: oneshot::Sender<Result<RebuildOutcome, StorageError>>,
+    },
+    CompactDeletesLog {
+        min_bytes: u64,
+        reply: oneshot::Sender<Result<bool, StorageError>>,
+    },
+    FlushNow {
+        unsealed_updates: Vec<UnsealedPackBytes>,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    Shutdown {
+        sealed_packs: Vec<SealedPackInfo>,
+        unsealed_updates: Vec<UnsealedPackBytes>,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+}
+
+struct CommitActorState {
     repo_dir: PathBuf,
     cfg: LocalRepoConfig,
     index: Arc<RedbIndex>,
@@ -1961,17 +3020,19 @@ struct WriterActorState {
     repo_key: Option<Arc<ObjectRepo>>,
     io_lock: Arc<RwLock<()>>,
     active_vol_pins: Arc<ActiveVolPins>,
+    seq_allocator: Arc<SeqAllocator>,
     stats: Arc<parking_lot::RwLock<RepoStats>>,
+    packs_cache: BTreeMap<u64, PackRecord>,
     watermark: Watermark,
-    next_vol_id: u64,
-    active_file: Option<File>,
     deletes_file: File,
+    expected_ticket: u64,
+    reorder_buf: BTreeMap<u64, PendingPackTicket>,
     deferred_punches: Vec<(u64, u64, u64)>,
     dirty_redb: bool,
     last_durable_redb: Instant,
 }
 
-impl WriterActorState {
+impl CommitActorState {
     #[allow(clippy::too_many_arguments)]
     fn open(
         repo_dir: PathBuf,
@@ -1982,21 +3043,11 @@ impl WriterActorState {
         repo_key: Option<Arc<ObjectRepo>>,
         io_lock: Arc<RwLock<()>>,
         active_vol_pins: Arc<ActiveVolPins>,
+        seq_allocator: Arc<SeqAllocator>,
         stats: Arc<parking_lot::RwLock<RepoStats>>,
         watermark: Watermark,
-        max_vol_id: u64,
     ) -> Result<Self, StorageError> {
-        let active_file = if watermark.active_vol_id != 0 {
-            let p = repo_dir
-                .join("packs")
-                .join(pack_filename(watermark.active_vol_id));
-            let mut f = OpenOptions::new().read(true).write(true).open(p)?;
-            f.seek(SeekFrom::Start(watermark.active_vol_offset))?;
-            Some(f)
-        } else {
-            None
-        };
-
+        let packs_cache = Self::load_packs_map(&index)?;
         let del_path = repo_dir.join("deletes.log");
         let mut deletes_file = OpenOptions::new().read(true).write(true).open(del_path)?;
         deletes_file.seek(SeekFrom::Start(watermark.deletes_log_offset))?;
@@ -2010,52 +3061,200 @@ impl WriterActorState {
             repo_key,
             io_lock,
             active_vol_pins,
+            seq_allocator,
             stats,
+            packs_cache,
             watermark,
-            next_vol_id: max_vol_id.saturating_add(1).max(1),
-            active_file,
             deletes_file,
+            expected_ticket: 0,
+            reorder_buf: BTreeMap::new(),
             deferred_punches: Vec::new(),
             dirty_redb: false,
             last_durable_redb: Instant::now(),
         })
     }
 
-    fn run(mut self, mut rx: mpsc::Receiver<WriterCmd>) {
+    fn load_packs_map(index: &RedbIndex) -> Result<BTreeMap<u64, PackRecord>, StorageError> {
+        Ok(index
+            .list_packs()?
+            .into_iter()
+            .map(|s| {
+                (
+                    s.vol_id,
+                    PackRecord {
+                        sealed: s.sealed,
+                        live_blobs: s.live_blobs,
+                        total_blobs: s.total_blobs,
+                        live_bytes: s.live_bytes,
+                        dead_bytes: s.dead_bytes,
+                        punched_bytes: s.punched_bytes,
+                        apparent_bytes: s.apparent_bytes,
+                        allocated_bytes: s.allocated_bytes,
+                        created_unix: s.created_unix,
+                        sealed_unix: s.sealed_unix,
+                    },
+                )
+            })
+            .collect())
+    }
+
+    fn classify_cmd(
+        &mut self,
+        cmd: CommitCmd,
+        immediate: &mut Vec<ImmediateCommitCmd>,
+        barrier: &mut Option<BarrierCommitCmd>,
+    ) {
+        match cmd {
+            CommitCmd::PackBatchCommitted {
+                ticket,
+                vol_id,
+                apparent_bytes,
+                allocated_bytes,
+                sealed_pack,
+                created_pack,
+                items,
+            } => {
+                self.reorder_buf.insert(
+                    ticket,
+                    PendingPackTicket::Committed {
+                        vol_id,
+                        apparent_bytes,
+                        allocated_bytes,
+                        sealed_pack,
+                        created_pack,
+                        items,
+                    },
+                );
+            }
+            CommitCmd::PackBatchFailed {
+                ticket,
+                sealed_pack,
+                created_pack,
+                error,
+                replies,
+            } => {
+                self.reorder_buf.insert(
+                    ticket,
+                    PendingPackTicket::Failed {
+                        sealed_pack,
+                        created_pack,
+                        error,
+                        replies,
+                    },
+                );
+            }
+            CommitCmd::DeleteBlob { id, reply } => {
+                immediate.push(ImmediateCommitCmd::DeleteBlob { id, reply });
+            }
+            CommitCmd::PutLock { id, data, reply } => {
+                immediate.push(ImmediateCommitCmd::PutLock { id, data, reply });
+            }
+            CommitCmd::DeleteLock { id, reply } => {
+                immediate.push(ImmediateCommitCmd::DeleteLock { id, reply });
+            }
+            CommitCmd::PacksSealed {
+                sealed_packs,
+                reply,
+            } => {
+                *barrier = Some(BarrierCommitCmd::PacksSealed {
+                    sealed_packs,
+                    reply,
+                });
+            }
+            CommitCmd::DropEmptySealedPacks { vol_ids, reply } => {
+                *barrier = Some(BarrierCommitCmd::DropEmptySealedPacks { vol_ids, reply });
+            }
+            CommitCmd::CompactSwap {
+                old_vol_ids,
+                new_vol_id,
+                tmp_path,
+                copied,
+                apparent_bytes,
+                allocated_bytes,
+                reply,
+            } => {
+                *barrier = Some(BarrierCommitCmd::CompactSwap {
+                    old_vol_ids,
+                    new_vol_id,
+                    tmp_path,
+                    copied,
+                    apparent_bytes,
+                    allocated_bytes,
+                    reply,
+                });
+            }
+            CommitCmd::Reindex {
+                preserve_locks,
+                reply,
+            } => {
+                *barrier = Some(BarrierCommitCmd::Reindex {
+                    preserve_locks,
+                    reply,
+                });
+            }
+            CommitCmd::CompactDeletesLog { min_bytes, reply } => {
+                *barrier = Some(BarrierCommitCmd::CompactDeletesLog { min_bytes, reply });
+            }
+            CommitCmd::FlushNow {
+                unsealed_updates,
+                reply,
+            } => {
+                *barrier = Some(BarrierCommitCmd::FlushNow {
+                    unsealed_updates,
+                    reply,
+                });
+            }
+            CommitCmd::Shutdown {
+                sealed_packs,
+                unsealed_updates,
+                reply,
+            } => {
+                *barrier = Some(BarrierCommitCmd::Shutdown {
+                    sealed_packs,
+                    unsealed_updates,
+                    reply,
+                });
+            }
+        }
+    }
+
+    fn drain_ready_tickets(&mut self) -> Vec<PendingPackTicket> {
+        let mut ready = Vec::new();
+        while let Some(t) = self.reorder_buf.remove(&self.expected_ticket) {
+            self.expected_ticket = self.expected_ticket.saturating_add(1);
+            ready.push(t);
+        }
+        ready
+    }
+
+    fn refresh_watermark_active(&mut self) {
+        if let Some((&vid, prec)) = self.packs_cache.iter().rev().find(|(_, p)| !p.sealed) {
+            self.watermark.active_vol_id = vid;
+            self.watermark.active_vol_offset = prec.apparent_bytes;
+        } else {
+            self.watermark.active_vol_id = 0;
+            self.watermark.active_vol_offset = 0;
+        }
+        self.watermark.next_seq = self.seq_allocator.peek_next_seq();
+    }
+
+    fn run(mut self, mut rx: mpsc::UnboundedReceiver<CommitCmd>) {
         while let Some(first) = rx.blocking_recv() {
-            if !is_batchable_cmd(&first) {
-                if self.handle_single_cmd(first) {
-                    break;
-                }
-                continue;
-            }
+            let mut immediate = Vec::new();
+            let mut barrier = None;
 
-            if self.cfg.durability == DurabilityMode::GroupCommit
-                && !self.cfg.group_commit_window.is_zero()
-                && rx.is_empty()
-            {
-                std::thread::sleep(self.cfg.group_commit_window);
-            }
-
-            let mut batch = vec![first];
-            let mut batch_bytes = cmd_payload_bytes(&batch[0]);
-            let mut deferred = None;
-
-            while batch.len() < MAX_BATCH_COMMANDS && batch_bytes < MAX_BATCH_BYTES {
+            self.classify_cmd(first, &mut immediate, &mut barrier);
+            while barrier.is_none() && immediate.len() < MAX_BATCH_COMMANDS {
                 match rx.try_recv() {
-                    Ok(next) if is_batchable_cmd(&next) => {
-                        batch_bytes = batch_bytes.saturating_add(cmd_payload_bytes(&next));
-                        batch.push(next);
-                    }
-                    Ok(other) => {
-                        deferred = Some(other);
-                        break;
-                    }
+                    Ok(cmd) => self.classify_cmd(cmd, &mut immediate, &mut barrier),
                     Err(_) => break,
                 }
             }
 
-            self.handle_batch(batch);
+            let ready_tickets = self.drain_ready_tickets();
+            if !ready_tickets.is_empty() || !immediate.is_empty() {
+                self.commit_cycle(ready_tickets, immediate);
+            }
 
             if self.dirty_redb
                 && self.last_durable_redb.elapsed() >= REDB_DURABLE_FLUSH_INTERVAL
@@ -2065,8 +3264,8 @@ impl WriterActorState {
                 self.last_durable_redb = Instant::now();
             }
 
-            if let Some(cmd) = deferred
-                && self.handle_single_cmd(cmd)
+            if let Some(bcmd) = barrier
+                && self.handle_barrier_cmd(bcmd)
             {
                 break;
             }
@@ -2075,29 +3274,31 @@ impl WriterActorState {
         if self.dirty_redb {
             let _ = self.index.flush_durable();
         }
-        if let Some(f) = self.active_file.as_mut() {
-            let _ = f.sync_data();
-        }
         let _ = self.deletes_file.sync_data();
     }
 
-    fn handle_single_cmd(&mut self, cmd: WriterCmd) -> bool {
-        match cmd {
-            WriterCmd::ReserveVolId { reply } => {
-                let vid = self.next_vol_id;
-                self.next_vol_id = self.next_vol_id.saturating_add(1);
-                let _ = reply.send(vid);
+    fn handle_barrier_cmd(&mut self, bcmd: BarrierCommitCmd) -> bool {
+        // Ensure any remaining tickets (if any arrived alongside a barrier) are flushed cleanly.
+        let leftover = self.drain_ready_tickets();
+        if !leftover.is_empty() {
+            self.commit_cycle(leftover, Vec::new());
+        }
+
+        match bcmd {
+            BarrierCommitCmd::PacksSealed {
+                sealed_packs,
+                reply,
+            } => {
+                let res = self.apply_sealed_packs(&sealed_packs);
+                let highest = sealed_packs.iter().map(|s| s.vol_id).max();
+                let _ = reply.send(res.map(|()| highest));
                 false
             }
-            WriterCmd::SealIfDirty { reply } => {
-                let _ = reply.send(self.seal_active_pack());
-                false
-            }
-            WriterCmd::DropEmptySealedPacks { vol_ids, reply } => {
+            BarrierCommitCmd::DropEmptySealedPacks { vol_ids, reply } => {
                 let _ = reply.send(self.drop_empty_sealed_packs(&vol_ids));
                 false
             }
-            WriterCmd::CompactSwap {
+            BarrierCommitCmd::CompactSwap {
                 old_vol_ids,
                 new_vol_id,
                 tmp_path,
@@ -2116,119 +3317,78 @@ impl WriterActorState {
                 ));
                 false
             }
-            WriterCmd::Reindex {
+            BarrierCommitCmd::Reindex {
                 preserve_locks,
                 reply,
             } => {
                 let _ = reply.send(self.reindex(preserve_locks));
                 false
             }
-            WriterCmd::CompactDeletesLog { min_bytes, reply } => {
+            BarrierCommitCmd::CompactDeletesLog { min_bytes, reply } => {
                 let _ = reply.send(self.compact_deletes_log_if_needed(min_bytes));
                 false
             }
-            WriterCmd::FlushNow { reply } => {
-                let res = self.flush_all_durable();
+            BarrierCommitCmd::FlushNow {
+                unsealed_updates,
+                reply,
+            } => {
+                let res = self.flush_all_durable(&[], &unsealed_updates);
                 let _ = reply.send(res);
                 false
             }
-            WriterCmd::Shutdown { reply } => {
-                let res = self.flush_all_durable();
+            BarrierCommitCmd::Shutdown {
+                sealed_packs,
+                unsealed_updates,
+                reply,
+            } => {
+                let res = self.flush_all_durable(&sealed_packs, &unsealed_updates);
                 let _ = reply.send(res);
                 true
             }
-            other => {
-                self.handle_batch(vec![other]);
-                false
-            }
         }
     }
 
-    fn flush_all_durable(&mut self) -> Result<(), StorageError> {
-        if let Some(f) = self.active_file.as_mut() {
-            let t = Instant::now();
-            f.sync_data()?;
-            crate::telemetry::record_writer_fdatasync(t.elapsed());
+    fn apply_sealed_packs(&mut self, sealed_packs: &[SealedPackInfo]) -> Result<(), StorageError> {
+        if sealed_packs.is_empty() {
+            return Ok(());
         }
-        let td = Instant::now();
-        self.deletes_file.sync_data()?;
-        crate::telemetry::record_writer_fdatasync(td.elapsed());
-
-        if self.cfg.punch_hole && !self.deferred_punches.is_empty() {
-            if let Ok(list) = self.index.list_packs() {
-                let mut packs_cache: BTreeMap<u64, PackRecord> = list
-                    .into_iter()
-                    .map(|s| {
-                        (
-                            s.vol_id,
-                            PackRecord {
-                                sealed: s.sealed,
-                                live_blobs: s.live_blobs,
-                                total_blobs: s.total_blobs,
-                                live_bytes: s.live_bytes,
-                                dead_bytes: s.dead_bytes,
-                                punched_bytes: s.punched_bytes,
-                                apparent_bytes: s.apparent_bytes,
-                                allocated_bytes: s.allocated_bytes,
-                                created_unix: s.created_unix,
-                                sealed_unix: s.sealed_unix,
-                            },
-                        )
-                    })
-                    .collect();
-                let mut stats = self.stats.read().clone();
-                let _ = self.process_deferred_punches(Vec::new(), &mut packs_cache, &mut stats);
+        let mut dirty_vols: HashSet<u64> = HashSet::new();
+        let mut dead_sealed_vols: Vec<u64> = Vec::new();
+        for s in sealed_packs {
+            let prec = self.packs_cache.entry(s.vol_id).or_default();
+            prec.sealed = true;
+            if prec.sealed_unix == 0 {
+                prec.sealed_unix = s.sealed_unix;
+            }
+            prec.apparent_bytes = s.apparent_bytes;
+            prec.allocated_bytes = s.allocated_bytes;
+            if prec.live_blobs == 0 {
+                dead_sealed_vols.push(s.vol_id);
+            } else {
+                dirty_vols.insert(s.vol_id);
             }
         }
-
-        self.index.flush_durable()?;
-        self.dirty_redb = false;
-        self.last_durable_redb = Instant::now();
-        Ok(())
-    }
-
-    fn ensure_active_pack(&mut self) -> Result<u64, StorageError> {
-        if self.watermark.active_vol_id != 0 {
-            return Ok(self.watermark.active_vol_id);
+        for vid in &dead_sealed_vols {
+            self.packs_cache.remove(vid);
         }
-        let vid = self.next_vol_id;
-        self.next_vol_id = self.next_vol_id.saturating_add(1);
-        let packs_dir = self.repo_dir.join("packs");
-        let pack_path = packs_dir.join(pack_filename(vid));
-        let mut f = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(&pack_path)?;
-        f.write_all(&PackFileHeader { vol_id: vid }.encode())?;
-        if self.cfg.durability == DurabilityMode::GroupCommit {
-            let t = Instant::now();
-            f.sync_data()?;
-            crate::telemetry::record_writer_fdatasync(t.elapsed());
-            sync_dir(&packs_dir)?;
-        }
-        let meta = f.metadata()?;
-        let prec = PackRecord {
-            sealed: false,
-            apparent_bytes: meta.len(),
-            allocated_bytes: file_allocated_bytes(&meta),
-            created_unix: unix_now_secs(),
-            ..Default::default()
-        };
+
+        self.refresh_watermark_active();
         let mut stats = self.stats.read().clone();
-        stats.pack_count += 1;
-        stats.apparent_bytes += prec.apparent_bytes;
-        stats.allocated_bytes += prec.allocated_bytes;
-
-        self.watermark.active_vol_id = vid;
-        self.watermark.active_vol_offset = PACK_FILE_HEADER_LEN as u64;
-        self.active_file = Some(f);
+        recompute_stats_from_packs(&mut stats, &self.packs_cache);
 
         self.index.write_txn(true, |_, packs_tbl, _, meta_tbl, _| {
-            packs_tbl
-                .insert(vid, prec.encode().as_slice())
-                .map_err(|e| StorageError::Db(e.to_string()))?;
+            for &vid in &dead_sealed_vols {
+                packs_tbl
+                    .remove(vid)
+                    .map_err(|e| StorageError::Db(e.to_string()))?;
+            }
+            for &vid in &dirty_vols {
+                if let Some(prec) = self.packs_cache.get(&vid) {
+                    packs_tbl
+                        .insert(vid, prec.encode().as_slice())
+                        .map_err(|e| StorageError::Db(e.to_string()))?;
+                }
+            }
             meta_tbl
                 .insert(META_WATERMARK, self.watermark.encode().as_slice())
                 .map_err(|e| StorageError::Db(e.to_string()))?;
@@ -2240,133 +3400,192 @@ impl WriterActorState {
         *self.stats.write() = stats;
         self.dirty_redb = false;
         self.last_durable_redb = Instant::now();
-        Ok(vid)
-    }
 
-    fn seal_active_pack(&mut self) -> Result<Option<u64>, StorageError> {
-        let vid = self.watermark.active_vol_id;
-        if vid == 0 {
-            return Ok(None);
-        }
-        let mut f = self
-            .active_file
-            .take()
-            .ok_or_else(|| StorageError::Db("missing active_file handle on seal".to_string()))?;
-        f.flush()?;
-        let data_end = self.watermark.active_vol_offset;
-
-        let mut entries = Vec::new();
-        scan_pack_needles(&mut f, PACK_FILE_HEADER_LEN as u64, data_end, |off, nh| {
-            entries.push(TocEntry {
-                needle_offset: off,
-                payload_len: nh.payload_len,
-                seq: nh.seq,
-                kind: nh.kind,
-                id_len: nh.id_len,
-                sha256: nh.sha256,
-            });
-        })?;
-
-        f.seek(SeekFrom::Start(data_end))?;
-        write_pack_toc_and_footer(&f, data_end, entries)?;
-        let t = Instant::now();
-        f.sync_data()?;
-        crate::telemetry::record_writer_fdatasync(t.elapsed());
-        let packs_dir = self.repo_dir.join("packs");
-        sync_dir(&packs_dir)?;
-        let meta = f.metadata()?;
-        drop(f);
-
-        let now = unix_now_secs();
-        let mut prec = self
-            .index
-            .get_pack(vid)?
-            .ok_or_else(|| StorageError::Db(format!("missing pack record {vid} on seal")))?;
-        prec.sealed = true;
-        prec.sealed_unix = now;
-        prec.apparent_bytes = meta.len();
-        prec.allocated_bytes = file_allocated_bytes(&meta);
-
-        let is_empty = prec.live_blobs == 0;
-
-        self.watermark.active_vol_id = 0;
-        self.watermark.active_vol_offset = 0;
-
-        let stats_out = self.index.write_txn(true, |_, packs_tbl, _, meta_tbl, _| {
-            if is_empty {
-                packs_tbl
-                    .remove(vid)
-                    .map_err(|e| StorageError::Db(e.to_string()))?;
-            } else {
-                packs_tbl
-                    .insert(vid, prec.encode().as_slice())
-                    .map_err(|e| StorageError::Db(e.to_string()))?;
-            }
-            let mut all_packs = BTreeMap::new();
-            for item in packs_tbl
-                .iter()
-                .map_err(|e| StorageError::Db(e.to_string()))?
-            {
-                let (k, v) = item.map_err(|e| StorageError::Db(e.to_string()))?;
-                all_packs.insert(k.value(), PackRecord::decode(v.value())?);
-            }
-            let mut st = self.stats.read().clone();
-            recompute_stats_from_packs(&mut st, &all_packs);
-            meta_tbl
-                .insert(META_WATERMARK, self.watermark.encode().as_slice())
-                .map_err(|e| StorageError::Db(e.to_string()))?;
-            meta_tbl
-                .insert(META_STATS, encode_stats(&st).as_slice())
-                .map_err(|e| StorageError::Db(e.to_string()))?;
-            Ok(st)
-        })?;
-        *self.stats.write() = stats_out;
-        self.dirty_redb = false;
-        self.last_durable_redb = Instant::now();
-
-        if is_empty {
-            let p = packs_dir.join(pack_filename(vid));
+        if !dead_sealed_vols.is_empty() {
+            let dead_set: HashSet<u64> = dead_sealed_vols.iter().copied().collect();
+            self.deferred_punches.retain(|(v, _, _)| !dead_set.contains(v));
+            let packs_dir = self.repo_dir.join("packs");
             {
                 let _wg = self.io_lock.blocking_write();
-                self.fd_cache.invalidate(&p);
-                let _ = fs::remove_file(&p);
+                for vid in &dead_sealed_vols {
+                    let p = packs_dir.join(pack_filename(*vid));
+                    self.fd_cache.invalidate(&p);
+                    if let (Some(cache), Some(rk)) = (&self.cache, &self.repo_key) {
+                        cache.invalidate_vol(rk, *vid);
+                    }
+                    let _ = fs::remove_file(&p);
+                }
             }
             let _ = sync_dir(&packs_dir);
-            self.deferred_punches.retain(|(v, _, _)| *v != vid);
         }
-
-        Ok(Some(vid))
+        Ok(())
     }
 
-    fn handle_batch(&mut self, batch: Vec<WriterCmd>) {
-        // Load baseline packs and touched keys from redb so we can stage sequential pack writes
-        // and tombstones first, fdatasync once, and commit redb in one transaction.
-        let mut packs_cache: BTreeMap<u64, PackRecord> = match self.index.list_packs() {
-            Ok(list) => list
-                .into_iter()
-                .map(|s| {
-                    (
-                        s.vol_id,
-                        PackRecord {
-                            sealed: s.sealed,
-                            live_blobs: s.live_blobs,
-                            total_blobs: s.total_blobs,
-                            live_bytes: s.live_bytes,
-                            dead_bytes: s.dead_bytes,
-                            punched_bytes: s.punched_bytes,
-                            apparent_bytes: s.apparent_bytes,
-                            allocated_bytes: s.allocated_bytes,
-                            created_unix: s.created_unix,
-                            sealed_unix: s.sealed_unix,
-                        },
-                    )
-                })
-                .collect(),
-            Err(e) => {
-                fail_batch(batch, &e.to_string());
-                return;
+    fn flush_all_durable(
+        &mut self,
+        sealed_packs: &[SealedPackInfo],
+        unsealed_updates: &[UnsealedPackBytes],
+    ) -> Result<(), StorageError> {
+        let mut dirty_vols: HashSet<u64> = HashSet::new();
+        let mut dead_sealed_vols: Vec<u64> = Vec::new();
+
+        for s in sealed_packs {
+            let prec = self.packs_cache.entry(s.vol_id).or_default();
+            prec.sealed = true;
+            if prec.sealed_unix == 0 {
+                prec.sealed_unix = s.sealed_unix;
             }
-        };
+            prec.apparent_bytes = s.apparent_bytes;
+            prec.allocated_bytes = s.allocated_bytes;
+            if prec.live_blobs == 0 {
+                dead_sealed_vols.push(s.vol_id);
+            } else {
+                dirty_vols.insert(s.vol_id);
+            }
+        }
+        for u in unsealed_updates {
+            if let Some(prec) = self.packs_cache.get_mut(&u.vol_id) {
+                prec.apparent_bytes = u.apparent_bytes;
+                prec.allocated_bytes = u.allocated_bytes;
+                dirty_vols.insert(u.vol_id);
+            }
+        }
+        for vid in &dead_sealed_vols {
+            self.packs_cache.remove(vid);
+        }
+
+        let td = Instant::now();
+        self.deletes_file.sync_data()?;
+        crate::telemetry::record_writer_fdatasync(td.elapsed());
+
+        if !dirty_vols.is_empty() || !dead_sealed_vols.is_empty() {
+            self.refresh_watermark_active();
+            let mut stats = self.stats.read().clone();
+            recompute_stats_from_packs(&mut stats, &self.packs_cache);
+            self.index.write_txn(true, |_, packs_tbl, _, meta_tbl, _| {
+                for &vid in &dead_sealed_vols {
+                    packs_tbl
+                        .remove(vid)
+                        .map_err(|e| StorageError::Db(e.to_string()))?;
+                }
+                for &vid in &dirty_vols {
+                    if let Some(prec) = self.packs_cache.get(&vid) {
+                        packs_tbl
+                            .insert(vid, prec.encode().as_slice())
+                            .map_err(|e| StorageError::Db(e.to_string()))?;
+                    }
+                }
+                meta_tbl
+                    .insert(META_WATERMARK, self.watermark.encode().as_slice())
+                    .map_err(|e| StorageError::Db(e.to_string()))?;
+                meta_tbl
+                    .insert(META_STATS, encode_stats(&stats).as_slice())
+                    .map_err(|e| StorageError::Db(e.to_string()))?;
+                Ok(())
+            })?;
+            *self.stats.write() = stats;
+            self.dirty_redb = false;
+            self.last_durable_redb = Instant::now();
+        }
+
+        if !dead_sealed_vols.is_empty() {
+            let dead_set: HashSet<u64> = dead_sealed_vols.iter().copied().collect();
+            self.deferred_punches.retain(|(v, _, _)| !dead_set.contains(v));
+            let packs_dir = self.repo_dir.join("packs");
+            {
+                let _wg = self.io_lock.blocking_write();
+                for vid in &dead_sealed_vols {
+                    let p = packs_dir.join(pack_filename(*vid));
+                    self.fd_cache.invalidate(&p);
+                    if let (Some(cache), Some(rk)) = (&self.cache, &self.repo_key) {
+                        cache.invalidate_vol(rk, *vid);
+                    }
+                    let _ = fs::remove_file(&p);
+                }
+            }
+            let _ = sync_dir(&packs_dir);
+        }
+
+        if self.cfg.punch_hole && !self.deferred_punches.is_empty() {
+            let mut packs_clone = self.packs_cache.clone();
+            let mut stats = self.stats.read().clone();
+            if self
+                .process_deferred_punches(Vec::new(), &mut packs_clone, &mut stats)
+                .is_ok()
+            {
+                self.packs_cache = packs_clone;
+            }
+        }
+
+        if self.dirty_redb || (dirty_vols.is_empty() && dead_sealed_vols.is_empty()) {
+            self.index.flush_durable()?;
+            self.dirty_redb = false;
+            self.last_durable_redb = Instant::now();
+        }
+        Ok(())
+    }
+
+    fn commit_cycle(
+        &mut self,
+        ready_tickets: Vec<PendingPackTicket>,
+        immediate_cmds: Vec<ImmediateCommitCmd>,
+    ) {
+        let mut replies: Vec<BatchReply> = Vec::new();
+        let mut blob_keys_to_lookup: Vec<Vec<u8>> = Vec::new();
+        let mut lock_ids_to_lookup: Vec<[u8; 32]> = Vec::new();
+
+        for ticket in &ready_tickets {
+            if let PendingPackTicket::Committed { items, .. } = ticket {
+                for it in items {
+                    blob_keys_to_lookup.push(it.key.clone());
+                }
+            }
+        }
+        for cmd in &immediate_cmds {
+            match cmd {
+                ImmediateCommitCmd::DeleteBlob { id, .. } => {
+                    blob_keys_to_lookup.push(id.to_db_key());
+                }
+                ImmediateCommitCmd::PutLock { id, .. }
+                | ImmediateCommitCmd::DeleteLock { id, .. } => {
+                    lock_ids_to_lookup.push(*id);
+                }
+            }
+        }
+
+        let (blobs_map, locks_map) =
+            match self.index.lookup_batch_state(&blob_keys_to_lookup, &lock_ids_to_lookup) {
+                Ok(maps) => maps,
+                Err(e) => {
+                    let msg = e.to_string();
+                    for t in ready_tickets {
+                        match t {
+                            PendingPackTicket::Committed { items, .. } => {
+                                for it in items {
+                                    let _ = it.reply.send(Err(StorageError::Other(msg.clone())));
+                                }
+                            }
+                            PendingPackTicket::Failed { replies: rs, .. } => {
+                                for r in rs {
+                                    let _ = r.send(Err(StorageError::Other(msg.clone())));
+                                }
+                            }
+                        }
+                    }
+                    for cmd in immediate_cmds {
+                        match cmd {
+                            ImmediateCommitCmd::DeleteBlob { reply, .. } => {
+                                let _ = reply.send(Err(StorageError::Other(msg.clone())));
+                            }
+                            ImmediateCommitCmd::PutLock { reply, .. }
+                            | ImmediateCommitCmd::DeleteLock { reply, .. } => {
+                                let _ = reply.send(Err(StorageError::Other(msg.clone())));
+                            }
+                        }
+                    }
+                    return;
+                }
+            };
 
         let mut blob_put_ops: Vec<(Vec<u8>, BlobLocation)> = Vec::new();
         let mut blob_del_ops: Vec<Vec<u8>> = Vec::new();
@@ -2374,37 +3593,184 @@ impl WriterActorState {
         let mut seq_del_ops: Vec<u64> = Vec::new();
         let mut lock_put_ops: Vec<([u8; 32], Vec<u8>)> = Vec::new();
         let mut lock_del_ops: Vec<[u8; 32]> = Vec::new();
-        let mut pending_deletes: Vec<(u64, u64, u64)> = Vec::new(); // (vol_id, needle_off, payload_len)
+        let mut pending_deletes: Vec<(u64, u64, u64)> = Vec::new();
         let mut overlay_blobs: HashMap<Vec<u8>, Option<BlobLocation>> = HashMap::new();
         let mut overlay_locks: HashMap<[u8; 32], bool> = HashMap::new();
-
-        let batch_len = batch.len();
-        let mut replies: Vec<BatchReply> = Vec::with_capacity(batch_len);
-        let mut wrote_pack = false;
+        let mut dirty_vols: HashSet<u64> = HashSet::new();
         let mut wrote_deletes = false;
         let mut dirty_redb_local = false;
         let mut stats = self.stats.read().clone();
         let now = unix_now_secs();
 
-        for cmd in batch {
+        let apply_pack_events =
+            |sealed: Option<SealedPackInfo>,
+             created: Option<CreatedPackInfo>,
+             packs_cache: &mut BTreeMap<u64, PackRecord>,
+             dirty_vols: &mut HashSet<u64>,
+             dirty_redb_local: &mut bool| {
+                if let Some(s) = sealed {
+                    let prec = packs_cache.entry(s.vol_id).or_default();
+                    prec.sealed = true;
+                    if prec.sealed_unix == 0 {
+                        prec.sealed_unix = s.sealed_unix;
+                    }
+                    prec.apparent_bytes = s.apparent_bytes;
+                    prec.allocated_bytes = s.allocated_bytes;
+                    dirty_vols.insert(s.vol_id);
+                    *dirty_redb_local = true;
+                }
+                if let Some(c) = created {
+                    packs_cache.entry(c.vol_id).or_insert(PackRecord {
+                        sealed: false,
+                        apparent_bytes: c.apparent_bytes,
+                        allocated_bytes: c.allocated_bytes,
+                        created_unix: c.created_unix,
+                        ..Default::default()
+                    });
+                    dirty_vols.insert(c.vol_id);
+                    *dirty_redb_local = true;
+                }
+            };
+
+        for ticket in ready_tickets {
+            match ticket {
+                PendingPackTicket::Failed {
+                    sealed_pack,
+                    created_pack,
+                    error,
+                    replies: rs,
+                } => {
+                    apply_pack_events(
+                        sealed_pack,
+                        created_pack,
+                        &mut self.packs_cache,
+                        &mut dirty_vols,
+                        &mut dirty_redb_local,
+                    );
+                    for r in rs {
+                        replies.push(BatchReply::Unit(r, Err(StorageError::Other(error.clone()))));
+                    }
+                }
+                PendingPackTicket::Committed {
+                    vol_id,
+                    apparent_bytes,
+                    allocated_bytes,
+                    sealed_pack,
+                    created_pack,
+                    items,
+                } => {
+                    apply_pack_events(
+                        sealed_pack,
+                        created_pack,
+                        &mut self.packs_cache,
+                        &mut dirty_vols,
+                        &mut dirty_redb_local,
+                    );
+                    if let Some(p) = self.packs_cache.get_mut(&vol_id) {
+                        p.apparent_bytes = apparent_bytes;
+                        p.allocated_bytes = allocated_bytes;
+                    }
+                    dirty_vols.insert(vol_id);
+
+                    for item in items {
+                        let cur_loc = if let Some(opt) = overlay_blobs.get(&item.key) {
+                            *opt
+                        } else {
+                            blobs_map.get(&item.key).copied()
+                        };
+
+                        if cur_loc.is_some() && item.id.kind.is_immutable() && !item.replace_corrupt
+                        {
+                            // Duplicate arrived before InFlightKeys/staging check: tombstone written needle.
+                            let del_seq = self.seq_allocator.alloc_delete_seq();
+                            let rec = DeleteRecord {
+                                vol_id,
+                                needle_offset: item.needle_offset,
+                                seq: del_seq,
+                            };
+                            if let Err(e) = self.append_delete_record(rec) {
+                                replies.push(BatchReply::Unit(item.reply, Err(e)));
+                                continue;
+                            }
+                            wrote_deletes = true;
+                            dirty_redb_local = true;
+                            if let Some(p) = self.packs_cache.get_mut(&vol_id) {
+                                p.total_blobs += 1;
+                                p.dead_bytes += item.payload_len;
+                            }
+                            pending_deletes.push((vol_id, item.needle_offset, item.payload_len));
+                            replies.push(BatchReply::Unit(
+                                item.reply,
+                                Err(StorageError::AlreadyExists(format!("{:?}", item.id))),
+                            ));
+                            continue;
+                        }
+
+                        if let Some(prev) = cur_loc {
+                            let del_seq = self.seq_allocator.alloc_delete_seq();
+                            let rec = DeleteRecord {
+                                vol_id: prev.vol_id,
+                                needle_offset: prev.needle_offset,
+                                seq: del_seq,
+                            };
+                            if let Err(e) = self.append_delete_record(rec) {
+                                replies.push(BatchReply::Unit(item.reply, Err(e)));
+                                continue;
+                            }
+                            wrote_deletes = true;
+                            if let Some(old_p) = self.packs_cache.get_mut(&prev.vol_id) {
+                                old_p.live_blobs = old_p.live_blobs.saturating_sub(1);
+                                old_p.live_bytes = old_p.live_bytes.saturating_sub(prev.payload_len);
+                                old_p.dead_bytes += prev.payload_len;
+                                dirty_vols.insert(prev.vol_id);
+                            }
+                            seq_del_ops.push(prev.seq);
+                            pending_deletes.push((prev.vol_id, prev.needle_offset, prev.payload_len));
+                        } else if item.id.kind == ObjectKind::Snapshots {
+                            stats.snapshot_count += 1;
+                        }
+
+                        dirty_redb_local = true;
+                        let new_loc = BlobLocation {
+                            vol_id,
+                            needle_offset: item.needle_offset,
+                            payload_len: item.payload_len,
+                            seq: item.seq,
+                        };
+                        if let Some(p) = self.packs_cache.get_mut(&vol_id) {
+                            p.total_blobs += 1;
+                            p.live_blobs += 1;
+                            p.live_bytes += item.payload_len;
+                        }
+                        overlay_blobs.insert(item.key.clone(), Some(new_loc));
+                        blob_put_ops.push((item.key, new_loc));
+                        seq_put_ops.push((
+                            item.seq,
+                            encode_seq_value(item.origin, item.id.kind, item.id.id),
+                        ));
+                        stats.last_modified_unix = now;
+                        replies.push(BatchReply::Unit(item.reply, Ok(())));
+                    }
+                }
+            }
+        }
+
+        for cmd in immediate_cmds {
             match cmd {
-                WriterCmd::PutLock { id, data, reply } => {
+                ImmediateCommitCmd::PutLock { id, data, reply } => {
                     let exists = if let Some(&present) = overlay_locks.get(&id) {
                         present
                     } else {
-                        match self.index.get_lock_size(&id) {
-                            Ok(opt) => opt.is_some(),
-                            Err(e) => {
-                                let _ = reply.send(Err(e));
-                                continue;
-                            }
-                        }
+                        locks_map.contains_key(&id)
                     };
                     if exists {
-                        let _ = reply.send(Err(StorageError::AlreadyExists(format!(
-                            "lock {}",
-                            hex::encode(id)
-                        ))));
+                        replies.push(BatchReply::Unit(
+                            reply,
+                            Err(StorageError::AlreadyExists(format!(
+                                "lock {}",
+                                hex::encode(id)
+                            ))),
+                        ));
                         continue;
                     }
                     overlay_locks.insert(id, true);
@@ -2413,23 +3779,17 @@ impl WriterActorState {
                     dirty_redb_local = true;
                     replies.push(BatchReply::Unit(reply, Ok(())));
                 }
-                WriterCmd::DeleteLock { id, reply } => {
+                ImmediateCommitCmd::DeleteLock { id, reply } => {
                     let exists = if let Some(&present) = overlay_locks.get(&id) {
                         present
                     } else {
-                        match self.index.get_lock_size(&id) {
-                            Ok(opt) => opt.is_some(),
-                            Err(e) => {
-                                let _ = reply.send(Err(e));
-                                continue;
-                            }
-                        }
+                        locks_map.contains_key(&id)
                     };
                     if !exists {
-                        let _ = reply.send(Err(StorageError::NotFound(format!(
-                            "lock {}",
-                            hex::encode(id)
-                        ))));
+                        replies.push(BatchReply::Unit(
+                            reply,
+                            Err(StorageError::NotFound(format!("lock {}", hex::encode(id)))),
+                        ));
                         continue;
                     }
                     overlay_locks.insert(id, false);
@@ -2437,224 +3797,37 @@ impl WriterActorState {
                     dirty_redb_local = true;
                     replies.push(BatchReply::Unit(reply, Ok(())));
                 }
-                WriterCmd::PutBlob {
-                    id,
-                    payload,
-                    actual_sha256,
-                    origin,
-                    replace_corrupt,
-                    reply,
-                } => {
+                ImmediateCommitCmd::DeleteBlob { id, reply } => {
                     let key = id.to_db_key();
                     let cur_loc = if let Some(opt) = overlay_blobs.get(&key) {
                         *opt
                     } else {
-                        match self.index.get_blob(&id) {
-                            Ok(opt) => opt,
-                            Err(e) => {
-                                let _ = reply.send(Err(e));
-                                continue;
-                            }
-                        }
+                        blobs_map.get(&key).copied()
                     };
-
-                    if cur_loc.is_some() && id.kind.is_immutable() && !replace_corrupt {
-                        let _ = reply.send(Err(StorageError::AlreadyExists(format!("{id:?}"))));
-                        continue;
-                    }
-
-                    let payload_len = payload.len();
-                    let needed = NEEDLE_HEADER_LEN as u64 + payload_len;
-                    if self.watermark.active_vol_id != 0
-                        && self.watermark.active_vol_offset > PACK_FILE_HEADER_LEN as u64
-                        && self.watermark.active_vol_offset.saturating_add(needed)
-                            > self.cfg.pack_target_size
-                    {
-                        if let Err(e) = self.seal_active_pack() {
-                            let _ = reply.send(Err(e));
-                            continue;
-                        }
-                        // Refresh packs_cache after seal
-                        if let Ok(list) = self.index.list_packs() {
-                            packs_cache = list
-                                .into_iter()
-                                .map(|s| {
-                                    (
-                                        s.vol_id,
-                                        PackRecord {
-                                            sealed: s.sealed,
-                                            live_blobs: s.live_blobs,
-                                            total_blobs: s.total_blobs,
-                                            live_bytes: s.live_bytes,
-                                            dead_bytes: s.dead_bytes,
-                                            punched_bytes: s.punched_bytes,
-                                            apparent_bytes: s.apparent_bytes,
-                                            allocated_bytes: s.allocated_bytes,
-                                            created_unix: s.created_unix,
-                                            sealed_unix: s.sealed_unix,
-                                        },
-                                    )
-                                })
-                                .collect();
-                        }
-                    }
-
-                    let vid = match self.ensure_active_pack() {
-                        Ok(v) => v,
-                        Err(e) => {
-                            let _ = reply.send(Err(e));
-                            continue;
-                        }
-                    };
-                    if !packs_cache.contains_key(&vid)
-                        && let Ok(Some(pr)) = self.index.get_pack(vid)
-                    {
-                        packs_cache.insert(vid, pr);
-                    }
-
-                    let seq = self.watermark.next_seq;
-                    self.watermark.next_seq = seq.saturating_add(1);
-                    let needle_offset = self.watermark.active_vol_offset;
-                    let nh = match NeedleHeader::new(id.kind, seq, payload_len, actual_sha256) {
-                        Ok(h) => h,
-                        Err(e) => {
-                            let _ = reply.send(Err(StorageError::Format(e)));
-                            continue;
-                        }
-                    };
-                    let nh_bytes = match nh.encode() {
-                        Ok(b) => b,
-                        Err(e) => {
-                            let _ = reply.send(Err(StorageError::Format(e)));
-                            continue;
-                        }
-                    };
-
-                    let write_res: Result<(), StorageError> = (|| {
-                        let f = self
-                            .active_file
-                            .as_mut()
-                            .ok_or_else(|| StorageError::Db("missing active file".to_string()))?;
-                        f.seek(SeekFrom::Start(needle_offset))?;
-                        f.write_all(&nh_bytes)?;
-                        match &payload {
-                            StagedPayload::Mem(bytes) => {
-                                f.write_all(bytes)?;
-                            }
-                            StagedPayload::File { guard, .. } => {
-                                let mut src = BufReader::with_capacity(
-                                    IO_BUF_BYTES,
-                                    File::open(guard.path())?,
-                                );
-                                let mut buf = vec![0u8; IO_BUF_BYTES];
-                                loop {
-                                    let n = src.read(&mut buf)?;
-                                    if n == 0 {
-                                        break;
-                                    }
-                                    f.write_all(&buf[..n])?;
-                                }
-                            }
-                        }
-                        Ok(())
-                    })();
-
-                    if let Err(e) = write_res {
-                        if let Some(f) = self.active_file.as_mut() {
-                            let _ = f.set_len(needle_offset);
-                        }
-                        let _ = reply.send(Err(e));
-                        continue;
-                    }
-
-                    // If overwriting `config`, emit a tombstone for the displaced config needle so a
-                    // later `DELETE /config` + DB rebuild can never resurrect the older `config`.
-                    if let Some(prev) = cur_loc {
-                        let del_seq = self.watermark.next_seq;
-                        self.watermark.next_seq = del_seq.saturating_add(1);
-                        let rec = DeleteRecord {
-                            vol_id: prev.vol_id,
-                            needle_offset: prev.needle_offset,
-                            seq: del_seq,
-                        };
-                        if let Err(e) = self.append_delete_record(rec) {
-                            if let Some(f) = self.active_file.as_mut() {
-                                let _ = f.set_len(needle_offset);
-                            }
-                            let _ = reply.send(Err(e));
-                            continue;
-                        }
-                        wrote_deletes = true;
-                        if let Some(old_p) = packs_cache.get_mut(&prev.vol_id) {
-                            old_p.live_blobs = old_p.live_blobs.saturating_sub(1);
-                            old_p.live_bytes = old_p.live_bytes.saturating_sub(prev.payload_len);
-                            old_p.dead_bytes += prev.payload_len;
-                        }
-                        seq_del_ops.push(prev.seq);
-                        pending_deletes.push((prev.vol_id, prev.needle_offset, prev.payload_len));
-                    } else if id.kind == ObjectKind::Snapshots {
-                        stats.snapshot_count += 1;
-                    }
-
-                    wrote_pack = true;
-                    dirty_redb_local = true;
-                    self.watermark.active_vol_offset = needle_offset + needed;
-
-                    let new_loc = BlobLocation {
-                        vol_id: vid,
-                        needle_offset,
-                        payload_len,
-                        seq,
-                    };
-                    if let Some(p) = packs_cache.get_mut(&vid) {
-                        p.total_blobs += 1;
-                        p.live_blobs += 1;
-                        p.live_bytes += payload_len;
-                        p.apparent_bytes = self.watermark.active_vol_offset;
-                    }
-                    overlay_blobs.insert(key.clone(), Some(new_loc));
-                    blob_put_ops.push((key, new_loc));
-                    seq_put_ops.push((seq, encode_seq_value(origin, id.kind, id.id)));
-                    stats.last_modified_unix = now;
-                    replies.push(BatchReply::Unit(reply, Ok(())));
-                }
-                WriterCmd::DeleteBlob { id, reply } => {
-                    let key = id.to_db_key();
-                    let cur_loc = if let Some(opt) = overlay_blobs.get(&key) {
-                        *opt
-                    } else {
-                        match self.index.get_blob(&id) {
-                            Ok(opt) => opt,
-                            Err(e) => {
-                                let _ = reply.send(Err(e));
-                                continue;
-                            }
-                        }
-                    };
-
                     let Some(loc) = cur_loc else {
-                        let _ = reply.send(Err(StorageError::NotFound(format!("blob {id:?}"))));
+                        replies.push(BatchReply::Size(
+                            reply,
+                            Err(StorageError::NotFound(format!("blob {id:?}"))),
+                        ));
                         continue;
                     };
-
-                    let del_seq = self.watermark.next_seq;
-                    self.watermark.next_seq = del_seq.saturating_add(1);
+                    let del_seq = self.seq_allocator.alloc_delete_seq();
                     let rec = DeleteRecord {
                         vol_id: loc.vol_id,
                         needle_offset: loc.needle_offset,
                         seq: del_seq,
                     };
                     if let Err(e) = self.append_delete_record(rec) {
-                        let _ = reply.send(Err(e));
+                        replies.push(BatchReply::Size(reply, Err(e)));
                         continue;
                     }
                     wrote_deletes = true;
                     dirty_redb_local = true;
-
-                    if let Some(p) = packs_cache.get_mut(&loc.vol_id) {
+                    if let Some(p) = self.packs_cache.get_mut(&loc.vol_id) {
                         p.live_blobs = p.live_blobs.saturating_sub(1);
                         p.live_bytes = p.live_bytes.saturating_sub(loc.payload_len);
                         p.dead_bytes += loc.payload_len;
+                        dirty_vols.insert(loc.vol_id);
                     }
                     if id.kind == ObjectKind::Snapshots {
                         stats.snapshot_count = stats.snapshot_count.saturating_sub(1);
@@ -2666,60 +3839,34 @@ impl WriterActorState {
                     pending_deletes.push((loc.vol_id, loc.needle_offset, loc.payload_len));
                     replies.push(BatchReply::Size(reply, Ok(loc.payload_len)));
                 }
-                _ => unreachable!("non-batchable command routed to handle_batch"),
             }
         }
 
-        crate::telemetry::record_writer_batch_size(batch_len);
-
-        // Sync modified pack / deletes.log ONCE for the whole batch before acknowledging 200 OK.
-        if self.cfg.durability == DurabilityMode::GroupCommit {
-            if wrote_pack
-                && let Some(f) = self.active_file.as_mut()
-            {
-                let t = Instant::now();
-                if let Err(e) = f.sync_data() {
-                    fail_replies(replies, &e.to_string());
-                    return;
-                }
-                crate::telemetry::record_writer_fdatasync(t.elapsed());
+        if self.cfg.durability == DurabilityMode::GroupCommit && wrote_deletes {
+            let t = Instant::now();
+            if let Err(e) = self.deletes_file.sync_data() {
+                fail_replies(replies, &e.to_string());
+                return;
             }
-            if wrote_deletes {
-                let t = Instant::now();
-                if let Err(e) = self.deletes_file.sync_data() {
-                    fail_replies(replies, &e.to_string());
-                    return;
-                }
-                crate::telemetry::record_writer_fdatasync(t.elapsed());
-            }
+            crate::telemetry::record_writer_fdatasync(t.elapsed());
         }
 
-        // Refresh apparent/allocated bytes for active pack if written.
-        if wrote_pack
-            && self.watermark.active_vol_id != 0
-            && let Some(f) = self.active_file.as_ref()
-            && let Ok(meta) = f.metadata()
-            && let Some(p) = packs_cache.get_mut(&self.watermark.active_vol_id)
-        {
-            p.apparent_bytes = meta.len();
-            p.allocated_bytes = file_allocated_bytes(&meta);
-        }
-
-        // Identify sealed packs that reached 0 live blobs for O(1) unlink.
         let mut dead_sealed_vols = Vec::new();
-        for (&vid, prec) in &packs_cache {
+        for (&vid, prec) in &self.packs_cache {
             if prec.sealed && prec.live_blobs == 0 {
                 dead_sealed_vols.push(vid);
             }
         }
         for vid in &dead_sealed_vols {
-            packs_cache.remove(vid);
+            self.packs_cache.remove(vid);
+            dirty_vols.remove(vid);
         }
         let need_immediate_redb = !dead_sealed_vols.is_empty();
 
-        recompute_stats_from_packs(&mut stats, &packs_cache);
+        self.refresh_watermark_active();
+        recompute_stats_from_packs(&mut stats, &self.packs_cache);
 
-        if dirty_redb_local || need_immediate_redb {
+        if dirty_redb_local || need_immediate_redb || !dirty_vols.is_empty() {
             let commit_res = self.index.write_txn(
                 need_immediate_redb,
                 |blobs_tbl, packs_tbl, locks_tbl, meta_tbl, seq_tbl| {
@@ -2758,10 +3905,12 @@ impl WriterActorState {
                             .remove(*vid)
                             .map_err(|e| StorageError::Db(e.to_string()))?;
                     }
-                    for (&vid, prec) in &packs_cache {
-                        packs_tbl
-                            .insert(vid, prec.encode().as_slice())
-                            .map_err(|e| StorageError::Db(e.to_string()))?;
+                    for vid in &dirty_vols {
+                        if let Some(prec) = self.packs_cache.get(vid) {
+                            packs_tbl
+                                .insert(*vid, prec.encode().as_slice())
+                                .map_err(|e| StorageError::Db(e.to_string()))?;
+                        }
                     }
                     meta_tbl
                         .insert(META_WATERMARK, self.watermark.encode().as_slice())
@@ -2807,7 +3956,13 @@ impl WriterActorState {
 
         // Optional interior hole punching strictly AFTER deletes.log fdatasync AND redb commit!
         if self.cfg.punch_hole {
-            let _ = self.process_deferred_punches(pending_deletes, &mut packs_cache, &mut stats);
+            let mut packs_clone = self.packs_cache.clone();
+            if self
+                .process_deferred_punches(pending_deletes, &mut packs_clone, &mut stats)
+                .is_ok()
+            {
+                self.packs_cache = packs_clone;
+            }
         }
 
         for r in replies {
@@ -2896,13 +4051,7 @@ impl WriterActorState {
         Ok(())
     }
 
-    fn punch_needle_hole_unpinned(&mut self, vol_id: u64, needle_offset: u64, payload_len: u64) -> u64 {
-        if vol_id == self.watermark.active_vol_id {
-            if let Some(f) = self.active_file.as_ref() {
-                return punch_hole_interior(f, needle_offset, payload_len).unwrap_or(0);
-            }
-            return 0;
-        }
+    fn punch_needle_hole_unpinned(&self, vol_id: u64, needle_offset: u64, payload_len: u64) -> u64 {
         let pack_path = self.repo_dir.join("packs").join(pack_filename(vol_id));
         let Ok(f) = OpenOptions::new().read(true).write(true).open(&pack_path) else {
             return 0;
@@ -2914,7 +4063,7 @@ impl WriterActorState {
         let mut to_remove = Vec::new();
         let mut reclaimed = 0u64;
         for &vid in vol_ids {
-            if let Some(prec) = self.index.get_pack(vid)?
+            if let Some(prec) = self.packs_cache.get(&vid)
                 && prec.sealed
                 && prec.live_blobs == 0
             {
@@ -2926,30 +4075,27 @@ impl WriterActorState {
             return Ok((0, 0));
         }
 
-        let stats_out = self.index.write_txn(true, |_, packs_tbl, _, meta_tbl, _| {
+        for &vid in &to_remove {
+            self.packs_cache.remove(&vid);
+        }
+
+        let mut st = self.stats.read().clone();
+        st.last_compaction_unix = unix_now_secs();
+        st.deletes_since_compaction = 0;
+        recompute_stats_from_packs(&mut st, &self.packs_cache);
+
+        self.index.write_txn(true, |_, packs_tbl, _, meta_tbl, _| {
             for &vid in &to_remove {
                 packs_tbl
                     .remove(vid)
                     .map_err(|e| StorageError::Db(e.to_string()))?;
             }
-            let mut all_packs = BTreeMap::new();
-            for item in packs_tbl
-                .iter()
-                .map_err(|e| StorageError::Db(e.to_string()))?
-            {
-                let (k, v) = item.map_err(|e| StorageError::Db(e.to_string()))?;
-                all_packs.insert(k.value(), PackRecord::decode(v.value())?);
-            }
-            let mut st = self.stats.read().clone();
-            st.last_compaction_unix = unix_now_secs();
-            st.deletes_since_compaction = 0;
-            recompute_stats_from_packs(&mut st, &all_packs);
             meta_tbl
                 .insert(META_STATS, encode_stats(&st).as_slice())
                 .map_err(|e| StorageError::Db(e.to_string()))?;
-            Ok(st)
+            Ok(())
         })?;
-        *self.stats.write() = stats_out;
+        *self.stats.write() = st;
         self.dirty_redb = false;
         self.last_durable_redb = Instant::now();
 
@@ -2989,13 +4135,16 @@ impl WriterActorState {
         let now = unix_now_secs();
         let mut old_allocated_sum = 0u64;
         for &vid in old_vol_ids {
-            if let Some(p) = self.index.get_pack(vid)? {
+            if let Some(p) = self.packs_cache.get(&vid) {
                 old_allocated_sum += p.allocated_bytes;
             }
         }
 
-        // Check every copied entry against current `redb` blobs table so concurrent DELETEs
-        // during the copy phase are NOT resurrected!
+        // Check every copied entry against current `redb` blobs table in ONE read txn so
+        // concurrent DELETEs during the copy phase are NOT resurrected!
+        let lookup_keys: Vec<Vec<u8>> = copied.iter().map(|c| c.key.clone()).collect();
+        let (blobs_map, _) = self.index.lookup_batch_state(&lookup_keys, &[])?;
+
         let mut live_remaps = Vec::new();
         let mut tombstones = Vec::new();
         let mut new_prec = PackRecord {
@@ -3009,15 +4158,7 @@ impl WriterActorState {
         };
 
         for c in copied {
-            let obj_id = if c.kind == ObjectKind::Config {
-                ObjectId::config()
-            } else {
-                let mut d = [0u8; 32];
-                d.copy_from_slice(&c.key[1..]);
-                ObjectId::with_digest(c.kind, d).map_err(StorageError::Db)?
-            };
-            let cur = self.index.get_blob(&obj_id)?;
-            if let Some(loc) = cur
+            if let Some(loc) = blobs_map.get(&c.key)
                 && loc.vol_id == c.old_vol_id
                 && loc.needle_offset == c.old_offset
             {
@@ -3033,9 +4174,7 @@ impl WriterActorState {
                 new_prec.live_blobs += 1;
                 new_prec.live_bytes += c.payload_len;
             } else {
-                // Deleted or overwritten concurrently while copy ran -> emit tombstone for new copy!
-                let del_seq = self.watermark.next_seq;
-                self.watermark.next_seq = del_seq.saturating_add(1);
+                let del_seq = self.seq_allocator.alloc_delete_seq();
                 tombstones.push(DeleteRecord {
                     vol_id: new_vol_id,
                     needle_offset: c.new_offset,
@@ -3048,11 +4187,25 @@ impl WriterActorState {
         for t in tombstones {
             self.append_delete_record(t)?;
         }
+        let td = Instant::now();
         self.deletes_file.sync_data()?;
+        crate::telemetry::record_writer_fdatasync(td.elapsed());
 
         let new_is_empty = new_prec.live_blobs == 0;
+        for &old_vid in old_vol_ids {
+            self.packs_cache.remove(&old_vid);
+        }
+        if !new_is_empty {
+            self.packs_cache.insert(new_vol_id, new_prec);
+        }
+        self.refresh_watermark_active();
 
-        let stats_out = self.index.write_txn(true, |blobs_tbl, packs_tbl, _, meta_tbl, _| {
+        let mut st = self.stats.read().clone();
+        st.last_compaction_unix = now;
+        st.deletes_since_compaction = 0;
+        recompute_stats_from_packs(&mut st, &self.packs_cache);
+
+        self.index.write_txn(true, |blobs_tbl, packs_tbl, _, meta_tbl, _| {
             for (k, loc) in &live_remaps {
                 blobs_tbl
                     .insert(k.as_slice(), loc.encode().as_slice())
@@ -3068,28 +4221,15 @@ impl WriterActorState {
                     .insert(new_vol_id, new_prec.encode().as_slice())
                     .map_err(|e| StorageError::Db(e.to_string()))?;
             }
-
-            let mut all_packs = BTreeMap::new();
-            for item in packs_tbl
-                .iter()
-                .map_err(|e| StorageError::Db(e.to_string()))?
-            {
-                let (k, v) = item.map_err(|e| StorageError::Db(e.to_string()))?;
-                all_packs.insert(k.value(), PackRecord::decode(v.value())?);
-            }
-            let mut st = self.stats.read().clone();
-            st.last_compaction_unix = now;
-            st.deletes_since_compaction = 0;
-            recompute_stats_from_packs(&mut st, &all_packs);
             meta_tbl
                 .insert(META_WATERMARK, self.watermark.encode().as_slice())
                 .map_err(|e| StorageError::Db(e.to_string()))?;
             meta_tbl
                 .insert(META_STATS, encode_stats(&st).as_slice())
                 .map_err(|e| StorageError::Db(e.to_string()))?;
-            Ok(st)
+            Ok(())
         })?;
-        *self.stats.write() = stats_out;
+        *self.stats.write() = st;
         self.dirty_redb = false;
         self.last_durable_redb = Instant::now();
 
@@ -3123,12 +4263,7 @@ impl WriterActorState {
             return Ok(false);
         }
 
-        let live_vols: HashSet<u64> = self
-            .index
-            .list_packs()?
-            .into_iter()
-            .map(|p| p.vol_id)
-            .collect();
+        let live_vols: HashSet<u64> = self.packs_cache.keys().copied().collect();
 
         let mut total = 0u64;
         let mut kept = Vec::new();
@@ -3195,9 +4330,6 @@ impl WriterActorState {
     }
 
     fn reindex(&mut self, preserve_locks: bool) -> Result<RebuildOutcome, StorageError> {
-        if let Some(f) = self.active_file.take() {
-            let _ = f.sync_data();
-        }
         let _ = self.deletes_file.sync_data();
         self.deferred_punches.clear();
 
@@ -3209,17 +4341,8 @@ impl WriterActorState {
 
         let outcome = self.index.rebuild_exclusive(preserve_locks)?;
         self.watermark = outcome.watermark;
-        self.next_vol_id = outcome.max_vol_id.saturating_add(1).max(1);
+        self.packs_cache = Self::load_packs_map(&self.index)?;
 
-        if self.watermark.active_vol_id != 0 {
-            let p = self
-                .repo_dir
-                .join("packs")
-                .join(pack_filename(self.watermark.active_vol_id));
-            let mut f = OpenOptions::new().read(true).write(true).open(p)?;
-            f.seek(SeekFrom::Start(self.watermark.active_vol_offset))?;
-            self.active_file = Some(f);
-        }
         let mut del_f = OpenOptions::new()
             .read(true)
             .write(true)
@@ -3265,41 +4388,6 @@ fn fail_replies(replies: Vec<BatchReply>, msg: &str) {
     }
 }
 
-fn fail_batch(batch: Vec<WriterCmd>, msg: &str) {
-    for cmd in batch {
-        match cmd {
-            WriterCmd::PutBlob { reply, .. } | WriterCmd::PutLock { reply, .. } => {
-                let _ = reply.send(Err(StorageError::Other(msg.to_string())));
-            }
-            WriterCmd::DeleteBlob { reply, .. } => {
-                let _ = reply.send(Err(StorageError::Other(msg.to_string())));
-            }
-            WriterCmd::DeleteLock { reply, .. } => {
-                let _ = reply.send(Err(StorageError::Other(msg.to_string())));
-            }
-            _ => {}
-        }
-    }
-}
-
-fn is_batchable_cmd(cmd: &WriterCmd) -> bool {
-    matches!(
-        cmd,
-        WriterCmd::PutBlob { .. }
-            | WriterCmd::DeleteBlob { .. }
-            | WriterCmd::PutLock { .. }
-            | WriterCmd::DeleteLock { .. }
-    )
-}
-
-fn cmd_payload_bytes(cmd: &WriterCmd) -> u64 {
-    match cmd {
-        WriterCmd::PutBlob { payload, .. } => payload.len(),
-        WriterCmd::PutLock { data, .. } => data.len() as u64,
-        _ => 0,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3310,6 +4398,7 @@ mod tests {
             pack_target_size,
             durability: DurabilityMode::GroupCommit,
             group_commit_window: Duration::ZERO,
+            write_lanes: 4,
             stage_mem_limit: 64 * 1024,
             max_upload_size: 64 * 1024 * 1024,
             punch_hole: false,
@@ -3532,12 +4621,7 @@ mod tests {
         assert_eq!(vr.blobs_verified, 2);
 
         // Seal active pack first.
-        let (tx_seal, rx_seal) = oneshot::channel();
-        repo.writer_tx
-            .send(WriterCmd::SealIfDirty { reply: tx_seal })
-            .await
-            .unwrap();
-        let sealed_vid = rx_seal.await.unwrap().unwrap().unwrap();
+        let sealed_vid = repo.seal_if_dirty().await.unwrap().unwrap();
         let pstat = repo.get_pack(sealed_vid).unwrap().unwrap();
         if pstat.punched_bytes > 0 {
             assert!(pstat.reclaimable_bytes < 16 * 1024);
@@ -3614,21 +4698,11 @@ mod tests {
         assert_eq!(repo.list_blobs(ObjectKind::Data).unwrap().len(), 16);
 
         // Seal active pack and test direct CompactSwap mid-compaction delete forwarding:
-        let (tx_seal, rx_seal) = oneshot::channel();
-        repo.writer_tx
-            .send(WriterCmd::SealIfDirty { reply: tx_seal })
-            .await
-            .unwrap();
-        let old_vid = rx_seal.await.unwrap().unwrap().unwrap();
+        let old_vid = repo.seal_if_dirty().await.unwrap().unwrap();
 
         // Simulate copy phase snapshot BEFORE delete arrives:
         let entries = repo.index.list_blobs_in_pack(old_vid).unwrap();
-        let (tx_vid, rx_vid) = oneshot::channel();
-        repo.writer_tx
-            .send(WriterCmd::ReserveVolId { reply: tx_vid })
-            .await
-            .unwrap();
-        let new_vid = rx_vid.await.unwrap();
+        let new_vid = repo.reserve_vol_id();
 
         let tmp_path = repo_dir.join("tmp").join(format!("compact-{new_vid:016x}.mrpk"));
         let mut out_file = OpenOptions::new()
@@ -3661,7 +4735,6 @@ mod tests {
             });
             copied.push(CopiedNeedle {
                 key: make_blob_key(kind, nh.id_len, &dig),
-                kind,
                 new_offset: write_off,
                 old_vol_id: old_vid,
                 old_offset: loc.needle_offset,
@@ -3678,8 +4751,8 @@ mod tests {
         repo.delete_blob(&ids[0].0).await.unwrap();
 
         let (tx_swap, rx_swap) = oneshot::channel();
-        repo.writer_tx
-            .send(WriterCmd::CompactSwap {
+        repo.commit_tx
+            .send(CommitCmd::CompactSwap {
                 old_vol_ids: vec![old_vid],
                 new_vol_id: new_vid,
                 tmp_path,
@@ -3688,7 +4761,6 @@ mod tests {
                 allocated_bytes: file_allocated_bytes(&meta),
                 reply: tx_swap,
             })
-            .await
             .unwrap();
         rx_swap.await.unwrap().unwrap();
 
@@ -4017,6 +5089,274 @@ mod tests {
             &big[..]
         );
 
+        repo.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn slow_streaming_read_does_not_block_writes_or_pack_unlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("slow-read-vs-write");
+        make_empty_repo(&repo_dir);
+        let fd_cache = Arc::new(FdCache::new(64));
+
+        // Small pack target so large_a and sealable_b live in separate packs.
+        let repo = Arc::new(
+            LocalRepo::open(&repo_dir, test_cfg(600 * 1024), Arc::clone(&fd_cache)).unwrap(),
+        );
+        let mut large_a = vec![0u8; 700 * 1024];
+        for (i, b) in large_a.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(17) & 0xff) as u8;
+        }
+        let (id_a, _) = data_id(&large_a);
+        repo.put_blob_bytes(id_a, &large_a).await.unwrap();
+        repo.seal_if_dirty().await.unwrap();
+
+        let sealable_b = vec![0x55u8; 1024];
+        let (id_b, _) = data_id(&sealable_b);
+        repo.put_blob_bytes(id_b, &sealable_b).await.unwrap();
+        let pack_b_vid = repo.seal_if_dirty().await.unwrap().unwrap();
+
+        // Start a streaming read of >256 KiB and DO NOT drain `rx` yet (simulates stalled client).
+        let mut rx = repo
+            .stream_blob_range(&id_a, 0, large_a.len() as u64)
+            .await
+            .unwrap();
+        let first_chunk = rx.recv().await.unwrap().unwrap();
+        let mut got = first_chunk.to_vec();
+
+        // Delete sealed pack_b (triggers `io_lock.blocking_write()` + unlink) and perform new PUTs
+        // while `rx` stays paused mid-stream!
+        let start = Instant::now();
+        repo.delete_blob(&id_b).await.unwrap();
+        assert!(
+            !repo_dir
+                .join("packs")
+                .join(pack_filename(pack_b_vid))
+                .exists()
+        );
+        for i in 0u8..8 {
+            let p = vec![0xA0 + i; 2048];
+            let (id, _) = data_id(&p);
+            repo.put_blob_bytes(id, &p).await.unwrap();
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "writes took too long while streaming read was paused: {:?}",
+            start.elapsed()
+        );
+
+        // Resume and drain paused stream -> all bytes must remain intact.
+        while let Some(chunk) = rx.recv().await {
+            got.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(got, large_a);
+        repo.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_multi_lane_writes_and_crash_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("multi-lane-repo");
+        make_empty_repo(&repo_dir);
+        let fd_cache = Arc::new(FdCache::new(64));
+
+        let mut cfg = test_cfg(64 * 1024 * 1024);
+        cfg.write_lanes = 4;
+        cfg.stage_mem_limit = 64 * 1024; // >64 KiB spills to tmp/ and exercises copy_file_range
+        let repo = Arc::new(LocalRepo::open(&repo_dir, cfg.clone(), Arc::clone(&fd_cache)).unwrap());
+
+        let seed = b"seed-blob";
+        let (seed_id, _) = data_id(seed);
+        repo.put_blob_bytes(seed_id, seed).await.unwrap();
+        repo.flush().await.unwrap();
+        let old_db_bytes = fs::read(repo_dir.join("index.redb")).unwrap();
+
+        // Launch 16 concurrent writes: 12 unique blobs (6 spilled >64 KiB + 6 in-mem) + 4 duplicates.
+        let mut unique_items = Vec::new();
+        for i in 0u8..12 {
+            let len = if i < 6 { 128 * 1024 + i as usize * 31 } else { 4096 + i as usize * 13 };
+            let payload = vec![0x30 + i; len];
+            let (id, _) = data_id(&payload);
+            unique_items.push((id, payload));
+        }
+
+        let mut futs = Vec::new();
+        for (i, (id, payload)) in unique_items.iter().enumerate() {
+            let r = Arc::clone(&repo);
+            let id = *id;
+            let p1 = payload.clone();
+            futs.push(tokio::spawn(async move {
+                let res = r.put_blob_bytes(id, &p1).await;
+                (i, false, res)
+            }));
+            if i < 4 {
+                let r2 = Arc::clone(&repo);
+                let p2 = payload.clone();
+                futs.push(tokio::spawn(async move {
+                    let res = r2.put_blob_bytes(id, &p2).await;
+                    (i, true, res)
+                }));
+            }
+        }
+        let mut ok_per_unique = vec![0usize; 12];
+        for f in futs {
+            let (idx, _is_dup_task, res) = f.await.unwrap();
+            match res {
+                Ok(()) => ok_per_unique[idx] += 1,
+                Err(StorageError::AlreadyExists(_)) => {}
+                Err(e) => panic!("unexpected error on concurrent write: {e}"),
+            }
+        }
+        assert!(ok_per_unique.iter().all(|&c| c == 1));
+        assert_eq!(repo.list_blobs(ObjectKind::Data).unwrap().len(), 13);
+        let lanes_used = repo.scheduler.lock().lanes.len();
+        assert!(
+            lanes_used > 1,
+            "expected >1 write lane under contention, got {lanes_used}"
+        );
+
+        // Verify contiguous strictly increasing unique seqs in SEQ_INDEX_TABLE.
+        let (max_local, entries, has_more) = repo.list_local_seq_since(0, 1000).unwrap();
+        assert!(!has_more);
+        assert_eq!(entries.len(), 13);
+        let mut prev_seq = 0;
+        let mut seen_seqs = HashSet::new();
+        for e in &entries {
+            assert!(e.seq > prev_seq);
+            assert!(seen_seqs.insert(e.seq));
+            prev_seq = e.seq;
+        }
+        assert_eq!(prev_seq, max_local);
+
+        let vr = repo.verify(CancellationToken::new(), None).await.unwrap();
+        assert!(vr.corrupt_items.is_empty());
+        assert_eq!(vr.blobs_verified, 13);
+
+        // Simulate abrupt crash BEFORE close() seals extra lanes: copy flushed multi-lane packs +
+        // older index.redb snapshot into `crash_dir` and reopen to verify fast catch-up!
+        repo.flush().await.unwrap();
+        let crash_dir = dir.path().join("crash-copy");
+        make_empty_repo(&crash_dir);
+        for ent in fs::read_dir(repo_dir.join("packs")).unwrap() {
+            let ent = ent.unwrap();
+            fs::copy(ent.path(), crash_dir.join("packs").join(ent.file_name())).unwrap();
+        }
+        fs::copy(repo_dir.join("deletes.log"), crash_dir.join("deletes.log")).unwrap();
+        fs::write(crash_dir.join("index.redb"), &old_db_bytes).unwrap();
+
+        repo.close().await.unwrap();
+
+        let idx_res = RedbIndex::open_or_rebuild(&crash_dir).unwrap();
+        assert!(!idx_res.rebuilt, "multi-lane crash recovery must use incremental catch-up");
+        assert_eq!(idx_res.caught_up_needles, 12);
+        idx_res.index.close_without_flush();
+
+        let recovered = LocalRepo::open(&crash_dir, cfg, fd_cache).unwrap();
+        assert_eq!(recovered.list_blobs(ObjectKind::Data).unwrap().len(), 13);
+        let vr_rec = recovered.verify(CancellationToken::new(), None).await.unwrap();
+        assert!(vr_rec.corrupt_items.is_empty());
+        assert_eq!(vr_rec.blobs_verified, 13);
+        recovered.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mid_batch_pack_rotation_preserves_all_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("mid-batch-rotate");
+        make_empty_repo(&repo_dir);
+        let fd_cache = Arc::new(FdCache::new(64));
+
+        // 1 lane + group_commit_window forces multiple pack-overflowing blobs into the same
+        // pending batch, exercising batch splitting and pre-batch sealing.
+        let mut cfg = test_cfg(4096);
+        cfg.write_lanes = 1;
+        cfg.group_commit_window = Duration::from_millis(15);
+        let repo = Arc::new(LocalRepo::open(&repo_dir, cfg, fd_cache).unwrap());
+
+        let mut items = Vec::new();
+        for i in 0u8..4 {
+            let p = vec![0x60 + i; 3000];
+            let (id, _) = data_id(&p);
+            items.push((id, p));
+        }
+
+        let mut futs = Vec::new();
+        for (id, p) in &items {
+            let r = Arc::clone(&repo);
+            let id = *id;
+            let p = p.clone();
+            futs.push(tokio::spawn(async move {
+                r.put_blob_bytes(id, &p).await.unwrap();
+            }));
+        }
+        for f in futs {
+            f.await.unwrap();
+        }
+
+        assert_eq!(repo.list_blobs(ObjectKind::Data).unwrap().len(), 4);
+        let packs = repo.list_packs().unwrap();
+        assert_eq!(packs.len(), 4);
+        assert!(packs[0].sealed);
+        assert!(packs[1].sealed);
+        assert!(packs[2].sealed);
+        assert!(!packs[3].sealed);
+
+        let vr = repo.verify(CancellationToken::new(), None).await.unwrap();
+        assert!(vr.corrupt_items.is_empty());
+        assert_eq!(vr.blobs_verified, 4);
+        repo.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn punch_hole_defers_while_streaming_reader_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("punch-defer");
+        make_empty_repo(&repo_dir);
+        let fd_cache = Arc::new(FdCache::new(64));
+
+        let mut cfg = test_cfg(64 * 1024 * 1024);
+        cfg.punch_hole = true;
+        cfg.punch_hole_min_bytes = 512 * 1024;
+        let repo = LocalRepo::open(&repo_dir, cfg, fd_cache).unwrap();
+
+        let mut big = vec![0u8; 2 * 1024 * 1024];
+        for (i, b) in big.iter_mut().enumerate() {
+            *b = ((i * 29 + 3) & 0xff) as u8;
+        }
+        let (big_id, _) = data_id(&big);
+        repo.put_blob_bytes(big_id, &big).await.unwrap();
+
+        let keep = vec![0x7Eu8; 8192];
+        let (keep_id, _) = data_id(&keep);
+        repo.put_blob_bytes(keep_id, &keep).await.unwrap();
+
+        // Open a streaming read on `big_id` and pause after receiving the first chunk.
+        let mut rx = repo
+            .stream_blob_range(&big_id, 0, big.len() as u64)
+            .await
+            .unwrap();
+        let mut got = rx.recv().await.unwrap().unwrap().to_vec();
+
+        // Delete `big_id` while the streaming reader holds a VolReadPin -> hole punch must defer!
+        repo.delete_blob(&big_id).await.unwrap();
+        let packs_mid = repo.list_packs().unwrap();
+        assert_eq!(packs_mid[0].punched_bytes, 0);
+
+        // Drain the rest of the stream: NO zeroed blocks!
+        while let Some(chunk) = rx.recv().await {
+            got.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(got, big);
+
+        // Once the stream dropped its pin, flush() drains `deferred_punches` and punches the hole.
+        repo.flush().await.unwrap();
+        let packs_after = repo.list_packs().unwrap();
+        // On filesystems supporting FALLOC_FL_PUNCH_HOLE, punched_bytes > 0; on unsupported FS it's 0.
+        assert!(packs_after[0].allocated_bytes <= packs_after[0].apparent_bytes);
+
+        let vr = repo.verify(CancellationToken::new(), None).await.unwrap();
+        assert!(vr.corrupt_items.is_empty());
+        assert_eq!(vr.blobs_verified, 1);
         repo.close().await.unwrap();
     }
 }

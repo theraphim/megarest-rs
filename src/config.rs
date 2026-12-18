@@ -20,6 +20,8 @@ pub const DEFAULT_CONFIG_S3_POLL_INTERVAL: Duration = Duration::from_secs(15);
 pub const DEFAULT_BCACHEFS_SNAPSHOT_RETENTION: &str = "7d:14,30d:6";
 pub const DEFAULT_PORTAL_INVITE_TTL: Duration = Duration::from_secs(72 * 3600);
 pub const MAX_PORTAL_INVITE_TTL: Duration = Duration::from_secs(30 * 86_400);
+pub const DEFAULT_WRITE_LANES: usize = 4;
+pub const MAX_WRITE_LANES: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BcachefsSnapshotMode {
@@ -239,6 +241,7 @@ pub struct StorageConfig {
     pub pack_target_size: u64,
     pub durability: DurabilityMode,
     pub group_commit_window: Duration,
+    pub write_lanes: usize,
     pub stage_mem_limit: u64,
     pub max_upload_size: u64,
     pub punch_hole: bool,
@@ -266,6 +269,7 @@ impl Default for StorageConfig {
             pack_target_size: DEFAULT_PACK_TARGET_SIZE,
             durability: DurabilityMode::GroupCommit,
             group_commit_window: Duration::from_millis(5),
+            write_lanes: DEFAULT_WRITE_LANES,
             stage_mem_limit: 32 * 1024 * 1024,
             max_upload_size: 16 * 1024 * 1024 * 1024,
             punch_hole: false,
@@ -476,6 +480,7 @@ pub struct RedactedStorageConfig {
     pub pack_target_size: u64,
     pub durability: &'static str,
     pub group_commit_window_ms: u64,
+    pub write_lanes: usize,
     pub stage_mem_limit: u64,
     pub max_upload_size: u64,
     pub punch_hole: bool,
@@ -644,6 +649,19 @@ impl Config {
 
         if let Some(v) = get("MEGAREST_GROUP_COMMIT_WINDOW") {
             cfg.storage.group_commit_window = parse_duration(v)?;
+        }
+
+        if let Some(v) = get("MEGAREST_WRITE_LANES") {
+            let lanes: usize = v
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid MEGAREST_WRITE_LANES {v:?}"))?;
+            if !(1..=MAX_WRITE_LANES).contains(&lanes) {
+                return Err(format!(
+                    "MEGAREST_WRITE_LANES {lanes} out of valid range [1..={MAX_WRITE_LANES}]"
+                ));
+            }
+            cfg.storage.write_lanes = lanes;
         }
 
         if let Some(v) = get("MEGAREST_STAGE_MEM_LIMIT") {
@@ -1074,6 +1092,7 @@ impl Config {
                 pack_target_size: self.storage.pack_target_size,
                 durability: self.storage.durability.as_str(),
                 group_commit_window_ms: self.storage.group_commit_window.as_millis() as u64,
+                write_lanes: self.storage.write_lanes,
                 stage_mem_limit: self.storage.stage_mem_limit,
                 max_upload_size: self.storage.max_upload_size,
                 punch_hole: self.storage.punch_hole,
@@ -1426,6 +1445,7 @@ mod tests {
         m.insert("MEGAREST_PACK_TARGET_SIZE".into(), "16GiB".into());
         m.insert("MEGAREST_DURABILITY".into(), "relaxed".into());
         m.insert("MEGAREST_GROUP_COMMIT_WINDOW".into(), "12ms".into());
+        m.insert("MEGAREST_WRITE_LANES".into(), "8".into());
         m.insert("MEGAREST_STAGE_MEM_LIMIT".into(), "8MiB".into());
         m.insert("MEGAREST_MAX_UPLOAD_SIZE".into(), "32GiB".into());
         m.insert("MEGAREST_PUNCH_HOLE".into(), "true".into());
@@ -1466,6 +1486,7 @@ mod tests {
         assert_eq!(cfg.storage.pack_target_size, 16 * 1024 * 1024 * 1024);
         assert_eq!(cfg.storage.durability, DurabilityMode::Relaxed);
         assert_eq!(cfg.storage.group_commit_window, Duration::from_millis(12));
+        assert_eq!(cfg.storage.write_lanes, 8);
         assert_eq!(cfg.storage.stage_mem_limit, 8 * 1024 * 1024);
         assert_eq!(cfg.storage.max_upload_size, 32 * 1024 * 1024 * 1024);
         assert!(cfg.storage.punch_hole);
@@ -1556,6 +1577,14 @@ mod tests {
             Config::from_map(&bw).unwrap().peer.max_bandwidth_bytes_per_sec,
             50 * 1024 * 1024
         );
+
+        let mut bad_lanes_zero = HashMap::new();
+        bad_lanes_zero.insert("MEGAREST_WRITE_LANES".into(), "0".into());
+        assert!(Config::from_map(&bad_lanes_zero).is_err());
+
+        let mut bad_lanes_huge = HashMap::new();
+        bad_lanes_huge.insert("MEGAREST_WRITE_LANES".into(), "17".into());
+        assert!(Config::from_map(&bad_lanes_huge).is_err());
     }
 
     #[test]
