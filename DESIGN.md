@@ -165,84 +165,73 @@ Records durable deletions targeting exact needle instances `(vol_id, needle_offs
 
 #### `deletes.log` Compaction / Rewrite Rule
 
-When a sealed `.mrpk` pack is `unlink`ed or replaced by compaction, its tombstones become obsolete. When obsolete tombstones exceed `50%` of `deletes.log` and `deletes.log` size exceeds `1 MiB` (or opportunistically after compaction), `writer_actor` rewrites `tmp/deletes.log.tmp` with `log_gen + 1` retaining only tombstones whose `vol_id` still exists in `packs/`, calls `fdatasync`, atomically `rename`s over `deletes.log`, syncs the repo directory, and updates the `meta` watermark in `index.redb`.
+When a sealed `.mrpk` pack is `unlink`ed or replaced by compaction, its tombstones become obsolete. When obsolete tombstones exceed `50%` of `deletes.log` and `deletes.log` size exceeds `1 MiB` (or opportunistically after compaction), `CommitActor` rewrites `tmp/deletes.log.tmp` with `log_gen + 1` retaining only tombstones whose `vol_id` still exists in `packs/`, calls `fdatasync`, atomically `rename`s over `deletes.log`, syncs the repo directory, and updates the `meta` watermark in `index.redb`.
 
 ---
 
 ### 3.3 Disposable `index.redb` Tables
 
-`index.redb` contains four `redb` tables (`TableDefinition`):
+`index.redb` contains five `redb` tables (`TableDefinition`):
 
 | Table | Key | Value | Purpose |
 |---|---|---|---|
 | `blobs` | `&[u8]` (`[kind: u8]` (1 B) for `config`, `[kind: u8][sha256: 32B]` (33 B) for all others) | `[u8; 32]` (`vol_id: u64`, `needle_offset: u64`, `payload_len: u64`, `seq: u64`) | Fast point lookup (`GET`/`HEAD`/overwrite check) and ordered kind prefix scans (`LIST v1`/`v2`). |
 | `packs` | `u64` (`vol_id`) | `[u8; 80]` fixed LE `PackRecord` (`sealed: u8`, `pad: [u8; 7]`, `live_blobs: u64`, `total_blobs: u64`, `live_bytes: u64`, `dead_bytes: u64`, `punched_bytes: u64`, `apparent_bytes: u64`, `allocated_bytes: u64`, `created_unix: u64`, `sealed_unix: u64`) | `O(1)` pack health tracking, UI pack table, dead-pack detection, compaction eligibility. |
 | `locks` | `&[u8; 32]` (`sha256`) | `&[u8]` (raw lock payload) | Ephemeral restic lock blobs stored directly without touching `.mrpk` files. |
+| `seq_index` | `u64` (`seq`) | `[origin: u8][kind: u8][has_id: u8][id: 32B]` | Monotonic replication changelog populated in contiguous `seq` order by `CommitActor`. |
 | `meta` | `&str` | `&[u8]` | `"schema_version"` (`u32`), `"watermark"` (`active_vol_id: u64`, `active_vol_offset: u64`, `deletes_log_gen: u64`, `deletes_log_offset: u64`, `next_seq: u64`), `"stats"` (persisted `RepoStats` counters). |
 
 ---
 
-## 4. Write Path, Group-Commit Actor & Read Path
+## 4. Write Path, Multi-Lane Writers, Ordered `CommitActor` & Read Path
 
 ```mermaid
 flowchart LR
-    P["HTTP POST / DELETE"] -->|"Stage <= 4MiB RAM or tmp/up-*"| H["Sha256 + Size Check"]
-    H -->|"Submit Batch Item"| WA["Per-Repo writer_actor"]
-    WA -->|"1. Append Needle(s) / deletes.log"| D["Single fdatasync (Group Commit)"]
-    D -->|"2. Update index.redb (Durability::None)"| R["Reply 200 OK"]
+    P["HTTP POST / DELETE"] -->|"Stage <= 32MiB RAM or tmp/up-*"| H["Sha256 + Size + InFlightKeys"]
+    H -->|"Stage A: Lazy WriteLanePool (MEGAREST_WRITE_LANES)"| WL["pwrite / copy_file_range + fdatasync"]
+    WL -->|"Ticket + offsets -> Stage B"| CA["Ordered CommitActor"]
+    CA -->|"1. Apply tombstones + index.redb + packs_cache"| R["Reply 200 OK"]
+    CA -->|"2. Post-commit punch_hole (if !VolReadPin)"| PH["fallocate / unlink"]
     G["HTTP GET / HEAD Range"] -->|"MVCC redb read"| RDB["index.redb"]
     RDB -->|"(vol_id, offset, len)"| C{"S3FifoCache?"}
     C -->|"Hit (metadata / <= 256KiB slice)"| RESP["HTTP 200 / 206"]
-    C -->|"Miss -> io_lock.read()"| FD["16-Shard CLOCK FdCache + pread"]
+    C -->|"Miss -> short io_lock.read() + VolReadPin"| FD["FdCache + read_io_sem async pread"]
     FD --> RESP
 ```
 
 ### 4.1 Concurrent `POST` Staging (Zero Pack Stalls & Pre-Write Integrity)
 
-HTTP request tasks never hold locks or write directly to the active `.mrpk` while reading slow network sockets:
+HTTP request tasks never hold pack or repository locks while reading slow network sockets:
 
-1. **Known `Content-Length <= MEGAREST_STAGE_MEM_LIMIT` (`32 MiB` default):** Read body into a bounded `BytesMut` while updating `Sha256`.
-2. **Large uploads (`> 32 MiB`) or unsized chunked/HTTP2 uploads (`Content-Length < 0`):** Stream through `tokio::io::BufWriter` (256 KiB buffer) into `tmp/up-<uuid>` while updating `Sha256`, bounded by `MEGAREST_MAX_UPLOAD_SIZE` (`16 GiB`).
-3. **Pre-commit validation:** Before touching `writer_actor`:
-   - Verify `Sha256(body) == parsed.id` for all non-`config` objects (`400 Bad Request` on mismatch; remove `tmp/up-*` immediately).
-   - For immutable kinds, perform a fast lock-free `redb` read check: if the key already exists, return **`403 Forbidden`** immediately without allocating space in `.mrpk` (re-checked authoritatively inside `writer_actor` against concurrent duplicate `POST`s!).
+1. **Known `Content-Length <= MEGAREST_STAGE_MEM_LIMIT` (`32 MiB` default):** Read body into RAM while updating `Sha256`.
+2. **Large uploads (`> 32 MiB`) or unsized chunked/HTTP2 uploads (`Content-Length < 0`):** Stream through `tokio::io::BufWriter` (`256 KiB` buffer) into `tmp/up-<uuid>` while updating `Sha256`, bounded by `MEGAREST_MAX_UPLOAD_SIZE` (`16 GiB`).
+3. **Pre-commit validation & per-key gate:**
+   - Before staging, immutable kinds perform a fast lock-free `redb` read check and immediately return **`403 Forbidden`** if already present.
+   - After `Sha256(body) == parsed.id` passes (`400 Bad Request` on mismatch, deleting `tmp/up-*`), the caller acquires an async per-key slot in `InFlightKeys` (`io_db_key`), re-checks `redb` immutability under the key lock, and submits to Stage A.
 
-### 4.2 Per-Repo `writer_actor` & Group Commit
+### 4.2 Stage A Multi-Lane `WriteLanePool` & Stage B Ordered `CommitActor`
 
-Each open local repository runs a single serialized `writer_actor` task owning:
-- Open append `File` handle to the active `.mrpk` (`active_vol_id`, `active_vol_offset`),
-- Open append `File` handle to `deletes.log` (`deletes_log_gen`, `deletes_log_offset`),
-- `WriteTransaction` batching into `index.redb`,
-- `next_seq: u64`.
+Local writes split I/O concurrency from metadata ordering into two stages:
 
-**Group-commit batch cycle (`MEGAREST_DURABILITY=group_commit`):**
-1. Drain the first waiting mutation command (`PutBlob`, `DeleteBlob`, `CompactSwap`, `Seal`, `FlushNow`).
-2. If more callers are already queued — or within `MEGAREST_GROUP_COMMIT_WINDOW` (`5ms` default; `0ms` skips waiting when uncontended) — drain up to `128` requests (or `64 MiB` batch bytes) into the batch.
-3. **Immutability & delete validation inside the batch:**
-   - Re-check `blobs` (and batch keys) so two concurrent `POST`s of the same ID never double-write: the first wins, the second receives `ErrOverwrite` (`403`).
-   - Re-check `blobs` for `DeleteBlob`: if absent, return `NotFound` (`404`); if present, target its `(vol_id, needle_offset)`.
-4. **Roll & Seal if needed (`pack_target_size`):**
-   - If `active_vol_offset > 16` and `active_vol_offset + 64 + payload_len > repo.pack_target_size`, seal the current active pack first (stream TOC from `redb` entries for `active_vol_id`, append footer, `fdatasync`, `sync_dir`, open new `pack-{next_vol_id:016x}.mrpk` with 16-byte header, `fdatasync`).
-   - Thus a single blob larger than `pack_target_size` always starts at offset `16` of a fresh pack segment, and any `pack_target_size` (e.g. `1 GiB` or `16 GiB`) works uniformly.
-5. **Sequential I/O & single sync:**
-   - Write 64-byte needle header + payload (copied via 256 KiB buffer or `std::io::copy` / `copy_file_range` from `tmp/up-*`) into active `.mrpk`; clean up `tmp/up-*`.
-   - Write 32-byte tombstone records into `deletes.log`.
-   - Call `fdatasync` once on each modified file (`active_pack` and/or `deletes.log`). In `relaxed` mode, skip per-batch `fdatasync` (sync only on pack seal, 30s timer, and clean close).
-6. **Optional immediate hole-punch (`MEGAREST_PUNCH_HOLE=true`):**
-   - Executed **strictly after** `deletes.log` `fdatasync` succeeds, for deleted needles with `payload_len >= punch_hole_min_bytes` (`1 MiB` default), under brief `io_lock.write()` (see §6.2).
-7. **Index commit (`index.redb`):**
-   - Apply all `blobs`, `packs`, and `meta` watermark/stats updates in **one** `redb` write transaction using `Durability::None` (persisted durably with `Durability::Immediate` on pack seal, compaction swap, periodic 30s checkpoint tick, or clean repo close).
-8. Notify all batch callers (`200 OK`) and update in-memory `RepoStats`.
-9. **Inline `locks`:** Handled in the same `writer_actor` `redb` write transaction (without touching `.mrpk` or `fdatasync`).
+1. **Stage A (`WriteLanePool`, configured via `MEGAREST_WRITE_LANES`, default `4`, range `1..=16`):**
+   - `LaneSchedulerState` spawns lane drivers lazily up to `MEGAREST_WRITE_LANES`.
+   - Under `DurabilityMode::GroupCommit`, a lane driver seeing small queued items (`< 256 KiB`, `< MAX_BATCH_COMMANDS = 128`) enters the async `group_commit_window` (`5 ms` default) with `CoalesceGuard` (`coalescing_drivers > 0`), letting concurrent small `POST`s coalesce onto one active lane rather than fragmenting into extra `.mrpk` files; when busy or large, additional lanes run concurrently on separate pack volumes.
+   - **Pre-batch rotation & overflow split:** Before touching `SeqAllocator`, if `lane.offset + need_0 > pack_target_size`, the lane seals its current pack first using its in-memory `Vec<TocEntry>` (zero `scan_pack_needles` pack re-read!). Any trailing batch items that would overflow `pack_target_size` are returned to the front of `pending` for the next batch/pack so every pack stays within target bounds.
+   - **Payload-first zero-seek I/O:** Payloads write to precomputed needle payload offsets via `pwrite_all_at` (RAM) or `copy_file_range_to_offset` (Linux `copy_file_range` with `pread`/`pwrite` fallback from `tmp/up-*`), **before** reserving `(ticket, start_seq)` from `SeqAllocator`.
+   - **Phase 2 header & sync:** Once payloads succeed, the lane reserves contiguous `(ticket, start_seq)`, `pwrite_all_at`s all 64-byte `NeedleHeader`s, calls `fdatasync` once in `GroupCommit` mode (`record_writer_batch_size`, `record_writer_fdatasync`), updates its in-memory `toc`, and sends `PackBatchCommitted` to `CommitActor`.
 
-### 4.3 Read Path & Caching (`S3FifoCache` + `FdCache`)
+2. **Stage B (`CommitActorState`):**
+   - Reorders Stage A `PackBatchCommitted` / `PackBatchFailed` messages by monotonic `ticket` (`expected_ticket` + `reorder_buf`) so `seq_index` becomes visible in strict contiguous `seq` order with no sequence holes for peers polling `/since`.
+   - Batches all queued ready tickets plus immediate `DeleteBlob`, `PutLock`, and `DeleteLock` commands into a single `lookup_batch_state` `redb` read txn and one `redb` write txn (`Durability::None` normally, `Durability::Immediate` on unsealed->dead-pack removal, `PacksSealed`, `CompactSwap`, `FlushNow`, 30s timer, or clean `Shutdown`), updating in-memory `packs_cache` and `RepoStats`.
+   - Coordinates lifecycle barriers (`seal_if_dirty`, `flush`, `reindex`, `close`) through `BarrierGuard` (`draining_for_barrier` + `barrier_notify`).
+
+### 4.3 Non-Blocking Read Path & Caching (`S3FifoCache`, `FdCache` & `ActiveVolPins`)
 
 1. **`HEAD /...` and `GET /.../list`:** Answered 100% from an MVCC `redb` read transaction on `blobs` (`0` pack file I/O).
 2. **`GET /...` (`full` or HTTP `Range`):**
-   - Query `blobs` in `redb` → `(vol_id, needle_offset, payload_len)`.
-   - Compute exact payload byte interval `[payload_start + range_start, payload_start + range_end)` where `payload_start = needle_offset + 64`.
-   - **Cache fast path:** If `range_len <= 256 KiB` (covering `config`, `keys`, `snapshots`, `index`, and restic pack-header/tree-blob `Range` reads), check `S3FifoCache` keyed by `(repo_id, vol_id, abs_offset, range_len)`. Full multi-MiB `data` pack downloads bypass `S3FifoCache` so streaming restores never thrash hot metadata.
-   - **Backend miss:** Acquire `io_lock.read()`, look up `packs/pack-{vol_id:016x}.mrpk` in the 16-shard CLOCK `FdCache`, and stream via `spawn_blocking` `pread_exact` in **256 KiB** chunks directly into the `hyper` response body channel (`1:1` disk read, zero extra buffering).
+   - **Cache fast path:** For ranges `<= 256 KiB` (`CACHE_MAX_RANGE_BYTES`), probe `blobs` + `S3FifoCache` keyed by `(repo, vol_id, abs_offset, len)` before touching pack FDs or `io_lock`.
+   - **Short-lock FD lookup + pin (`open_blob_for_read`):** On miss or large stream, acquire `io_lock.read()`, look up `blobs`, fetch/open the pack FD via `FdCache` (`get_cached` lock-free fast path or `spawn_blocking` `open_or_get`), acquire a `VolReadPin` in `ActiveVolPins` when `MEGAREST_PUNCH_HOLE=true`, and **immediately drop `io_lock`** before any payload I/O.
+   - **Bounded async streaming & page cache hygiene:** Slow HTTP/QUIC readers never stall `CommitActor` or `io_lock.write()`. Full/large responses verify the `NeedleHeader` and first `256 KiB` chunk upfront (allowing transparent bit-rot self-heal before HTTP status `200`/`206` is committed), then stream remaining `512 KiB` chunks in an async `tokio::spawn` task gated by a shared 64-permit `read_io_sem`. Streams `>= 1 MiB` invoke `advise_dontneed_range` (`POSIX_FADV_DONTNEED` on Linux) on completion so concurrent `rustic check --read-data` runs do not evict hot working sets.
 
 ---
 
@@ -252,14 +241,14 @@ When `MultiRepo` opens `{group}/{repo}`:
 
 1. **Clean up staging:** Delete stale files in `tmp/` (`up-*`, `compact-*`, `deletes.log.tmp`).
 2. **Try opening `index.redb`:**
-   - If `index.redb` does not exist, fails integrity/open, lacks `"schema_version"` matching the current version, or fails a quick structural sanity check (e.g., `meta.watermark` missing or `active_vol_id` / `packs` refer to missing pack files), fall through directly to **Full Reindex (§5.2)**.
-3. **Fast Incremental Watermark Catch-Up (`< 1 ms` after power cut):**
+   - If `index.redb` does not exist, fails integrity/open, lacks `"schema_version"` matching the current version, or fails a quick structural sanity check (e.g., `meta.watermark` missing or `active_vol_id` / `packs` refer to missing pack files), fall through directly to **Full Reindex (§5.1)**.
+3. **Fast Incremental Watermark Catch-Up (`< 1 ms` after power cut, multi-lane aware):**
    - Read watermark `(active_vol_id, active_vol_offset, deletes_log_gen, deletes_log_offset, next_seq)` from `meta`.
    - Verify `deletes.log` exists and its header `log_gen == watermark.deletes_log_gen` (if not, run Full Reindex).
-   - Scan `packs/` for any new `.mrpk` files with `vol_id >= watermark.active_vol_id`:
-     - Validate pack headers/tails: for `vol_id == watermark.active_vol_id`, scan needle headers linearly starting at `watermark.active_vol_offset`. Any partial/CRC-invalid needle at EOF (torn crash write) or truncated seal TOC/footer is cleanly `truncate`d back to the last valid needle boundary (`last_good_offset`), followed by `fdatasync`.
-     - If `vol_id` ended cleanly with a valid footer, mark `sealed = true` in `packs`; advance into any subsequent `vol_id > watermark.active_vol_id` in order.
-   - Scan `deletes.log` starting at `watermark.deletes_log_offset` (or truncate partial tail record whose length `< 32` or CRC32 fails, then `fdatasync`), applying each tombstone: look up whether `blobs` currently points to `(vol_id, needle_offset)` — if yes, remove from `blobs` and update `PackRecord` dead/live stats.
+   - Identify every on-disk pack in `packs/` that is either not yet in `packs_map` or still marked unsealed (`!sealed`) — covering multiple concurrent Stage A lanes open at crash time.
+   - Scan needle headers linearly from the last recorded offset (using TOC fast-path only for previously unknown already-sealed packs), truncating any partial/CRC-invalid needle or incomplete seal footer back to `valid_end_offset` + `fdatasync`.
+   - Track all still-unsealed packs in order and **seal all non-final unsealed packs** (writing TOC + footer + `fdatasync` + `sync_dir`) so recovery restores the single-active-pack invariant on `watermark.active_vol_id`.
+   - Scan `deletes.log` starting at `watermark.deletes_log_offset` (truncating partial tail records `< 32` B or bad CRC32 + `fdatasync`) and apply tombstones to surviving/new needles.
    - Commit updated watermark and `RepoStats` (`Durability::Immediate`).
 
 ### 5.1 Full Reindex Algorithm (Missing or Corrupt `index.redb`)
@@ -291,20 +280,21 @@ Triggered automatically on missing/corrupt `index.redb`, or explicitly via UI `/
 ### 6.1 Automatic `O(1)` Dead-Pack Unlink
 
 Whenever a delete (or `deletes.log` replay) reduces a **sealed** pack's `live_blobs` to `0`:
-1. `writer_actor` commits the `blobs` deletion + `deletes.log` `fdatasync` + `packs` removal in `index.redb` (`Durability::Immediate`).
-2. Acquires `io_lock.write()`, evicts `FdCache` for `vol_id`, and calls `fs::remove_file(packs/pack-{vol_id:016x}.mrpk)` + `sync_dir`. Zero payload rewriting required.
+1. `CommitActor` commits the `blobs` deletion + `deletes.log` `fdatasync` + `packs` removal in `index.redb` (`Durability::Immediate`).
+2. Acquires `io_lock.blocking_write()`, evicts `FdCache` / `S3FifoCache` for `vol_id`, and calls `fs::remove_file(packs/pack-{vol_id:016x}.mrpk)`, then releases `io_lock` before `sync_dir`. Zero payload rewriting required.
 
-### 6.2 Opt-In `FALLOC_FL_PUNCH_HOLE` (`MEGAREST_PUNCH_HOLE=true`)
+### 6.2 Post-Commit `FALLOC_FL_PUNCH_HOLE` (`MEGAREST_PUNCH_HOLE=true`) & `ActiveVolPins`
 
 For workloads with occasional large (`>= 1 MiB`) packs inside `.mrpk` segments that get pruned before the whole 1–16 GiB segment empties:
 
-- **Eligibility:** `cfg.punch_hole == true`, target needle `payload_len >= cfg.punch_hole_min_bytes` (`1 MiB` default), and **only strictly after `deletes.log` is `fdatasync`ed**.
+- **Eligibility:** `cfg.punch_hole == true`, target needle `payload_len >= cfg.punch_hole_min_bytes` (`1 MiB` default), and executed **strictly after** `deletes.log` is `fdatasync`ed **and** `index.redb` has committed removal of the deleted key (so a live reader can no longer discover the punched needle after the punch check).
+- **Reader safety (`ActiveVolPins` deferral):** `CommitActor` checks `active_vol_pins.is_pinned(vol_id)` under `io_lock.blocking_write()`. If any streaming/verify/compaction reader currently holds a `VolReadPin` on `vol_id`, the punch coordinates stay queued in `deferred_punches` and retry on the next commit/flush/close instead of blocking writes or zeroing blocks under an active reader.
 - **Strict Header Preservation:** Punching NEVER touches the 64-byte needle header or adjacent needles:
   ```text
   punch_start = align_up(needle_offset + 64, 4096)
   punch_end   = align_down(needle_offset + 64 + payload_len, 4096)
   ```
-  If `punch_end > punch_start`, acquire `io_lock.write()` and invoke `libc::fallocate(fd, libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, punch_start as i64, (punch_end - punch_start) as i64)` (gracefully ignoring `EOPNOTSUPP` on filesystems without hole-punch support).
+  If `punch_end > punch_start` and the volume is unpinned, invoke `libc::fallocate(fd, libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, punch_start as i64, (punch_end - punch_start) as i64)` outside `io_lock` (gracefully ignoring `EOPNOTSUPP` on filesystems without hole-punch support), update `PackRecord` disk stats, and record `megarest_punch_hole_reclaimed_bytes_total`.
 - **Accurate Space Accounting:**
   - `PackRecord.apparent_bytes` = `file.metadata().len()` (`st_size`).
   - `PackRecord.allocated_bytes` = `file.metadata().blocks() * 512` (`st_blocks * 512`).
@@ -312,48 +302,49 @@ For workloads with occasional large (`>= 1 MiB`) packs inside `.mrpk` segments t
   - `PackRecord.reclaimable_bytes()` = `dead_bytes.saturating_sub(punched_bytes)`.
   - Compaction triggers (`dead_ratio`, `min_reclaimable`) compare against `reclaimable_bytes` (so already hole-punched segments don't trigger pointless compaction rewrites until tiny unpunched dead headers/blobs accumulate).
 
-### 6.3 Non-Blocking Incremental Compaction & Lock Hierarchy
+### 6.3 Non-Blocking Incremental Compaction, Per-Pack Verify & Lock Hierarchy
 
 ```mermaid
 flowchart TD
-    CL["1. compact_lock (serializes compactions per repo)"] --> WA["2. writer_actor (serializes active .mrpk, deletes.log, redb writes)"]
-    WA --> IOW["3. io_lock.write() (brief: FdCache evict + pack unlink / fallocate)"]
-    GET["GET / Range"] --> IOR["io_lock.read() (FdCache + pread)"]
+    CL["1. compact_lock (serializes compactions/reindex per repo)"] --> BG["2. barrier_lock -> CommitActor (serializes pack swap, deletes.log, redb writes)"]
+    BG --> IOW["3. io_lock.write() (brief: pin check, FdCache evict + pack unlink)"]
+    GET["GET / Range / Verify / Compact Read"] --> IOR["short io_lock.read() (lookup + FdCache + VolReadPin -> drop) -> pread/fadvise"]
 ```
 
-**Strict Lock Ordering (`compact_lock` → `writer_actor` → `io_lock.read()` / `io_lock.write()`):**
-- Readers (`GET` / `HEAD`) read MVCC `redb` snapshots and acquire `io_lock.read()` only — they **never** send to `writer_actor` or acquire `compact_lock`.
-- `writer_actor` never waits on `compact_lock`.
-- `io_lock.write()` is held only for instantaneous metadata/filesystem mutations (`fallocate`, `FdCache` eviction, `unlink`), never across data copies.
+**Strict Lock Ordering (`compact_lock` → `barrier_lock` / `CommitActor` → `io_lock.read()` / `io_lock.write()`):**
+- Readers (`GET` / `HEAD`) read MVCC `redb` snapshots and acquire `io_lock.read()` only long enough to atomically resolve `(vol_id, needle_offset)`, obtain the cached `Arc<File>`, and acquire a `VolReadPin`; they **never** wait on `CommitActor`, `barrier_lock`, or `compact_lock`, and `io_lock.read()` is never held across streaming network writes or `pread` payload reads.
+- `CommitActor` never waits on `compact_lock`.
+- `io_lock.write()` is held only for instantaneous metadata/cache mutations (`active_vol_pins` check, `FdCache` eviction, `unlink`), never across data copies, `sync_dir`, or `fallocate`.
 
-**Non-Blocking Single-Pack / Multi-Pack Compaction Flow:**
+**Non-Blocking Single-Pass Compaction Flow:**
 1. Acquire `compact_lock` on the repo.
-2. Snapshot candidate sealed pack(s) (`vol_id` list) and enumerate their live entries from a `redb` read snapshot.
+2. Snapshot eligible sealed pack(s) (`vol_id` list) from `redb` (if `seal_active_if_dirty`, acquire `BarrierGuard` and seal via Stage A -> `PacksSealed` first). Drop empty sealed packs immediately via `DropEmptySealedPacks`.
 3. **Copy phase (NO locks held against concurrent `POST`/`GET`/`DELETE`!):**
-   - Allocate a fresh `new_vol_id` from `writer_actor`.
-   - Write `tmp/compact-{new_vol_id:016x}.mrpk` (streaming via `256 KiB` buffers under `io_lock.read()` per needle read).
-   - For each candidate needle: read payload, verify `Sha256(payload) == needle.sha256` (using a `seen` dedup set so a damaged duplicate is logged & dropped *without* marking `seen`, allowing a healthy copy in a later pack to survive, preserving Go `megarest`'s resilience).
-   - Write trailing TOC + footer to `tmp/compact-{new_vol_id:016x}.mrpk` and `fdatasync`. (If live entries total `0`, skip writing a new file!)
-4. **Atomic commit phase (inside `writer_actor`):**
-   - For every needle copied into `new_vol_id`, check if `blobs[key]` in `redb` still points to the old `(old_vol_id, old_offset)`:
-     - If still live: remap `blobs[key]` → `(new_vol_id, new_offset, payload_len, seq)`.
-     - If deleted *while* the copy phase was running: append a tombstone for `(new_vol_id, new_offset)` to `deletes.log` (`fdatasync`) and increment dead bytes on the new pack so a future crash rebuild cannot resurrect it!
+   - Under a short `io_lock.read()`, read live entries for the pack from `index.redb`, open/pin `src_file`, then drop `io_lock` immediately before reading payloads.
+   - Reserve a fresh `new_vol_id` from `next_vol_id`.
+   - Write `tmp/compact-{new_vol_id:016x}.mrpk` in a single `spawn_blocking` pass via `256 KiB` buffers, verifying `Sha256(payload) == needle.sha256` (using a `seen` dedup set so a damaged duplicate is logged & dropped *without* marking `seen`, allowing a healthy copy in a later pack to survive, preserving Go `megarest`'s resilience), calling `advise_dontneed_range` on `src_file`, writing trailing TOC + footer, and calling `fdatasync`. (If live entries total `0`, drop empty temp pack and submit `DropEmptySealedPacks`.)
+4. **Atomic commit phase (`CompactSwap` inside `CommitActor`):**
    - Atomically `rename(tmp/compact-{new_vol_id:016x}.mrpk, packs/pack-{new_vol_id:016x}.mrpk)` + `sync_dir`.
+   - Check every copied entry against current `blobs` in **one** `lookup_batch_state` read txn:
+     - If still live at `(old_vol_id, old_offset)`: remap `blobs[key]` → `(new_vol_id, new_offset, payload_len, seq)`.
+     - If deleted *while* the copy phase was running: append a tombstone for `(new_vol_id, new_offset)` to `deletes.log` (`fdatasync`) and increment dead bytes on the new pack so a future crash rebuild cannot resurrect it!
    - Commit `redb` (`Durability::Immediate`).
-   - Acquire `io_lock.write()`, evict `FdCache` for old `vol_id`(s) and `S3FifoCache` entries if needed, `unlink` old `packs/pack-*.mrpk`, and release `io_lock.write()`.
+   - Acquire `io_lock.blocking_write()`, evict `FdCache` and `S3FifoCache` entries for old `vol_id`(s), `unlink` old `packs/pack-*.mrpk`, release `io_lock`, then `sync_dir`.
 
-*(Optional background compactor runs bounded by `MEGAREST_BG_COMPACT_CONCURRENCY = 1`, waking periodically to scan sealed packs where `reclaimable_bytes >= min_reclaimable` and `reclaimable_bytes / apparent_bytes >= dead_ratio`, cancelling cleanly on shutdown or `DELETE /backup/{group}/{repo}/`.)*
+*(Similarly, `verify_with_corrupt_ids` opens/pins packs per `vol_id` under short `io_lock.read()` guards, verifies needles outside `io_lock`, calls `advise_dontneed_range`, and performs a second-pass `index.get_blob` check if concurrent compaction moved or deleted a blob mid-verify. Optional background compactor runs bounded by `MEGAREST_BG_COMPACT_CONCURRENCY = 1`, recording `megarest_compaction_reclaimed_bytes_total`, waking periodically to scan sealed packs where `reclaimable_bytes >= min_reclaimable` and `reclaimable_bytes / apparent_bytes >= dead_ratio`, cancelling cleanly on shutdown or `DELETE /backup/{group}/{repo}/`.)*
 
 ---
 
 ## 7. `MultiRepo` Lifecycle & S3 Backend (`object_store`)
 
-### 7.1 `MultiRepo` Lifecycle & Cancellation
+### 7.1 `MultiRepo` Lifecycle, Singleflight Free-Space & Cancellation
 
-- **Coalesced lazy opens & RAII `RepoGuard`:** Replicating Go `megarest`'s coalesced open map (`pending_open`) while replacing manual `PutRepo` calls with an RAII `RepoGuard` whose `Drop` decrements `ref_count` (`Arc<Repo>`), making `ref_count` leaks on `?` early returns structurally impossible.
-- **Bounded idle & LRU eviction:** Repositories with `ref_count == 0` idle past `MEGAREST_REPO_IDLE_TIMEOUT` (`60s`) — or oldest idle repos when open count exceeds `MEGAREST_MAX_OPEN_REPOS` (`256`) — flush `index.redb` (`Durability::Immediate`) and close cleanly. Open requests wait if a close for the same key is in flight.
-- **Clean shutdown cancellation (`CancellationToken`):** Unlike Go `megarest`'s `context.Background()` bug, `MultiRepo` receives the server's root `CancellationToken`, propagating cancellation to all background S3 stats warmers, active compactions, verifications, and idle sweepers, then joins all open repo `writer_actor`s (`Durability::Immediate`) before `server` sends `STOPPING=1` completion.
-- **Soft-delete serialization:** `MultiRepo::delete_repo` checks `ref_count == 0` and `!compaction_in_progress` atomically inside its control actor (returning `409 Conflict` if busy), removes the repo from caches, joins `writer_actor`, and atomically renames `{group}/{repo}` → `{group}/.trash-{repo}-{unixnano}`.
+- **Uncontended open fast path & RAII `RepoGuard`:** `MultiRepo.inner` uses `parking_lot::RwLock` (never held across `.await`), so hits on already-open repositories take an uncontended read lock and acquire a lightweight `RepoGuard` (`entry: Arc<RepoEntry>`) without touching global stats maps or waiting behind cold repo opens.
+- **Bounded idle & LRU eviction:** Repositories with `active_refs == 0` and `!compaction_in_progress` idle past `MEGAREST_REPO_IDLE_TIMEOUT` (`60s`) — or oldest idle repos when open count exceeds `MEGAREST_MAX_OPEN_REPOS` (`256`) — flush `index.redb` (`Durability::Immediate`) and close cleanly. Open requests wait via `Notify` if an open or close for the same key is in flight.
+- **`flock`-safe async stats warming (`warm_local_stats`):** Discovers local repository directories off-runtime via `list_local_repos_in_groups`, coordinates each warmup probe through `pending_open` + `OpenSlotGuard` so `warm_local_stats` never collides with concurrent `open_repo` on `redb` `flock`, and closes temporary `RedbIndex` handles cleanly (`close_without_flush`).
+- **Quota & singleflight free-space cache:** `group_logical_bytes_local` sums open and cached local repo stats without cloning the server-wide repository map. `StorageManager::refresh_free_bytes_async` singleflights `bcachefs`/filesystem `statvfs` probes behind `fs_free_refresh_lock`, while local HTTP `POST` handlers call `note_local_bytes_written` to decrement the 1s TTL free-space estimate instead of expiring it per blob.
+- **Clean shutdown cancellation (`CancellationToken`):** Unlike Go `megarest`'s `context.Background()` bug, `MultiRepo` receives the server's root `CancellationToken`, propagating cancellation to all background S3/local stats warmers, active compactions, verifications, and idle sweepers, then drains Stage A `WriteLanePool` and joins `CommitActor` (`Durability::Immediate`) before `server` sends `STOPPING=1` completion.
+- **Soft-delete serialization:** `MultiRepo::delete_repo` checks `active_refs == 0` and `!compaction_in_progress` atomically under `inner.write()` (returning `409 Conflict` if busy), marks `closing`, closes the repo, invalidates `FdCache`/`S3FifoCache`, and atomically renames `{group}/{repo}` → `{group}/.trash-{repo}-{unixnano}`.
 
 ### 7.2 Per-Group S3 Backend (`object_store`)
 
@@ -424,12 +415,12 @@ megarest-rs/
     │   └── s3fifo.rs                 # Sharded S3FifoCache (metadata + <= 256KiB ranges)
     ├── storage/
     │   ├── mod.rs                    # Common traits, ObjectKind, ObjectRepo, ObjectId, RepoStats
-    │   ├── fd_cache.rs               # 16-shard CLOCK FdCache + pread_exact + statvfs
+    │   ├── fd_cache.rs               # 16-shard CLOCK FdCache + get_cached, pwrite_all_at, copy_file_range, fadvise, statvfs
     │   ├── pack_format.rs            # MRPK0001 / MRND / MRTOC001 / MRPKEND1 / MRDEL001 / MRDL codecs
-    │   ├── redb_index.rs             # Disposable index.redb wrapper, watermark, locks, full reindex
-    │   ├── local_repo.rs             # Staging, writer_actor group-commit, Range reader, punch_hole, non-blocking compact, verify
+    │   ├── redb_index.rs             # Disposable index.redb wrapper, multi-unsealed catch-up, lookup_batch_state, full reindex
+    │   ├── local_repo.rs             # Staging, Stage A WriteLanePool + Stage B CommitActor, ActiveVolPins + async Range streaming, post-commit punch_hole, non-blocking compact, verify
     │   ├── s3_repo.rs                # object_store S3Backend (streaming Range, multipart SHA-256, .s3-locks.redb)
-    │   ├── multi_repo.rs             # Coalesced open, RAII RepoGuard, idle/LRU eviction, trash & auto-purge
+    │   ├── multi_repo.rs             # RwLock-backed coalesced open, RAII RepoGuard, flock-safe warm_local_stats, singleflight free-space, idle/LRU eviction, trash & auto-purge
     │   └── verify.rs                 # Shared SHA-256 verification + offline verify/reindex entrypoints
     ├── http/
     │   ├── mod.rs                    # DynamicCertResolver, TLS ALPN, HTTP/1.1 + h2/h2c + Unix listeners

@@ -271,7 +271,7 @@ Every destructive UI action requires a form `confirm`/`confirmation` field match
 - `POST /trash/{group}/{trash_name}/purge` — **Typed confirmation:** exact `{trash_name}`. Immediately renames `.trash-*` → `.purging-*` and permanently removes it.
 
 #### Tab 4 — Requests (`/requests`)
-- `GET/HEAD /requests` (`?format=json`) — Supports filters `group`, `repo`, `method`, `op`, `status`, `path`, `min_ms`. Displays in-flight gauges and newest-first ring buffers (`512` recent, `256` errors, `256` slow >= `MEGAREST_UI_SLOW_REQUEST_MS`), strictly omitting query strings, `Authorization`, and `Cookie` headers.
+- `GET/HEAD /requests` (`?format=json`) — Supports filters `group`, `repo`, `method`, `op`, `status`, `path`, `min_ms`. Displays in-flight gauges and newest-first ring buffers (`512` recent, `256` errors, `256` slow >= `MEGAREST_UI_SLOW_REQUEST_MS`), strictly omitting query strings, `Authorization`, and `Cookie` headers. The HTML table includes a `Bytes` column (`bytes_summary()`) and displays `body_read` / `storage` phase sub-timings below `duration_ms` when available; `?format=json` emits optional `body_read_ms`, `body_read_us`, `storage_ms`, and `storage_us` fields (`skip_serializing_if = "Option::is_none"`) alongside `duration_ms` / `duration_us`.
 - `GET/HEAD /requests/events` — Live SSE stream (`requests_body.html`).
 
 #### Tab 5 — Tools (`/tools`)
@@ -314,6 +314,7 @@ All byte sizes accept `B`, `K`/`KB`, `Ki`/`KiB`, `M`/`MB`, `Mi`/`MiB`, `G`/`GB`,
 | `MEGAREST_PACK_TARGET_SIZE` | `1GiB` | Default target `.mrpk` segment size before sealing (valid `1MiB..=1TiB`; `16GiB` supported natively via `u64` offsets/lengths; overridable per group or `[default]` in `config.toml`). |
 | `MEGAREST_DURABILITY` | `group_commit` | Local write durability: `group_commit` (coalesced `fdatasync` before `200 OK`) or `relaxed` (page cache, sync on seal/timer). |
 | `MEGAREST_GROUP_COMMIT_WINDOW` | `5ms` | Max wait window to coalesce concurrent local writes before `fdatasync` (`0ms` = flush immediately when uncontended). |
+| `MEGAREST_WRITE_LANES` | `4` | Concurrent Stage A pack write lanes per open local repository (valid `1..=16`; coalescing prefers batching small writes on one lane before spilling). |
 | `MEGAREST_STAGE_MEM_LIMIT` | `32MiB` | Uploads `<=` this limit stage in RAM with SHA-256 check; larger uploads stream to `tmp/` before appending to `.mrpk`. |
 | `MEGAREST_MAX_UPLOAD_SIZE` | `16GiB` | Hard upper limit on single HTTP upload body size (`413` on exceed). |
 | `MEGAREST_PUNCH_HOLE` | `false` | Opt-in Linux `fallocate(FALLOC_FL_PUNCH_HOLE \| FALLOC_FL_KEEP_SIZE)` on deleted needles meeting `MEGAREST_PUNCH_HOLE_MIN_BYTES`. |
