@@ -180,6 +180,21 @@ impl FdCache {
         }
     }
 
+    #[inline]
+    pub fn get_cached(&self, path: &Path) -> Option<Arc<File>> {
+        let shard = self.shard_for(path)?;
+        let state = shard.state.read();
+        let &idx = state.index.get(path)?;
+        let slot = state.slots[idx]
+            .as_ref()
+            .expect("index points to live FD slot");
+        if !slot.referenced.load(Ordering::Relaxed) {
+            slot.referenced.store(true, Ordering::Relaxed);
+        }
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        Some(Arc::clone(&slot.file))
+    }
+
     fn get_or_epoch(&self, path: &Path) -> Result<Arc<File>, u64> {
         let Some(shard) = self.shard_for(path) else {
             return Err(0);
@@ -413,6 +428,163 @@ pub fn pread_exact(file: &File, offset: u64, target: usize) -> io::Result<Bytes>
     Ok(Bytes::from(buf))
 }
 
+/// Writes `buf` completely starting at `offset` via `pwrite` (`FileExt::write_at`) without
+/// modifying `file`'s seek cursor.
+pub fn pwrite_all_at(file: &File, offset: u64, mut buf: &[u8]) -> io::Result<()> {
+    let mut cur = offset;
+    while !buf.is_empty() {
+        match file.write_at(buf, cur) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "write_at wrote 0 bytes",
+                ));
+            }
+            Ok(n) => {
+                cur = cur
+                    .checked_add(n as u64)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pwrite offset overflow"))?;
+                buf = &buf[n..];
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Copies `len` bytes from `src` starting at offset `0` to `dst` starting at `dst_offset`
+/// without mutating either file's seek cursor. Uses Linux `copy_file_range` when supported and
+/// falls back seamlessly to `pread_exact_into` + `pwrite_all_at`.
+pub fn copy_file_range_to_offset(
+    src: &File,
+    dst: &File,
+    dst_offset: u64,
+    len: u64,
+    scratch: &mut [u8],
+) -> io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let mut src_pos: u64 = 0;
+    let mut dst_pos: u64 = dst_offset;
+    let mut rem = len;
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut src_off: libc::loff_t = 0;
+        let mut dst_off = libc::loff_t::try_from(dst_offset)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "dst offset overflow"))?;
+        let mut fallback = false;
+        while rem > 0 {
+            let chunk = usize::try_from(rem).unwrap_or(usize::MAX);
+            // SAFETY: `src` and `dst` are valid open file descriptors and `src_off`/`dst_off` are valid mutable offsets.
+            let rc = unsafe {
+                libc::copy_file_range(
+                    src.as_raw_fd(),
+                    &mut src_off,
+                    dst.as_raw_fd(),
+                    &mut dst_off,
+                    chunk,
+                    0,
+                )
+            };
+            if rc > 0 {
+                let n = rc as u64;
+                rem = rem.saturating_sub(n);
+                src_pos = u64::try_from(src_off)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "src offset negative"))?;
+                dst_pos = u64::try_from(dst_off)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "dst offset negative"))?;
+                continue;
+            }
+            if rc == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF during copy_file_range",
+                ));
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if matches!(
+                err.raw_os_error(),
+                Some(
+                    libc::EXDEV
+                        | libc::ENOSYS
+                        | libc::EINVAL
+                        | libc::EOPNOTSUPP
+                        | libc::EBADF
+                        | libc::EPERM
+                )
+            ) {
+                fallback = true;
+                break;
+            }
+            return Err(err);
+        }
+        if !fallback {
+            return Ok(());
+        }
+    }
+
+    let mut owned_scratch;
+    let buf: &mut [u8] = if scratch.is_empty() {
+        owned_scratch = vec![0u8; 64 * 1024];
+        &mut owned_scratch
+    } else {
+        scratch
+    };
+    while rem > 0 {
+        let chunk = rem.min(buf.len() as u64) as usize;
+        pread_exact_into(src, src_pos, &mut buf[..chunk])?;
+        pwrite_all_at(dst, dst_pos, &buf[..chunk])?;
+        src_pos = src_pos
+            .checked_add(chunk as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "src offset overflow"))?;
+        dst_pos = dst_pos
+            .checked_add(chunk as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "dst offset overflow"))?;
+        rem -= chunk as u64;
+    }
+    Ok(())
+}
+
+/// Hints the kernel to drop 4 KiB-aligned interior page cache pages in `[offset, offset + len)`
+/// via `POSIX_FADV_DONTNEED`, leaving partial boundary pages shared with adjacent needles intact.
+pub fn advise_dontneed_range(file: &File, offset: u64, len: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        const PAGE: u64 = 4096;
+        if len < PAGE {
+            return;
+        }
+        let Some(aligned_start) = offset.checked_add(PAGE - 1).map(|v| v & !(PAGE - 1)) else {
+            return;
+        };
+        let Some(end_raw) = offset.checked_add(len) else {
+            return;
+        };
+        let aligned_end = end_raw & !(PAGE - 1);
+        if aligned_end <= aligned_start {
+            return;
+        }
+        let Ok(off) = libc::off_t::try_from(aligned_start) else {
+            return;
+        };
+        let Ok(advice_len) = libc::off_t::try_from(aligned_end - aligned_start) else {
+            return;
+        };
+        // SAFETY: `file` is a valid open descriptor and `off`/`advice_len` are valid `off_t` values.
+        let _ = unsafe { libc::posix_fadvise(file.as_raw_fd(), off, advice_len, libc::POSIX_FADV_DONTNEED) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, offset, len);
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DiskStats {
     pub total_bytes: u64,
@@ -578,6 +750,14 @@ mod tests {
         let last = paths.last().unwrap();
         let _ = cache.open_or_get(last).unwrap();
         assert_eq!(cache.stats().hits, 1);
+        let cached = cache.get_cached(last).unwrap();
+        assert_eq!(pread_exact(&cached, 0, 9).unwrap().len(), 9);
+        assert_eq!(cache.stats().hits, 2);
+        // `get_cached` miss must not bump `misses`.
+        let missing_path = dir.path().join("does-not-exist.mrpk");
+        let misses_before = cache.stats().misses;
+        assert!(cache.get_cached(&missing_path).is_none());
+        assert_eq!(cache.stats().misses, misses_before);
 
         // Epoch invalidation rejects stale concurrent insert
         let p0 = &paths[0];
@@ -657,5 +837,44 @@ mod tests {
         )
         .unwrap();
         assert!(trail_bytes.iter().all(|&b| b == 0x44));
+    }
+
+    #[test]
+    fn pwrite_copy_file_range_and_dontneed_work_at_unaligned_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("src.bin");
+        let dst_path = dir.path().join("dst.bin");
+
+        let mut payload = vec![0u8; 200 * 1024 + 313];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = ((i * 31 + 7) & 0xff) as u8;
+        }
+        fs::write(&src_path, &payload).unwrap();
+
+        let src_f = OpenOptions::new().read(true).open(&src_path).unwrap();
+        let mut dst_f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&dst_path)
+            .unwrap();
+        dst_f.write_all(&vec![0xAAu8; 777]).unwrap();
+
+        let dst_offset = 777u64;
+        let mut scratch = vec![0u8; 16 * 1024];
+        copy_file_range_to_offset(&src_f, &dst_f, dst_offset, payload.len() as u64, &mut scratch)
+            .unwrap();
+
+        let prefix_marker = b"NEEDLEHDR";
+        pwrite_all_at(&dst_f, 123, prefix_marker).unwrap();
+        dst_f.sync_data().unwrap();
+
+        advise_dontneed_range(&dst_f, dst_offset, payload.len() as u64);
+
+        let copied = pread_exact(&dst_f, dst_offset, payload.len()).unwrap();
+        assert_eq!(copied.as_ref(), payload.as_slice());
+        let hdr_got = pread_exact(&dst_f, 123, prefix_marker.len()).unwrap();
+        assert_eq!(hdr_got.as_ref(), prefix_marker);
     }
 }

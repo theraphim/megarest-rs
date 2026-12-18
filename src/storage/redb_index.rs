@@ -344,13 +344,21 @@ impl RedbIndex {
 
         match Self::try_fast_open_and_catch_up(repo_dir) {
             Ok(Some(res)) => Ok(res),
-            Ok(None) => Self::full_rebuild_new(repo_dir, true),
+            Ok(None) => {
+                let had_existing_state = repo_dir.join("index.redb").exists()
+                    || !list_disk_packs(&packs_dir).unwrap_or_default().is_empty();
+                if had_existing_state {
+                    crate::telemetry::record_reindex("auto");
+                }
+                Self::full_rebuild_new(repo_dir, true)
+            }
             Err(err) => {
                 tracing::warn!(
                     repo = %repo_dir.display(),
                     error = %err,
                     "index.redb fast open/catch-up failed; rebuilding disposable index from pack files"
                 );
+                crate::telemetry::record_reindex("auto");
                 Self::full_rebuild_new(repo_dir, true)
             }
         }
@@ -421,10 +429,21 @@ impl RedbIndex {
         }
 
         // Compare on-disk pack files with PACKS_TABLE.
-        let disk_packs = list_disk_packs(&repo_dir.join("packs"))?;
-        for &vid in packs_map.keys() {
-            if !disk_packs.contains_key(&vid) {
+        let packs_dir = repo_dir.join("packs");
+        let disk_packs = list_disk_packs(&packs_dir)?;
+        for (&vid, prec) in &packs_map {
+            let Some(&disk_len) = disk_packs.get(&vid) else {
                 return Ok(None);
+            };
+            if prec.sealed {
+                if prec.apparent_bytes > 0 && disk_len != prec.apparent_bytes {
+                    return Ok(None);
+                }
+            } else {
+                let exp = expected_unsealed_offset(vid, prec, &watermark);
+                if disk_len < exp {
+                    return Ok(None);
+                }
             }
         }
         if watermark.active_vol_id != 0 {
@@ -434,25 +453,39 @@ impl RedbIndex {
             if active_len < watermark.active_vol_offset {
                 return Ok(None);
             }
-        }
-        for (&vid, _) in &disk_packs {
-            if vid < watermark.active_vol_id && !packs_map.contains_key(&vid) {
+            if packs_map
+                .get(&watermark.active_vol_id)
+                .is_some_and(|p| p.sealed)
+                && active_len != watermark.active_vol_offset
+            {
                 return Ok(None);
             }
-            if !packs_map.contains_key(&vid) && watermark.active_vol_id == 0 {
-                // OK: new pack(s) created after a clean sealed/empty state
-            }
         }
 
-        // Fast return when nothing appended to packs or deletes.log beyond watermark.
-        let has_new_packs = disk_packs.keys().any(|&v| v > watermark.active_vol_id);
-        let active_grew = watermark.active_vol_id != 0
-            && disk_packs
-                .get(&watermark.active_vol_id)
-                .is_some_and(|&len| len > watermark.active_vol_offset);
+        // Fast return when nothing appended to packs or deletes.log beyond watermark and at most one unsealed pack exists.
+        let has_new_packs = disk_packs
+            .keys()
+            .any(|&v| v > 0 && !packs_map.contains_key(&v));
+        let unsealed_in_map: Vec<u64> = packs_map
+            .iter()
+            .filter_map(|(&vid, prec)| (!prec.sealed).then_some(vid))
+            .collect();
+        let any_unsealed_grew = unsealed_in_map.iter().any(|&vid| {
+            let prec = &packs_map[&vid];
+            let exp = expected_unsealed_offset(vid, prec, &watermark);
+            disk_packs.get(&vid).is_some_and(|&len| len > exp)
+        });
+        let multiple_unsealed = unsealed_in_map.len() > 1;
+        let watermark_missing_active =
+            watermark.active_vol_id == 0 && !unsealed_in_map.is_empty();
         let deletes_grew = del_len > watermark.deletes_log_offset;
 
-        if !has_new_packs && !active_grew && !deletes_grew {
+        if !has_new_packs
+            && !any_unsealed_grew
+            && !deletes_grew
+            && !multiple_unsealed
+            && !watermark_missing_active
+        {
             let max_vol_id = disk_packs.keys().next_back().copied().unwrap_or(0);
             return Ok(Some(OpenIndexResult {
                 index: Self {
@@ -492,48 +525,39 @@ impl RedbIndex {
         }
 
         let mut caught_up_needles = 0u64;
+        let mut still_unsealed: Vec<(u64, u64)> = Vec::new();
         let mut wtx = db.begin_write().map_err(db_err)?;
         {
             let mut blobs_tbl = wtx.open_table(BLOBS_TABLE).map_err(db_err)?;
             let mut packs_tbl = wtx.open_table(PACKS_TABLE).map_err(db_err)?;
             let mut seq_tbl = wtx.open_table(SEQ_INDEX_TABLE).map_err(db_err)?;
 
-            let tail_vols: Vec<u64> = disk_packs
+            let vols_to_catch_up: Vec<u64> = disk_packs
                 .keys()
                 .copied()
-                .filter(|&v| v >= watermark.active_vol_id && v > 0)
+                .filter(|&v| {
+                    v > 0
+                        && (!packs_map.contains_key(&v)
+                            || packs_map.get(&v).is_some_and(|p| !p.sealed))
+                })
                 .collect();
 
-            for vid in tail_vols {
-                let pack_path = repo_dir.join("packs").join(pack_filename(vid));
+            for vid in vols_to_catch_up {
+                let pack_path = packs_dir.join(pack_filename(vid));
                 let mut pf = OpenOptions::new().read(true).write(true).open(&pack_path)?;
                 let mut file_len = pf.metadata()?.len();
-                let was_active_tail =
-                    vid == watermark.active_vol_id && packs_map.get(&vid).is_some_and(|p| !p.sealed);
+                let was_unsealed_in_map = packs_map.get(&vid).is_some_and(|p| !p.sealed);
 
-                if !was_active_tail && packs_map.contains_key(&vid) {
-                    // Already-sealed pack with vol_id == active_vol_id should not grow.
-                    if file_len != watermark.active_vol_offset && vid == watermark.active_vol_id {
-                        return Ok(None);
+                let start_off = if was_unsealed_in_map {
+                    let exp = expected_unsealed_offset(vid, &packs_map[&vid], &watermark);
+                    if exp < PACK_FILE_HEADER_LEN as u64 {
+                        validate_pack_header_file(&mut pf, file_len, vid)?;
+                        PACK_FILE_HEADER_LEN as u64
+                    } else {
+                        exp
                     }
-                    continue;
-                }
-
-                let start_off = if was_active_tail {
-                    watermark.active_vol_offset
                 } else {
-                    if file_len < PACK_FILE_HEADER_LEN as u64 {
-                        return Err(StorageError::Db(format!(
-                            "pack {vid} smaller than 16B header"
-                        )));
-                    }
-                    let mut fhdr = [0u8; PACK_FILE_HEADER_LEN];
-                    pf.seek(SeekFrom::Start(0))?;
-                    pf.read_exact(&mut fhdr)?;
-                    let hdr = PackFileHeader::decode(&fhdr)?;
-                    if hdr.vol_id != vid {
-                        return Err(StorageError::Db("pack vol_id mismatch".to_string()));
-                    }
+                    validate_pack_header_file(&mut pf, file_len, vid)?;
                     PACK_FILE_HEADER_LEN as u64
                 };
 
@@ -545,7 +569,7 @@ impl RedbIndex {
                 let mut discovered: Vec<(u64, ObjectKind, u8, u64, u64, [u8; 32])> = Vec::new();
                 let mut is_now_sealed = false;
 
-                if !was_active_tail
+                if !was_unsealed_in_map
                     && let Ok(_footer) =
                         stream_sealed_pack_toc(&mut pf, file_len, Some(vid), |entry| {
                             discovered.push((
@@ -586,8 +610,7 @@ impl RedbIndex {
                         file_len = scan.valid_end_offset;
                     }
                     if !is_now_sealed {
-                        new_watermark.active_vol_id = vid;
-                        new_watermark.active_vol_offset = file_len;
+                        still_unsealed.push((vid, file_len));
                     }
                 }
 
@@ -595,10 +618,6 @@ impl RedbIndex {
                     prec.sealed = true;
                     if prec.sealed_unix == 0 {
                         prec.sealed_unix = unix_now_secs();
-                    }
-                    if new_watermark.active_vol_id == vid {
-                        new_watermark.active_vol_id = 0;
-                        new_watermark.active_vol_offset = 0;
                     }
                 }
 
@@ -736,6 +755,49 @@ impl RedbIndex {
                 }
             }
 
+            // Enforce single-active-pack invariant: seal all non-final unsealed packs.
+            if still_unsealed.len() > 1 {
+                for &(vid, data_end) in &still_unsealed[..still_unsealed.len() - 1] {
+                    let pack_path = packs_dir.join(pack_filename(vid));
+                    let mut pf = OpenOptions::new().read(true).write(true).open(&pack_path)?;
+                    let mut entries = Vec::new();
+                    scan_pack_needles(&mut pf, PACK_FILE_HEADER_LEN as u64, data_end, |off, nh| {
+                        entries.push(TocEntry {
+                            needle_offset: off,
+                            payload_len: nh.payload_len,
+                            seq: nh.seq,
+                            kind: nh.kind,
+                            id_len: nh.id_len,
+                            sha256: nh.sha256,
+                        });
+                    })?;
+                    pf.seek(SeekFrom::Start(data_end))?;
+                    write_pack_toc_and_footer(&pf, data_end, entries)?;
+                    pf.sync_data()?;
+                    let meta = pf.metadata()?;
+                    if let Some(prec) = packs_map.get_mut(&vid) {
+                        prec.sealed = true;
+                        if prec.sealed_unix == 0 {
+                            prec.sealed_unix = unix_now_secs();
+                        }
+                        prec.apparent_bytes = meta.len();
+                        prec.allocated_bytes = file_allocated_bytes(&meta);
+                        prec.punched_bytes = prec.punched_bytes.max(
+                            prec.dead_bytes
+                                .min(prec.apparent_bytes.saturating_sub(prec.allocated_bytes)),
+                        );
+                    }
+                }
+                sync_dir(&packs_dir)?;
+            }
+            if let Some(&(active_vid, active_off)) = still_unsealed.last() {
+                new_watermark.active_vol_id = active_vid;
+                new_watermark.active_vol_offset = active_off;
+            } else {
+                new_watermark.active_vol_id = 0;
+                new_watermark.active_vol_offset = 0;
+            }
+
             recompute_stats_from_packs(&mut stats, &packs_map);
 
             for (&vid, prec) in &packs_map {
@@ -849,6 +911,12 @@ impl RedbIndex {
         }
     }
 
+    /// Drops the underlying `redb::Database` handle without performing an extra durable write
+    /// transaction (for callers that already flushed or only opened read-only stats).
+    pub fn close_without_flush(&self) {
+        let _ = self.db.write().take();
+    }
+
     pub fn with_read_db<T>(&self, f: impl FnOnce(&Database) -> Result<T, StorageError>) -> Result<T, StorageError> {
         let guard = self.db.read();
         let db = guard
@@ -863,6 +931,44 @@ impl RedbIndex {
             .as_ref()
             .ok_or_else(|| StorageError::Db("index database is closed".to_string()))?;
         f(db)
+    }
+
+    pub(crate) fn lookup_batch_state(
+        &self,
+        blob_keys: &[Vec<u8>],
+        lock_ids: &[[u8; 32]],
+    ) -> Result<(HashMap<Vec<u8>, BlobLocation>, HashMap<[u8; 32], u64>), StorageError> {
+        if blob_keys.is_empty() && lock_ids.is_empty() {
+            return Ok((HashMap::new(), HashMap::new()));
+        }
+        self.with_read_db(|db| {
+            let rtx = db.begin_read().map_err(db_err)?;
+            let mut blobs_out = HashMap::with_capacity(blob_keys.len());
+            if !blob_keys.is_empty() {
+                let blobs_tbl = rtx.open_table(BLOBS_TABLE).map_err(db_err)?;
+                for key in blob_keys {
+                    if blobs_out.contains_key(key) {
+                        continue;
+                    }
+                    if let Some(val) = blobs_tbl.get(key.as_slice()).map_err(db_err)? {
+                        blobs_out.insert(key.clone(), BlobLocation::decode(val.value())?);
+                    }
+                }
+            }
+            let mut locks_out = HashMap::with_capacity(lock_ids.len());
+            if !lock_ids.is_empty() {
+                let locks_tbl = rtx.open_table(LOCKS_TABLE).map_err(db_err)?;
+                for id in lock_ids {
+                    if locks_out.contains_key(id) {
+                        continue;
+                    }
+                    if let Some(val) = locks_tbl.get(id.as_slice()).map_err(db_err)? {
+                        locks_out.insert(*id, val.value().len() as u64);
+                    }
+                }
+            }
+            Ok((blobs_out, locks_out))
+        })
     }
 
     pub fn get_blob(&self, id: &ObjectId) -> Result<Option<BlobLocation>, StorageError> {
@@ -1323,6 +1429,31 @@ impl RedbIndex {
     }
 }
 
+#[inline]
+fn expected_unsealed_offset(vid: u64, prec: &PackRecord, watermark: &Watermark) -> u64 {
+    if vid == watermark.active_vol_id {
+        watermark.active_vol_offset.max(prec.apparent_bytes)
+    } else {
+        prec.apparent_bytes.max(PACK_FILE_HEADER_LEN as u64)
+    }
+}
+
+fn validate_pack_header_file(pf: &mut File, file_len: u64, vid: u64) -> Result<(), StorageError> {
+    if file_len < PACK_FILE_HEADER_LEN as u64 {
+        return Err(StorageError::Db(format!(
+            "pack {vid} smaller than 16B header"
+        )));
+    }
+    let mut fhdr = [0u8; PACK_FILE_HEADER_LEN];
+    pf.seek(SeekFrom::Start(0))?;
+    pf.read_exact(&mut fhdr)?;
+    let hdr = PackFileHeader::decode(&fhdr)?;
+    if hdr.vol_id != vid {
+        return Err(StorageError::Db("pack vol_id mismatch".to_string()));
+    }
+    Ok(())
+}
+
 pub fn cleanup_tmp_dir(tmp_dir: &Path) -> Result<(), StorageError> {
     if !tmp_dir.exists() {
         return Ok(());
@@ -1723,4 +1854,176 @@ fn compute_max_local_seq_in_txn(
         }
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hash::sha256_bytes;
+    use crate::storage::pack_format::TOC_MARKER;
+
+    fn write_test_pack_with_needles(
+        packs_dir: &Path,
+        vid: u64,
+        needles: &[(u64, ObjectKind, &[u8])],
+        torn_tail: &[u8],
+    ) -> Vec<(u64, [u8; 32], u64)> {
+        let pack_path = packs_dir.join(pack_filename(vid));
+        let mut f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&pack_path)
+            .unwrap();
+        f.write_all(&PackFileHeader { vol_id: vid }.encode()).unwrap();
+        let mut off = PACK_FILE_HEADER_LEN as u64;
+        let mut written = Vec::new();
+        for &(seq, kind, payload) in needles {
+            let digest = sha256_bytes(payload);
+            let nh = NeedleHeader::new(kind, seq, payload.len() as u64, digest).unwrap();
+            f.write_all(&nh.encode().unwrap()).unwrap();
+            f.write_all(payload).unwrap();
+            written.push((off, digest, payload.len() as u64));
+            off += NEEDLE_HEADER_LEN as u64 + payload.len() as u64;
+        }
+        if !torn_tail.is_empty() {
+            f.write_all(torn_tail).unwrap();
+        }
+        f.sync_data().unwrap();
+        written
+    }
+
+    #[test]
+    fn fast_catchup_handles_multiple_unsealed_packs_and_torn_tails() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path();
+        let packs_dir = repo_dir.join("packs");
+        fs::create_dir_all(&packs_dir).unwrap();
+        fs::create_dir_all(repo_dir.join("tmp")).unwrap();
+
+        // Create initial pack 1 with one blob and build initial index.redb.
+        let p1_a = b"pack1-initial-blob";
+        let _ = write_test_pack_with_needles(&packs_dir, 1, &[(1, ObjectKind::Data, p1_a)], &[]);
+        let open1 = RedbIndex::open_or_rebuild(repo_dir).unwrap();
+        assert!(open1.rebuilt);
+        let p1_len_before = fs::metadata(packs_dir.join(pack_filename(1))).unwrap().len();
+
+        // Record a second unsealed pack (vol 2) in PACKS_TABLE (simulating multi-lane checkpoint)
+        // while keeping watermark.active_vol_id = 2.
+        let p2_a = b"pack2-initial-blob";
+        let _ = write_test_pack_with_needles(&packs_dir, 2, &[(2, ObjectKind::Data, p2_a)], &[]);
+        let p2_meta = fs::metadata(packs_dir.join(pack_filename(2))).unwrap();
+        let p2_prec = PackRecord {
+            sealed: false,
+            live_blobs: 1,
+            total_blobs: 1,
+            live_bytes: p2_a.len() as u64,
+            apparent_bytes: p2_meta.len(),
+            allocated_bytes: file_allocated_bytes(&p2_meta),
+            created_unix: unix_now_secs(),
+            ..Default::default()
+        };
+        let mut p2_loc_key = vec![ObjectKind::Data as u8];
+        let d2a = sha256_bytes(p2_a);
+        p2_loc_key.extend_from_slice(&d2a);
+        let p2_loc = BlobLocation {
+            vol_id: 2,
+            needle_offset: PACK_FILE_HEADER_LEN as u64,
+            payload_len: p2_a.len() as u64,
+            seq: 2,
+        };
+        let mut wm2 = open1.watermark;
+        wm2.active_vol_id = 2;
+        wm2.active_vol_offset = p2_meta.len();
+        wm2.next_seq = 3;
+        open1
+            .index
+            .write_txn(true, |blobs_tbl, packs_tbl, _, meta_tbl, seq_tbl| {
+                blobs_tbl
+                    .insert(p2_loc_key.as_slice(), p2_loc.encode().as_slice())
+                    .unwrap();
+                seq_tbl
+                    .insert(
+                        2,
+                        encode_seq_value(WriteOrigin::Local, ObjectKind::Data, Some(d2a)).as_slice(),
+                    )
+                    .unwrap();
+                packs_tbl.insert(2, p2_prec.encode().as_slice()).unwrap();
+                meta_tbl
+                    .insert(META_WATERMARK, wm2.encode().as_slice())
+                    .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        open1.index.close_without_flush();
+
+        // Simulate abrupt crash after appending:
+        // - pack 1 got another needle + torn tail
+        // - pack 2 got another needle + partial TOC marker torn tail
+        // - brand-new pack 3 appeared on disk with a committed needle + torn tail
+        let p1_b = b"pack1-appended-after-ckpt";
+        {
+            let mut f1 = OpenOptions::new()
+                .append(true)
+                .open(packs_dir.join(pack_filename(1)))
+                .unwrap();
+            let d = sha256_bytes(p1_b);
+            let nh = NeedleHeader::new(ObjectKind::Data, 3, p1_b.len() as u64, d).unwrap();
+            f1.write_all(&nh.encode().unwrap()).unwrap();
+            f1.write_all(p1_b).unwrap();
+            f1.write_all(&[0xDEu8; 19]).unwrap();
+            f1.sync_data().unwrap();
+        }
+        let p2_b = b"pack2-appended-after-ckpt";
+        {
+            let mut f2 = OpenOptions::new()
+                .append(true)
+                .open(packs_dir.join(pack_filename(2)))
+                .unwrap();
+            let d = sha256_bytes(p2_b);
+            let nh = NeedleHeader::new(ObjectKind::Data, 4, p2_b.len() as u64, d).unwrap();
+            f2.write_all(&nh.encode().unwrap()).unwrap();
+            f2.write_all(p2_b).unwrap();
+            f2.write_all(&TOC_MARKER).unwrap();
+            f2.write_all(&[0xAAu8; 12]).unwrap();
+            f2.sync_data().unwrap();
+        }
+        let p3_a = b"pack3-brand-new-lane";
+        let _ = write_test_pack_with_needles(
+            &packs_dir,
+            3,
+            &[(5, ObjectKind::Data, p3_a)],
+            &[0xBBu8; 25],
+        );
+
+        let reopened = RedbIndex::open_or_rebuild(repo_dir).unwrap();
+        assert!(!reopened.rebuilt, "should use incremental catch-up, not full rebuild");
+        assert_eq!(reopened.caught_up_needles, 3);
+        assert_eq!(reopened.watermark.active_vol_id, 3);
+        assert_eq!(reopened.watermark.next_seq, 6);
+
+        // Packs 1 and 2 must be sealed on disk and in PACKS_TABLE; pack 3 remains the single active pack.
+        let packs = reopened.index.list_packs().unwrap();
+        assert_eq!(packs.len(), 3);
+        assert!(packs[0].sealed);
+        assert!(packs[1].sealed);
+        assert!(!packs[2].sealed);
+        assert!(reopened.index.get_pack(1).unwrap().unwrap().apparent_bytes > p1_len_before);
+
+        // All 5 blobs must be indexed cleanly.
+        for payload in [p1_a.as_slice(), p1_b.as_slice(), p2_a.as_slice(), p2_b.as_slice(), p3_a.as_slice()] {
+            let id = ObjectId::with_digest(ObjectKind::Data, sha256_bytes(payload)).unwrap();
+            assert!(reopened.index.get_blob(&id).unwrap().is_some());
+        }
+
+        // Batch lookup helper sanity check.
+        let k1 = ObjectId::with_digest(ObjectKind::Data, sha256_bytes(p1_b)).unwrap().to_db_key();
+        let k3 = ObjectId::with_digest(ObjectKind::Data, sha256_bytes(p3_a)).unwrap().to_db_key();
+        let (found_blobs, found_locks) = reopened.index.lookup_batch_state(&[k1.clone(), k3.clone()], &[]).unwrap();
+        assert_eq!(found_blobs.len(), 2);
+        assert!(found_locks.is_empty());
+
+        reopened.index.close_without_flush();
+    }
 }
