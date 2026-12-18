@@ -642,14 +642,14 @@ impl RedbIndex {
                     if let Some(prev) = existing {
                         if seq >= prev.seq {
                             // Displace previous needle (e.g. overwritten Config)
-                            if let Some(prev_pack) = packs_map.get_mut(&prev.vol_id) {
-                                prev_pack.live_blobs = prev_pack.live_blobs.saturating_sub(1);
-                                prev_pack.live_bytes = prev_pack.live_bytes.saturating_sub(prev.payload_len);
-                                prev_pack.dead_bytes += prev.payload_len;
-                            } else if prev.vol_id == vid {
+                            if prev.vol_id == vid {
                                 prec.live_blobs = prec.live_blobs.saturating_sub(1);
                                 prec.live_bytes = prec.live_bytes.saturating_sub(prev.payload_len);
                                 prec.dead_bytes += prev.payload_len;
+                            } else if let Some(prev_pack) = packs_map.get_mut(&prev.vol_id) {
+                                prev_pack.live_blobs = prev_pack.live_blobs.saturating_sub(1);
+                                prev_pack.live_bytes = prev_pack.live_bytes.saturating_sub(prev.payload_len);
+                                prev_pack.dead_bytes += prev.payload_len;
                             }
                             let loc = BlobLocation {
                                 vol_id: vid,

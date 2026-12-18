@@ -469,6 +469,7 @@ struct LaneSchedulerState {
     lanes: Vec<Arc<parking_lot::Mutex<WriteLaneState>>>,
     idle_lanes: Vec<usize>,
     active_drivers: usize,
+    coalescing_drivers: usize,
     pending: VecDeque<PendingPut>,
     draining_for_barrier: bool,
     barrier_notify: Arc<Notify>,
@@ -499,6 +500,17 @@ impl Drop for LaneDriverGuard {
             Arc::clone(&st.barrier_notify)
         };
         barrier_notify.notify_waiters();
+    }
+}
+
+struct CoalesceGuard {
+    scheduler: Arc<parking_lot::Mutex<LaneSchedulerState>>,
+}
+
+impl Drop for CoalesceGuard {
+    fn drop(&mut self) {
+        let mut st = self.scheduler.lock();
+        st.coalescing_drivers = st.coalescing_drivers.saturating_sub(1);
     }
 }
 
@@ -718,6 +730,7 @@ impl LocalRepo {
             lanes,
             idle_lanes,
             active_drivers: 0,
+            coalescing_drivers: 0,
             pending: VecDeque::new(),
             draining_for_barrier: false,
             barrier_notify: Arc::new(Notify::new()),
@@ -805,7 +818,7 @@ impl LocalRepo {
                 reply: tx,
             });
             let mut spawn_lane = None;
-            if !st.draining_for_barrier {
+            if !st.draining_for_barrier && st.coalescing_drivers == 0 {
                 let max_lanes = self.cfg.write_lanes.max(1);
                 if let Some(idx) = st.idle_lanes.pop() {
                     st.active_drivers += 1;
@@ -2544,18 +2557,24 @@ impl LaneDriverCtx {
 
         loop {
             let should_coalesce = {
-                let st = self.scheduler.lock();
-                !st.draining_for_barrier
+                let mut st = self.scheduler.lock();
+                let total_bytes: u64 = st.pending.iter().map(|p| p.payload.len()).sum();
+                let coalesce = !st.draining_for_barrier
                     && self.cfg.durability == DurabilityMode::GroupCommit
                     && !self.cfg.group_commit_window.is_zero()
-                    && st.pending.len() == 1
-                    && st
-                        .pending
-                        .front()
-                        .is_some_and(|p| p.payload.len() < IO_BUF_BYTES as u64)
+                    && !st.pending.is_empty()
+                    && st.pending.len() < MAX_BATCH_COMMANDS
+                    && total_bytes < IO_BUF_BYTES as u64;
+                if coalesce {
+                    st.coalescing_drivers += 1;
+                }
+                coalesce
             };
 
             if should_coalesce {
+                let _cg = CoalesceGuard {
+                    scheduler: Arc::clone(&self.scheduler),
+                };
                 let deadline = tokio::time::Instant::now() + self.cfg.group_commit_window;
                 loop {
                     let (done, notify) = {
