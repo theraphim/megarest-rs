@@ -51,7 +51,7 @@ struct MultiRepoState {
 
 struct OpenSlotGuard {
     key: ObjectRepo,
-    inner: Arc<Mutex<MultiRepoState>>,
+    inner: Arc<RwLock<MultiRepoState>>,
     notify: Arc<Notify>,
     armed: bool,
 }
@@ -65,9 +65,7 @@ impl OpenSlotGuard {
 impl Drop for OpenSlotGuard {
     fn drop(&mut self) {
         if self.armed {
-            if let Ok(mut st) = self.inner.try_lock() {
-                st.pending_open.remove(&self.key);
-            }
+            self.inner.write().pending_open.remove(&self.key);
             self.notify.notify_waiters();
         }
     }
@@ -75,12 +73,10 @@ impl Drop for OpenSlotGuard {
 
 /// RAII handle holding an active reference on an open `LocalRepo`.
 ///
-/// Decrements `active_refs` and updates `last_used_unix` + cached `RepoStats` on drop so
-/// `ref_count` leaks on `?` early returns are structurally impossible.
+/// Decrements `active_refs` and updates `last_used_unix` on drop so `ref_count` leaks on `?`
+/// early returns are structurally impossible.
 pub struct RepoGuard {
-    key: ObjectRepo,
     entry: Arc<RepoEntry>,
-    stats_map: Arc<RwLock<BTreeMap<ObjectRepo, RepoStats>>>,
 }
 
 impl Deref for RepoGuard {
@@ -96,8 +92,6 @@ impl Drop for RepoGuard {
         self.entry
             .last_used_unix
             .store(unix_now_secs(), Ordering::Release);
-        let snap = self.entry.repo.stats_snapshot();
-        self.stats_map.write().insert(self.key.clone(), snap);
         self.entry.active_refs.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -107,11 +101,12 @@ pub struct MultiRepo {
     cfg: StorageConfig,
     fd_cache: Arc<FdCache>,
     cache: Arc<S3FifoCache>,
+    read_io_sem: Arc<Semaphore>,
     bcachefs_backend: Option<Arc<dyn BcachefsBackend>>,
     cancel: CancellationToken,
     compact_sem: Arc<Semaphore>,
     stats: Arc<RwLock<BTreeMap<ObjectRepo, RepoStats>>>,
-    inner: Arc<Mutex<MultiRepoState>>,
+    inner: Arc<RwLock<MultiRepoState>>,
     bg_handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -130,17 +125,19 @@ impl MultiRepo {
         let cache = Arc::new(S3FifoCache::new(
             usize::try_from(cfg.cache_bytes).unwrap_or(usize::MAX),
         ));
+        let read_io_sem = Arc::new(Semaphore::new(64));
         let compact_sem = Arc::new(Semaphore::new(cfg.bg_compact_concurrency.max(1)));
         Self {
             base_path: base_path.into(),
             cfg,
             fd_cache,
             cache,
+            read_io_sem,
             bcachefs_backend,
             cancel,
             compact_sem,
             stats: Arc::new(RwLock::new(BTreeMap::new())),
-            inner: Arc::new(Mutex::new(MultiRepoState::default())),
+            inner: Arc::new(RwLock::new(MultiRepoState::default())),
             bg_handles: Mutex::new(Vec::new()),
         }
     }
@@ -162,29 +159,46 @@ impl MultiRepo {
     }
 
     pub fn open_count_sync(&self) -> usize {
-        self.inner
-            .try_lock()
-            .map(|st| st.repos.len())
-            .unwrap_or(0)
+        self.inner.read().repos.len()
     }
 
     pub fn list_repos_with_stats(&self) -> Vec<(ObjectRepo, RepoStats)> {
         let mut merged = self.stats.read().clone();
-        if let Ok(st) = self.inner.try_lock() {
-            for (k, entry) in &st.repos {
-                merged.insert(k.clone(), entry.repo.stats_snapshot());
-            }
+        let st = self.inner.read();
+        for (k, entry) in &st.repos {
+            merged.insert(k.clone(), entry.repo.stats_snapshot());
         }
         merged.into_iter().collect()
     }
 
     pub fn get_cached_stats(&self, key: &ObjectRepo) -> Option<RepoStats> {
-        if let Ok(st) = self.inner.try_lock()
-            && let Some(entry) = st.repos.get(key)
-        {
+        if let Some(entry) = self.inner.read().repos.get(key) {
             return Some(entry.repo.stats_snapshot());
         }
         self.stats.read().get(key).cloned()
+    }
+
+    /// Computes logical bytes used by `group` across closed and open local repositories without
+    /// cloning the server-wide repository stats map.
+    pub fn group_logical_bytes_local(&self, group: &str) -> u64 {
+        let mut by_repo: HashMap<String, u64> = HashMap::new();
+        {
+            let stats = self.stats.read();
+            for (k, s) in stats.iter() {
+                if k.group == group && !k.repo.starts_with('.') {
+                    by_repo.insert(k.repo.clone(), s.logical_bytes);
+                }
+            }
+        }
+        {
+            let st = self.inner.read();
+            for (k, entry) in &st.repos {
+                if k.group == group && !k.repo.starts_with('.') {
+                    by_repo.insert(k.repo.clone(), entry.repo.stats_snapshot().logical_bytes);
+                }
+            }
+        }
+        by_repo.values().copied().fold(0u64, u64::saturating_add)
     }
 
     pub fn update_stats(&self, key: ObjectRepo, stats: RepoStats) {
@@ -256,7 +270,7 @@ impl MultiRepo {
         validate_repo_or_group_name(&key.repo).map_err(StorageError::InvalidInput)?;
 
         {
-            let st = self.inner.lock().await;
+            let st = self.inner.read();
             if st.closed {
                 return Err(StorageError::Cancelled);
             }
@@ -330,8 +344,9 @@ impl MultiRepo {
 
         let deadline = tokio::time::Instant::now() + OPEN_WAIT_TIMEOUT;
         loop {
-            let open_notify = {
-                let mut st = self.inner.lock().await;
+            // Lock-free read fast path when repo is already open.
+            {
+                let st = self.inner.read();
                 if st.closed {
                     return Err(StorageError::Cancelled);
                 }
@@ -340,34 +355,71 @@ impl MultiRepo {
                     entry
                         .last_used_unix
                         .store(unix_now_secs(), Ordering::Release);
-                    let snap = entry.repo.stats_snapshot();
-                    self.stats.write().insert(key.clone(), snap);
                     return Ok(RepoGuard {
-                        key: key.clone(),
                         entry: Arc::clone(entry),
-                        stats_map: Arc::clone(&self.stats),
+                    });
+                }
+            }
+
+            enum OpenWait {
+                Closing(Arc<Notify>),
+                Pending(Arc<Notify>),
+                Ready(Arc<Notify>),
+            }
+
+            let action = {
+                let mut st = self.inner.write();
+                if st.closed {
+                    return Err(StorageError::Cancelled);
+                }
+                if let Some(entry) = st.repos.get(key) {
+                    entry.active_refs.fetch_add(1, Ordering::AcqRel);
+                    entry
+                        .last_used_unix
+                        .store(unix_now_secs(), Ordering::Release);
+                    return Ok(RepoGuard {
+                        entry: Arc::clone(entry),
                     });
                 }
                 if let Some(n) = st.closing.get(key) {
-                    let wait = Arc::clone(n);
-                    drop(st);
-                    tokio::time::timeout_at(deadline, wait.notified())
-                        .await
-                        .map_err(|_| StorageError::Other("timed out waiting for repo close".to_string()))?;
-                    continue;
+                    OpenWait::Closing(Arc::clone(n))
+                } else if let Some(n) = st.pending_open.get(key) {
+                    OpenWait::Pending(Arc::clone(n))
+                } else {
+                    let notify = Arc::new(Notify::new());
+                    st.pending_open.insert(key.clone(), Arc::clone(&notify));
+                    OpenWait::Ready(notify)
                 }
-                if let Some(n) = st.pending_open.get(key) {
-                    let wait = Arc::clone(n);
-                    drop(st);
-                    tokio::time::timeout_at(deadline, wait.notified())
-                        .await
-                        .map_err(|_| StorageError::Other("timed out waiting for repo open".to_string()))?;
-                    continue;
-                }
+            };
 
-                let notify = Arc::new(Notify::new());
-                st.pending_open.insert(key.clone(), Arc::clone(&notify));
-                notify
+            let open_notify = match action {
+                OpenWait::Closing(wait) => {
+                    let notified = wait.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if self.inner.read().closing.contains_key(key) {
+                        tokio::time::timeout_at(deadline, notified)
+                            .await
+                            .map_err(|_| {
+                                StorageError::Other("timed out waiting for repo close".to_string())
+                            })?;
+                    }
+                    continue;
+                }
+                OpenWait::Pending(wait) => {
+                    let notified = wait.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if self.inner.read().pending_open.contains_key(key) {
+                        tokio::time::timeout_at(deadline, notified)
+                            .await
+                            .map_err(|_| {
+                                StorageError::Other("timed out waiting for repo open".to_string())
+                            })?;
+                    }
+                    continue;
+                }
+                OpenWait::Ready(notify) => notify,
             };
 
             let slot_guard = OpenSlotGuard {
@@ -382,44 +434,56 @@ impl MultiRepo {
             let fd_cache = Arc::clone(&self.fd_cache);
             let cache = Some(Arc::clone(&self.cache));
             let rk = Some(key.clone());
+            let read_io_sem = Arc::clone(&self.read_io_sem);
 
             let opened_res = tokio::task::spawn_blocking(move || {
-                LocalRepo::open_with_cache(repo_dir, local_cfg, fd_cache, cache, rk)
+                LocalRepo::open_with_cache_and_read_sem(
+                    repo_dir,
+                    local_cfg,
+                    fd_cache,
+                    cache,
+                    rk,
+                    read_io_sem,
+                )
             })
             .await
             .map_err(|e| StorageError::Other(format!("open_repo panicked: {e}")))?;
 
-            let mut st = self.inner.lock().await;
-            st.pending_open.remove(key);
-            slot_guard.disarm();
-
             match opened_res {
                 Ok(repo) => {
-                    if st.closed {
-                        drop(st);
+                    let repo = Arc::new(repo);
+                    let snap = repo.stats_snapshot();
+                    let entry = Arc::new(RepoEntry {
+                        repo: Arc::clone(&repo),
+                        active_refs: AtomicUsize::new(1),
+                        last_used_unix: AtomicU64::new(unix_now_secs()),
+                    });
+                    let closed_during_open = {
+                        let mut st = self.inner.write();
+                        st.pending_open.remove(key);
+                        slot_guard.disarm();
+                        if st.closed {
+                            true
+                        } else {
+                            st.repos.insert(key.clone(), Arc::clone(&entry));
+                            false
+                        }
+                    };
+                    if closed_during_open {
                         open_notify.notify_waiters();
                         let _ = repo.close().await;
                         return Err(StorageError::Cancelled);
                     }
-                    let repo = Arc::new(repo);
-                    let snap = repo.stats_snapshot();
-                    let entry = Arc::new(RepoEntry {
-                        repo,
-                        active_refs: AtomicUsize::new(1),
-                        last_used_unix: AtomicU64::new(unix_now_secs()),
-                    });
-                    st.repos.insert(key.clone(), Arc::clone(&entry));
                     self.stats.write().insert(key.clone(), snap);
-                    drop(st);
                     open_notify.notify_waiters();
-                    return Ok(RepoGuard {
-                        key: key.clone(),
-                        entry,
-                        stats_map: Arc::clone(&self.stats),
-                    });
+                    return Ok(RepoGuard { entry });
                 }
                 Err(e) => {
-                    drop(st);
+                    {
+                        let mut st = self.inner.write();
+                        st.pending_open.remove(key);
+                        slot_guard.disarm();
+                    }
                     open_notify.notify_waiters();
                     return Err(e);
                 }
@@ -433,7 +497,7 @@ impl MultiRepo {
         validate_repo_or_group_name(&key.repo).map_err(StorageError::InvalidInput)?;
 
         let (entry_opt, close_notify) = {
-            let mut st = self.inner.lock().await;
+            let mut st = self.inner.write();
             if st.closed {
                 return Err(StorageError::Cancelled);
             }
@@ -462,7 +526,7 @@ impl MultiRepo {
         let res = self.perform_soft_delete(key, entry_opt).await;
 
         {
-            let mut st = self.inner.lock().await;
+            let mut st = self.inner.write();
             st.closing.remove(key);
         }
         close_notify.notify_waiters();
@@ -512,45 +576,58 @@ impl MultiRepo {
     }
 
     /// Scans local groups on disk and warms cached `RepoStats` for repositories not yet loaded.
-    pub async fn warm_local_stats(&self, local_groups: &[String]) {
-        for group in local_groups {
-            if self.cancel.is_cancelled() {
+    pub async fn warm_local_stats(&self, local_groups: &[String], cancel: CancellationToken) {
+        if cancel.is_cancelled() || self.cancel.is_cancelled() {
+            return;
+        }
+        let Ok(repos) = self.list_local_repos_in_groups(local_groups).await else {
+            return;
+        };
+        for key in repos {
+            if cancel.is_cancelled() || self.cancel.is_cancelled() {
                 return;
             }
-            let group_dir = self.base_path.join(group);
-            let Ok(entries) = fs::read_dir(&group_dir) else {
+            if self.stats.read().contains_key(&key) {
                 continue;
-            };
-            for entry in entries.flatten() {
-                if self.cancel.is_cancelled() {
-                    return;
-                }
-                let name = entry.file_name();
-                let Some(repo_name) = name.to_str() else {
-                    continue;
-                };
-                if repo_name.starts_with('.') || validate_repo_or_group_name(repo_name).is_err() {
-                    continue;
-                }
-                let repo_dir = entry.path();
-                if !repo_dir.join("packs").is_dir() {
-                    continue;
-                }
-                let key = ObjectRepo {
-                    group: group.clone(),
-                    repo: repo_name.to_string(),
-                };
-                if self.stats.read().contains_key(&key) {
-                    continue;
-                }
-                if let Ok(open_res) =
-                    tokio::task::spawn_blocking(move || RedbIndex::open_or_rebuild(&repo_dir)).await
-                    && let Ok(res) = open_res
+            }
+            let open_notify = {
+                let mut st = self.inner.write();
+                if st.closed
+                    || st.repos.contains_key(&key)
+                    || st.pending_open.contains_key(&key)
+                    || st.closing.contains_key(&key)
                 {
-                    let stats = res.stats;
-                    res.index.close();
-                    self.stats.write().insert(key, stats);
+                    continue;
                 }
+                let notify = Arc::new(Notify::new());
+                st.pending_open.insert(key.clone(), Arc::clone(&notify));
+                notify
+            };
+            let slot_guard = OpenSlotGuard {
+                key: key.clone(),
+                inner: Arc::clone(&self.inner),
+                notify: Arc::clone(&open_notify),
+                armed: true,
+            };
+            let repo_dir = self.base_path.join(&key.group).join(&key.repo);
+            let open_res = tokio::task::spawn_blocking(move || {
+                RedbIndex::open_or_rebuild(&repo_dir).map(|res| {
+                    let s = res.stats;
+                    res.index.close_without_flush();
+                    s
+                })
+            })
+            .await;
+
+            {
+                let mut st = self.inner.write();
+                st.pending_open.remove(&key);
+                slot_guard.disarm();
+            }
+            open_notify.notify_waiters();
+
+            if let Ok(Ok(stats)) = open_res {
+                self.stats.write().insert(key, stats);
             }
         }
     }
@@ -562,7 +639,7 @@ impl MultiRepo {
         let idle_secs = self.cfg.repo_idle_timeout.as_secs();
 
         let to_evict: Vec<(ObjectRepo, Arc<RepoEntry>, Arc<Notify>)> = {
-            let mut st = self.inner.lock().await;
+            let mut st = self.inner.write();
             let mut candidates: Vec<(ObjectRepo, u64)> = Vec::new();
             let mut expired = Vec::new();
 
@@ -606,8 +683,7 @@ impl MultiRepo {
             let snap = entry.repo.stats_snapshot();
             self.stats.write().insert(k.clone(), snap);
             let _ = entry.repo.close().await;
-            self.cache.invalidate_repo(&k);
-            self.inner.lock().await.closing.remove(&k);
+            self.inner.write().closing.remove(&k);
             notify.notify_waiters();
         }
         count
@@ -616,22 +692,20 @@ impl MultiRepo {
     /// Flushes durable state on all currently open repositories in `group`.
     pub async fn flush_open_repos_in_group(&self, group: &str) -> Result<usize, StorageError> {
         let guards: Vec<RepoGuard> = {
-            let st = self.inner.lock().await;
+            let st = self.inner.read();
             if st.closed {
                 return Err(StorageError::Cancelled);
             }
             st.repos
                 .iter()
                 .filter(|(k, _)| k.group == group)
-                .map(|(k, entry)| {
+                .map(|(_, entry)| {
                     entry.active_refs.fetch_add(1, Ordering::AcqRel);
                     entry
                         .last_used_unix
                         .store(unix_now_secs(), Ordering::Release);
                     RepoGuard {
-                        key: k.clone(),
                         entry: Arc::clone(entry),
-                        stats_map: Arc::clone(&self.stats),
                     }
                 })
                 .collect()
@@ -648,7 +722,7 @@ impl MultiRepo {
     /// if any repository in the group has active refs, pending open/close, or compaction.
     pub async fn evict_idle_repos_in_group(&self, group: &str) -> Result<usize, StorageError> {
         let to_evict: Vec<(ObjectRepo, Arc<RepoEntry>, Arc<Notify>)> = {
-            let mut st = self.inner.lock().await;
+            let mut st = self.inner.write();
             if st.closed {
                 return Err(StorageError::Cancelled);
             }
@@ -692,8 +766,7 @@ impl MultiRepo {
             let _ = entry.repo.close().await;
             self.fd_cache
                 .invalidate_prefix(&self.base_path.join(&k.group).join(&k.repo));
-            self.cache.invalidate_repo(&k);
-            self.inner.lock().await.closing.remove(&k);
+            self.inner.write().closing.remove(&k);
             notify.notify_waiters();
         }
         Ok(count)
@@ -884,7 +957,7 @@ impl MultiRepo {
 
     async fn run_background_compaction_pass(&self) {
         let candidates: Vec<ObjectRepo> = {
-            let st = self.inner.lock().await;
+            let st = self.inner.read();
             st.repos
                 .iter()
                 .filter_map(|(k, e)| {
@@ -908,8 +981,8 @@ impl MultiRepo {
                 break;
             };
             let target_size = self.cfg.pack_target_size;
-            if let Ok(guard) = self.open_repo(&key, target_size).await {
-                let _ = guard
+            if let Ok(guard) = self.open_repo(&key, target_size).await
+                && let Ok(report) = guard
                     .compact(
                         CompactOptions {
                             target_vol_id: None,
@@ -920,7 +993,10 @@ impl MultiRepo {
                         self.cancel.clone(),
                         None,
                     )
-                    .await;
+                    .await
+                && report.reclaimed_bytes > 0
+            {
+                telemetry::record_compaction_reclaimed(report.reclaimed_bytes);
             }
         }
     }
@@ -937,7 +1013,7 @@ impl MultiRepo {
         }
 
         let open_repos: Vec<(ObjectRepo, Arc<RepoEntry>)> = {
-            let mut st = self.inner.lock().await;
+            let mut st = self.inner.write();
             st.closed = true;
             st.repos.drain().collect()
         };
@@ -961,6 +1037,7 @@ pub struct StorageManager {
     cancel: CancellationToken,
     fs_free_cache: SyncMutex<(Option<Instant>, u64)>,
     fs_free_bytes_atomic: AtomicU64,
+    fs_free_refresh_lock: Mutex<()>,
     warm_cancel: Mutex<Option<CancellationToken>>,
     warm_handles: Mutex<Vec<JoinHandle<()>>>,
     bg_handles: Mutex<Vec<JoinHandle<()>>>,
@@ -1045,6 +1122,7 @@ impl StorageManager {
             cancel,
             fs_free_cache: SyncMutex::new((Some(Instant::now()), initial_free)),
             fs_free_bytes_atomic: AtomicU64::new(initial_free),
+            fs_free_refresh_lock: Mutex::new(()),
             warm_cancel: Mutex::new(None),
             warm_handles: Mutex::new(Vec::new()),
             bg_handles: Mutex::new(Vec::new()),
@@ -1169,9 +1247,7 @@ impl StorageManager {
             let local = Arc::clone(&self.local);
             let lc = child.clone();
             handles.push(tokio::spawn(async move {
-                if !lc.is_cancelled() {
-                    local.warm_local_stats(&local_groups).await;
-                }
+                local.warm_local_stats(&local_groups, lc).await;
             }));
         }
 
@@ -1333,6 +1409,15 @@ impl StorageManager {
                 return Some(cached);
             }
         }
+        let _refresh_guard = self.fs_free_refresh_lock.lock().await;
+        if !force {
+            let g = self.fs_free_cache.lock();
+            if let (Some(ts), cached) = *g
+                && ts.elapsed() < FREE_BYTES_CACHE_TTL
+            {
+                return Some(cached);
+            }
+        }
         let base = self.storage_cfg.base_path.clone();
         let bch = if self.snapshots.is_enabled() {
             Some(Arc::clone(self.snapshots.backend()))
@@ -1359,11 +1444,15 @@ impl StorageManager {
     }
 
     pub fn group_logical_bytes(&self, group: &str) -> u64 {
-        self.all_repo_stats()
-            .into_iter()
-            .filter(|(rk, _, _)| rk.group == group && !rk.repo.starts_with('.'))
-            .map(|(_, st, _)| st.logical_bytes)
-            .fold(0u64, u64::saturating_add)
+        if let Some(client) = self.s3_group(group) {
+            return client
+                .list_repos_with_stats()
+                .into_iter()
+                .filter(|(rk, _)| !rk.repo.starts_with('.'))
+                .map(|(_, st)| st.logical_bytes)
+                .fold(0u64, u64::saturating_add);
+        }
+        self.local.group_logical_bytes_local(group)
     }
 
     pub async fn check_upload_quota(
@@ -1806,11 +1895,11 @@ mod tests {
         }
 
         // max_open_repos is 2 -> evict_idle_repos reduces open repos to <= 2 while preserving stats
-        assert_eq!(mr.inner.lock().await.repos.len(), 4);
+        assert_eq!(mr.open_count_sync(), 4);
         // Set repo_idle_timeout to 60s so only LRU excess (4 - 2 = 2) evicts
         let evicted = mr.evict_idle_repos().await;
         assert_eq!(evicted, 2);
-        assert_eq!(mr.inner.lock().await.repos.len(), 2);
+        assert_eq!(mr.open_count_sync(), 2);
         assert_eq!(mr.list_repos_with_stats().len(), 4);
 
         mr.shutdown().await;
@@ -1821,7 +1910,8 @@ mod tests {
             test_storage_cfg(dir.path()),
             CancellationToken::new(),
         );
-        mr2.warm_local_stats(&["g".to_string()]).await;
+        mr2.warm_local_stats(&["g".to_string()], CancellationToken::new())
+            .await;
         assert_eq!(mr2.list_repos_with_stats().len(), 4);
         mr2.shutdown().await;
     }
@@ -1888,5 +1978,62 @@ mod tests {
         );
 
         mgr.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn warm_local_stats_concurrent_with_open_repo_and_group_logical_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = Arc::new(
+            StorageManager::open(test_storage_cfg(dir.path()), CancellationToken::new()).unwrap(),
+        );
+
+        let k1 = ObjectRepo {
+            group: "grp".to_string(),
+            repo: "r1".to_string(),
+        };
+        let k2 = ObjectRepo {
+            group: "grp".to_string(),
+            repo: "r2".to_string(),
+        };
+        mgr.local().create_repo(&k1, 1024 * 1024).await.unwrap();
+        mgr.local().create_repo(&k2, 1024 * 1024).await.unwrap();
+
+        let p1 = vec![0x11u8; 2048];
+        let p2 = vec![0x22u8; 4096];
+        let d1 = ObjectId::with_digest(ObjectKind::Data, Sha256::digest(&p1).into()).unwrap();
+        let d2 = ObjectId::with_digest(ObjectKind::Data, Sha256::digest(&p2).into()).unwrap();
+        {
+            let g1 = mgr.local().open_repo(&k1, 1024 * 1024).await.unwrap();
+            g1.put_blob_bytes(d1, &p1).await.unwrap();
+            let g2 = mgr.local().open_repo(&k2, 1024 * 1024).await.unwrap();
+            g2.put_blob_bytes(d2, &p2).await.unwrap();
+        }
+
+        // Open r1 still live while r2 is evicted/closed: group_logical_bytes combines both.
+        assert_eq!(mgr.group_logical_bytes("grp"), 2048 + 4096);
+        mgr.shutdown().await;
+
+        let mr2 = Arc::new(MultiRepo::new(
+            dir.path(),
+            test_storage_cfg(dir.path()),
+            CancellationToken::new(),
+        ));
+        let warm_mr = Arc::clone(&mr2);
+        let open_mr = Arc::clone(&mr2);
+        let open_key = k1.clone();
+        let (warm_res, open_res) = tokio::join!(
+            tokio::spawn(async move {
+                warm_mr
+                    .warm_local_stats(&["grp".to_string()], CancellationToken::new())
+                    .await;
+            }),
+            tokio::spawn(async move { open_mr.open_repo(&open_key, 1024 * 1024).await })
+        );
+        warm_res.unwrap();
+        let g = open_res.unwrap().unwrap();
+        assert_eq!(g.head_blob(&d1).unwrap(), 2048);
+        drop(g);
+        assert_eq!(mr2.group_logical_bytes_local("grp"), 2048 + 4096);
+        mr2.shutdown().await;
     }
 }

@@ -1341,7 +1341,7 @@ async fn dispatch_local(
                         match guard2.put_blob_bytes(obj_id, &data).await {
                             Ok(()) => {
                                 drop(guard2);
-                                state.storage.invalidate_free_bytes_cache();
+                                state.storage.note_local_bytes_written(bytes_in);
                                 if let Some(digest) = obj_id.id {
                                     r.mirror_lock_put(repo_key, digest, &data).await;
                                 }
@@ -1371,7 +1371,7 @@ async fn dispatch_local(
                     let bytes_in = bytes_counter.load(Ordering::Relaxed);
                     match res {
                         Ok(()) => {
-                            state.storage.invalidate_free_bytes_cache();
+                            state.storage.note_local_bytes_written(bytes_in);
                             if obj_id.kind != ObjectKind::Locks
                                 && let Some(r) = repl
                             {
