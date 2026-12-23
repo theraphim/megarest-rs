@@ -2,6 +2,7 @@
 
 pub mod bbr;
 pub mod cert;
+pub mod config;
 pub mod replicator;
 pub mod tls;
 pub mod transport;
@@ -10,6 +11,11 @@ pub mod wire;
 pub use bbr::{PeerBbr, PeerBbrConfig};
 pub use cert::{
     GeneratedPeerCert, PeerKeyAlg, generate_self_signed_peer_cert, write_peer_cert_files,
+};
+pub use config::{
+    PeerEntryConfig, PeerGroupMapping, PeerGroupRole, PeerSyncConfigMode, PeersConfig,
+    PeersConfigError, RedactedPeerEntry, RedactedPeerGroupMapping, RedactedPeersConfig,
+    validate_node_or_peer_name,
 };
 pub use replicator::{
     PeerPipelineStats, PeerReplicationEngine, ReconcileReport, ReplicationMetricsSnapshot,

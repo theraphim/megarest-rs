@@ -24,6 +24,7 @@ pub const DEFAULT_WRITE_LANES: usize = 4;
 pub const MAX_WRITE_LANES: usize = 16;
 pub const DEFAULT_TOMBSTONE_MAX_AGE: Duration = Duration::from_secs(30 * 86_400); // 30d
 pub const DEFAULT_TOMBSTONE_MAX_ENTRIES: usize = 250_000;
+pub const DEFAULT_PEER_2PC_LEASE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BcachefsSnapshotMode {
@@ -397,6 +398,7 @@ impl PeerCongestionControl {
 #[derive(Debug, Clone)]
 pub struct PeerConfig {
     pub enabled: bool,
+    pub peers_file: Option<PathBuf>,
     pub listen_quic: Vec<String>,
     pub endpoint: Option<String>,
     pub tls_cert_file: Option<PathBuf>,
@@ -406,6 +408,7 @@ pub struct PeerConfig {
     pub max_bandwidth_bytes_per_sec: u64,
     pub sync_timeout: Duration,
     pub reconcile_interval: Duration,
+    pub two_pc_lease: Duration,
     pub congestion_control: PeerCongestionControl,
 }
 
@@ -413,6 +416,7 @@ impl Default for PeerConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            peers_file: None,
             listen_quic: Vec::new(),
             endpoint: None,
             tls_cert_file: None,
@@ -422,6 +426,7 @@ impl Default for PeerConfig {
             max_bandwidth_bytes_per_sec: 0,
             sync_timeout: Duration::from_secs(5),
             reconcile_interval: Duration::from_secs(24 * 3600),
+            two_pc_lease: DEFAULT_PEER_2PC_LEASE,
             congestion_control: PeerCongestionControl::Bbr,
         }
     }
@@ -542,6 +547,7 @@ pub struct RedactedPortalConfig {
 #[derive(Debug, Clone, Serialize)]
 pub struct RedactedPeerConfig {
     pub enabled: bool,
+    pub peers_file: Option<String>,
     pub listen_quic: Vec<String>,
     pub endpoint: Option<String>,
     pub tls_cert_file: Option<String>,
@@ -551,6 +557,7 @@ pub struct RedactedPeerConfig {
     pub max_bandwidth_bytes_per_sec: u64,
     pub sync_timeout_secs: u64,
     pub reconcile_interval_secs: u64,
+    pub two_pc_lease_secs: u64,
     pub congestion_control: String,
 }
 
@@ -799,6 +806,7 @@ impl Config {
         }
 
         cfg.peer.enabled = parse_bool_opt(get("MEGAREST_PEER_ENABLED"), false)?;
+        cfg.peer.peers_file = get("MEGAREST_PEERS_FILE").map(PathBuf::from);
         if let Some(v) = get("MEGAREST_LISTEN_PEER_QUIC") {
             cfg.peer.listen_quic = split_csv(v);
         }
@@ -838,6 +846,13 @@ impl Config {
         }
         if let Some(v) = get("MEGAREST_PEER_RECONCILE_INTERVAL") {
             cfg.peer.reconcile_interval = parse_duration(v)?;
+        }
+        if let Some(v) = get("MEGAREST_PEER_2PC_LEASE") {
+            let d = parse_duration(v)?;
+            if d.is_zero() {
+                return Err("MEGAREST_PEER_2PC_LEASE must be greater than zero".to_string());
+            }
+            cfg.peer.two_pc_lease = d;
         }
         if let Some(v) = get("MEGAREST_PEER_TOMBSTONE_MAX_AGE") {
             cfg.storage.tombstone_max_age = parse_duration(v)?;
@@ -1202,6 +1217,11 @@ impl Config {
             },
             peer: RedactedPeerConfig {
                 enabled: self.peer.enabled,
+                peers_file: self
+                    .peer
+                    .peers_file
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
                 listen_quic: self.peer.listen_quic.clone(),
                 endpoint: self.peer.endpoint.clone(),
                 tls_cert_file: self
@@ -1219,6 +1239,7 @@ impl Config {
                 max_bandwidth_bytes_per_sec: self.peer.max_bandwidth_bytes_per_sec,
                 sync_timeout_secs: self.peer.sync_timeout.as_secs(),
                 reconcile_interval_secs: self.peer.reconcile_interval.as_secs(),
+                two_pc_lease_secs: self.peer.two_pc_lease.as_secs(),
                 congestion_control: self.peer.congestion_control.as_str().to_string(),
             },
             log_level: self.log_level.clone(),
