@@ -15,8 +15,6 @@ use std::sync::{Arc, OnceLock};
 use bytes::Bytes;
 use parking_lot::RwLock;
 
-use super::pack_format::NEEDLE_HEADER_LEN;
-
 pub const DEFAULT_FD_CACHE_CAPACITY: usize = 512;
 
 const FD_CACHE_SHARDS: usize = 16;
@@ -666,14 +664,20 @@ pub fn rename_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 /// Punches a hole strictly inside the 4 KiB-aligned interior of a deleted needle's payload,
-/// leaving the 64-byte needle header and adjacent needles untouched so linear scanning stays valid.
+/// leaving the `needle_header_len`-byte needle header and adjacent needles untouched so linear
+/// scanning stays valid.
 ///
 /// Returns the number of bytes punched (or `0` if smaller than an aligned interior page or
 /// unsupported by the underlying filesystem).
-pub fn punch_hole_interior(file: &File, needle_offset: u64, payload_len: u64) -> io::Result<u64> {
+pub fn punch_hole_interior(
+    file: &File,
+    needle_offset: u64,
+    needle_header_len: u64,
+    payload_len: u64,
+) -> io::Result<u64> {
     const PAGE: u64 = 4096;
     let payload_start = needle_offset
-        .checked_add(NEEDLE_HEADER_LEN as u64)
+        .checked_add(needle_header_len)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "needle start overflow"))?;
     let payload_end = payload_start
         .checked_add(payload_len)
@@ -804,6 +808,7 @@ mod tests {
 
     #[test]
     fn punch_hole_preserves_header_and_adjacent_data() {
+        use crate::storage::pack_format::NEEDLE_HEADER_LEN_V1;
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("hole.mrpk");
         let mut f = OpenOptions::new()
@@ -815,27 +820,65 @@ mod tests {
             .unwrap();
 
         let hdr_start = 16u64;
+        let hdr_len = NEEDLE_HEADER_LEN_V1 as u64;
         let payload_len = 2 * 1024 * 1024u64; // 2 MiB
         f.write_all(&vec![0x11u8; hdr_start as usize]).unwrap();
-        f.write_all(&[0x22u8; NEEDLE_HEADER_LEN]).unwrap();
+        f.write_all(&[0x22u8; NEEDLE_HEADER_LEN_V1]).unwrap();
         f.write_all(&vec![0x33u8; payload_len as usize]).unwrap();
         f.write_all(&vec![0x44u8; 256]).unwrap();
         f.sync_data().unwrap();
 
-        let punched = punch_hole_interior(&f, hdr_start, payload_len).unwrap();
+        let punched = punch_hole_interior(&f, hdr_start, hdr_len, payload_len).unwrap();
         // Either succeeds punching ~2 MiB minus partial pages, or filesystem returns EOPNOTSUPP -> 0
         if punched > 0 {
             assert!(punched >= payload_len - 8192);
         }
         // Header and trailing data must be completely untouched!
-        let hdr_bytes = pread_exact(&f, hdr_start, NEEDLE_HEADER_LEN).unwrap();
+        let hdr_bytes = pread_exact(&f, hdr_start, NEEDLE_HEADER_LEN_V1).unwrap();
         assert!(hdr_bytes.iter().all(|&b| b == 0x22));
-        let trail_bytes = pread_exact(
-            &f,
-            hdr_start + NEEDLE_HEADER_LEN as u64 + payload_len,
-            256,
-        )
-        .unwrap();
+        let trail_bytes = pread_exact(&f, hdr_start + hdr_len + payload_len, 256).unwrap();
+        assert!(trail_bytes.iter().all(|&b| b == 0x44));
+    }
+
+    #[test]
+    fn punch_hole_v2_header_crossing_page_boundary_starts_at_8192() {
+        use crate::storage::pack_format::NEEDLE_HEADER_LEN_V2;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("hole-v2.mrpk");
+        let mut f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&p)
+            .unwrap();
+
+        // Header starts at 4032 and spans 80 bytes (`4032..4112`), crossing the 4096 page boundary.
+        // Punching MUST start at 8192 (NOT 4096) so header bytes 64..80 remain untouched.
+        let hdr_start = 4032u64;
+        let hdr_len = NEEDLE_HEADER_LEN_V2 as u64;
+        let payload_len = 2 * 1024 * 1024u64;
+        f.write_all(&vec![0x11u8; hdr_start as usize]).unwrap();
+        f.write_all(&[0x22u8; NEEDLE_HEADER_LEN_V2]).unwrap();
+        f.write_all(&vec![0x33u8; payload_len as usize]).unwrap();
+        f.write_all(&vec![0x44u8; 256]).unwrap();
+        f.sync_data().unwrap();
+
+        let payload_end = hdr_start + hdr_len + payload_len;
+        let expected_aligned_start = 8192u64;
+        let expected_aligned_end = payload_end & !4095u64;
+
+        let punched = punch_hole_interior(&f, hdr_start, hdr_len, payload_len).unwrap();
+        if punched > 0 {
+            assert_eq!(punched, expected_aligned_end - expected_aligned_start);
+        }
+
+        let hdr_bytes = pread_exact(&f, hdr_start, NEEDLE_HEADER_LEN_V2).unwrap();
+        assert!(hdr_bytes.iter().all(|&b| b == 0x22));
+        let first_payload_tail =
+            pread_exact(&f, hdr_start + hdr_len, (8192 - (hdr_start + hdr_len)) as usize).unwrap();
+        assert!(first_payload_tail.iter().all(|&b| b == 0x33));
+        let trail_bytes = pread_exact(&f, payload_end, 256).unwrap();
         assert!(trail_bytes.iter().all(|&b| b == 0x44));
     }
 

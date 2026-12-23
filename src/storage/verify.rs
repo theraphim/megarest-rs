@@ -10,9 +10,9 @@ use crate::hash::{Sha256Hasher, sha256_bytes};
 
 use super::fd_cache::pread_exact_into;
 use super::pack_format::{
-    pack_filename, scan_deletes_log, scan_pack_needles, stream_sealed_pack_toc, DeletesLogHeader,
-    NeedleHeader, PackFileHeader, TocEntry, DELETES_LOG_HEADER_LEN, NEEDLE_HEADER_LEN,
-    PACK_FILE_HEADER_LEN,
+    pack_filename, read_deletes_log_header, scan_deletes_log, scan_pack_needles,
+    stream_sealed_pack_toc, NeedleHeader, PackFileHeader, PackVersion, TocEntry,
+    NEEDLE_HEADER_LEN_V2, PACK_FILE_HEADER_LEN,
 };
 use super::redb_index::{
     list_disk_packs, make_blob_key, try_snapshot_locks_from_path, OpenIndexResult, RedbIndex,
@@ -76,6 +76,7 @@ pub fn verify_repo_dir(repo_dir: &Path) -> Result<VerifyReport, StorageError> {
 #[derive(Clone)]
 struct LiveVerifyLoc {
     vol_id: u64,
+    pack_version: PackVersion,
     offset: u64,
     payload_len: u64,
     seq: u64,
@@ -103,12 +104,13 @@ fn verify_one_live_item(
         format!("{}/{}", item.kind, hex::encode(item.sha256))
     };
 
-    let mut hbuf = [0u8; NEEDLE_HEADER_LEN];
-    if let Err(e) = pread_exact_into(file, item.offset, &mut hbuf) {
+    let hdr_len = item.pack_version.needle_header_len() as usize;
+    let mut hbuf = [0u8; NEEDLE_HEADER_LEN_V2];
+    if let Err(e) = pread_exact_into(file, item.offset, &mut hbuf[..hdr_len]) {
         report.corrupt_items.push(format!("{label}: {e}"));
         return Ok(());
     }
-    let Ok(nh) = NeedleHeader::decode(&hbuf) else {
+    let Ok(nh) = NeedleHeader::decode_versioned(item.pack_version, &hbuf[..hdr_len]) else {
         report
             .corrupt_items
             .push(format!("{label}: corrupt needle header"));
@@ -122,7 +124,7 @@ fn verify_one_live_item(
     }
 
     let mut hasher = Sha256Hasher::new();
-    let mut cur = item.offset + NEEDLE_HEADER_LEN as u64;
+    let mut cur = item.offset + hdr_len as u64;
     let mut rem = item.payload_len;
     let mut io_err = None;
     while rem > 0 {
@@ -170,16 +172,17 @@ pub fn verify_repo_dir_with_concurrency(
     if deletes_path.is_file() {
         let mut df = File::open(&deletes_path)?;
         let len = df.metadata()?.len();
-        if len < DELETES_LOG_HEADER_LEN as u64 {
+        let del_hdr = read_deletes_log_header(&mut df)?;
+        let hdr_len = del_hdr.version.header_len();
+        if len < hdr_len {
             return Err(StorageError::Db(format!(
                 "corrupt deletes.log header (len {len})"
             )));
         }
-        let mut hbuf = [0u8; DELETES_LOG_HEADER_LEN];
-        df.read_exact(&mut hbuf)?;
-        DeletesLogHeader::decode(&hbuf)?;
-        scan_deletes_log(&mut df, DELETES_LOG_HEADER_LEN as u64, len, |rec| {
-            deleted_set.insert((rec.vol_id, rec.needle_offset));
+        scan_deletes_log(&mut df, del_hdr.version, hdr_len, len, |rec| {
+            if rec.vol_id != 0 {
+                deleted_set.insert((rec.vol_id, rec.needle_offset));
+            }
         })?;
     }
 
@@ -203,6 +206,7 @@ pub fn verify_repo_dir_with_concurrency(
                 ppath.display()
             )));
         }
+        let pack_version = hdr.version;
 
         let mut entries: Vec<TocEntry> = Vec::new();
         if stream_sealed_pack_toc(&mut pf, file_len, Some(vid), |e| {
@@ -212,16 +216,23 @@ pub fn verify_repo_dir_with_concurrency(
         .is_err()
         {
             entries.clear();
-            scan_pack_needles(&mut pf, PACK_FILE_HEADER_LEN as u64, file_len, |off, nh| {
-                entries.push(TocEntry {
-                    needle_offset: off,
-                    payload_len: nh.payload_len,
-                    seq: nh.seq,
-                    kind: nh.kind,
-                    id_len: nh.id_len,
-                    sha256: nh.sha256,
-                });
-            })?;
+            scan_pack_needles(
+                &mut pf,
+                pack_version,
+                PACK_FILE_HEADER_LEN as u64,
+                file_len,
+                |off, nh| {
+                    entries.push(TocEntry {
+                        needle_offset: off,
+                        payload_len: nh.payload_len,
+                        seq: nh.seq,
+                        kind: nh.kind,
+                        id_len: nh.id_len,
+                        sha256: nh.sha256,
+                        source_node_id: nh.source_node_id,
+                    });
+                },
+            )?;
         }
 
         for e in entries {
@@ -231,6 +242,7 @@ pub fn verify_repo_dir_with_concurrency(
             let key = make_blob_key(e.kind, e.id_len, &e.sha256);
             let cand = LiveVerifyLoc {
                 vol_id: vid,
+                pack_version,
                 offset: e.needle_offset,
                 payload_len: e.payload_len,
                 seq: e.seq,
@@ -355,6 +367,8 @@ mod tests {
             max_upload_size: 16 * 1024 * 1024,
             punch_hole: false,
             punch_hole_min_bytes: 1024 * 1024,
+            tombstone_max_age: crate::config::DEFAULT_TOMBSTONE_MAX_AGE,
+            tombstone_max_entries: crate::config::DEFAULT_TOMBSTONE_MAX_ENTRIES,
         };
         let repo = LocalRepo::open(&repo_dir, cfg, fd_cache).unwrap();
         let p = b"offline-verify-data";

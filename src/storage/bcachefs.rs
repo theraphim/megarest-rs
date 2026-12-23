@@ -2155,11 +2155,12 @@ impl SnapshotManager {
         let guard = storage.local().open_repo(&target_key, pack_target_size).await?;
         let stats = guard.stats_snapshot();
         let max_local_seq = guard.max_local_seq().unwrap_or(0);
+        let max_seq = guard.max_seq().unwrap_or(0);
         drop(guard);
 
-        let peer_notified = if group_replicated && max_local_seq > 0 {
+        let peer_notified = if group_replicated && (max_local_seq > 0 || max_seq > 0) {
             if let Some(repl) = replicator {
-                repl.notify_local_write(target_key.clone(), max_local_seq);
+                repl.notify_local_write(target_key.clone(), max_local_seq.max(max_seq));
                 true
             } else {
                 false

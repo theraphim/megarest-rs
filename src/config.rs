@@ -22,6 +22,8 @@ pub const DEFAULT_PORTAL_INVITE_TTL: Duration = Duration::from_secs(72 * 3600);
 pub const MAX_PORTAL_INVITE_TTL: Duration = Duration::from_secs(30 * 86_400);
 pub const DEFAULT_WRITE_LANES: usize = 4;
 pub const MAX_WRITE_LANES: usize = 16;
+pub const DEFAULT_TOMBSTONE_MAX_AGE: Duration = Duration::from_secs(30 * 86_400); // 30d
+pub const DEFAULT_TOMBSTONE_MAX_ENTRIES: usize = 250_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BcachefsSnapshotMode {
@@ -260,6 +262,8 @@ pub struct StorageConfig {
     pub bcachefs_snapshots: BcachefsSnapshotMode,
     pub bcachefs_default_schedule: Option<Duration>,
     pub bcachefs_default_retention: Option<String>,
+    pub tombstone_max_age: Duration,
+    pub tombstone_max_entries: usize,
 }
 
 impl Default for StorageConfig {
@@ -288,6 +292,8 @@ impl Default for StorageConfig {
             bcachefs_snapshots: BcachefsSnapshotMode::Auto,
             bcachefs_default_schedule: None,
             bcachefs_default_retention: Some(DEFAULT_BCACHEFS_SNAPSHOT_RETENTION.to_string()),
+            tombstone_max_age: DEFAULT_TOMBSTONE_MAX_AGE,
+            tombstone_max_entries: DEFAULT_TOMBSTONE_MAX_ENTRIES,
         }
     }
 }
@@ -499,6 +505,8 @@ pub struct RedactedStorageConfig {
     pub bcachefs_snapshots: &'static str,
     pub bcachefs_default_schedule_secs: Option<u64>,
     pub bcachefs_default_retention: Option<String>,
+    pub tombstone_max_age_secs: u64,
+    pub tombstone_max_entries: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -831,6 +839,14 @@ impl Config {
         if let Some(v) = get("MEGAREST_PEER_RECONCILE_INTERVAL") {
             cfg.peer.reconcile_interval = parse_duration(v)?;
         }
+        if let Some(v) = get("MEGAREST_PEER_TOMBSTONE_MAX_AGE") {
+            cfg.storage.tombstone_max_age = parse_duration(v)?;
+        }
+        if let Some(v) = get("MEGAREST_PEER_TOMBSTONE_MAX_ENTRIES") {
+            cfg.storage.tombstone_max_entries = v
+                .parse::<usize>()
+                .map_err(|e| format!("invalid MEGAREST_PEER_TOMBSTONE_MAX_ENTRIES {v:?}: {e}"))?;
+        }
         if let Some(v) = get("MEGAREST_PEER_CONGESTION_CONTROL") {
             cfg.peer.congestion_control = PeerCongestionControl::parse(v)?;
         }
@@ -1114,6 +1130,8 @@ impl Config {
                     .bcachefs_default_schedule
                     .map(|d| d.as_secs()),
                 bcachefs_default_retention: self.storage.bcachefs_default_retention.clone(),
+                tombstone_max_age_secs: self.storage.tombstone_max_age.as_secs(),
+                tombstone_max_entries: self.storage.tombstone_max_entries,
             },
             auth_config_file: self.auth_config_file.display().to_string(),
             auth_cache_ttl_secs: self.auth_cache_ttl.as_secs(),

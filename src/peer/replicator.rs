@@ -22,6 +22,7 @@ use crate::hash::{Sha256Hasher, sha256_bytes};
 use crate::reload::Reloader;
 use crate::storage::multi_repo::{RepoGuard, StorageManager};
 use crate::storage::peer_state::{ClusterMeta, PeerRepoCursor, PeerStateStore, RepoSyncState};
+use crate::storage::redb_index::{SeqEntryOp, WriteSource};
 use crate::storage::{
     BlobEntry, ObjectId, ObjectKind, ObjectRepo, StorageError, parse_hex_sha256, unix_now_secs,
     validate_repo_or_group_name,
@@ -2765,6 +2766,7 @@ impl PeerReplicationEngine {
 
         let wire_entries: Vec<WireSeqEntry> = entries
             .into_iter()
+            .filter(|e| e.op == SeqEntryOp::Put)
             .map(|e| WireSeqEntry {
                 seq: e.seq,
                 kind: e.kind as u8,
@@ -3476,8 +3478,13 @@ impl PeerReplicationEngine {
             }
         };
 
+        let peer_source = WriteSource::Peer(
+            self.transport()
+                .and_then(|pt| pt.peer_node_id())
+                .unwrap_or([0xfe; 16]),
+        );
         if let Err(e) = guard
-            .put_replicated_blob_bytes(ObjectId::config(), &buf)
+            .put_replicated_blob_bytes(ObjectId::config(), &buf, peer_source)
             .await
         {
             let _ = send_put_config_err(&mut send, "storage_error", e.to_string()).await;
@@ -4279,11 +4286,14 @@ async fn fetch_and_commit_blob_with_permit(
             return Err(PeerError::Wire(WireError::ChecksumMismatch));
         }
 
+        let peer_source = WriteSource::Peer(pt.peer_node_id().unwrap_or([0xfe; 16]));
         let t_commit = Instant::now();
         let commit_res = if replace_corrupt {
-            guard.heal_blob_bytes(obj_id, &mem).await
+            guard.heal_blob_bytes(obj_id, &mem, peer_source).await
         } else {
-            guard.put_replicated_blob_bytes(obj_id, &mem).await
+            guard
+                .put_replicated_blob_bytes(obj_id, &mem, peer_source)
+                .await
         };
         add_us(&pipeline.in_commit_us, t_commit.elapsed());
         commit_res.map_err(|e| PeerError::Handshake(e.to_string()))?;
@@ -4352,9 +4362,16 @@ async fn fetch_and_commit_blob_with_permit(
         return Err(PeerError::Wire(WireError::ChecksumMismatch));
     }
 
+    let peer_source = WriteSource::Peer(pt.peer_node_id().unwrap_or([0xfe; 16]));
     let t_commit = Instant::now();
     let commit_res = guard
-        .commit_staged_replicated_blob(obj_id, Some(expected_len), staged, replace_corrupt)
+        .commit_staged_replicated_blob(
+            obj_id,
+            Some(expected_len),
+            staged,
+            replace_corrupt,
+            peer_source,
+        )
         .await;
     add_us(&pipeline.in_commit_us, t_commit.elapsed());
     match commit_res {
@@ -4539,7 +4556,7 @@ mod tests {
     use crate::http::telemetry::{HttpTelemetry, ListenerKind, ListenerPolicy};
     use crate::peer::{PeerKeyAlg, generate_self_signed_peer_cert, write_peer_cert_files};
     use crate::reload::Reloader;
-    use crate::storage::pack_format::NEEDLE_HEADER_LEN;
+    use crate::storage::pack_format::NEEDLE_HEADER_LEN_V2;
     use crate::ui::users::{UiUserFileEntry, UiUsersStore, UiUsersTable};
 
     use super::*;
@@ -5264,9 +5281,9 @@ can_delete_repo = true
         let mut f = OpenOptions::new().read(true).write(true).open(&pack_path).unwrap();
         let mut orig_byte = [0u8; 1];
         use std::io::Read;
-        f.seek(SeekFrom::Start(needle_off + NEEDLE_HEADER_LEN as u64)).unwrap();
+        f.seek(SeekFrom::Start(needle_off + NEEDLE_HEADER_LEN_V2 as u64)).unwrap();
         f.read_exact(&mut orig_byte).unwrap();
-        f.seek(SeekFrom::Start(needle_off + NEEDLE_HEADER_LEN as u64)).unwrap();
+        f.seek(SeekFrom::Start(needle_off + NEEDLE_HEADER_LEN_V2 as u64)).unwrap();
         f.write_all(&[orig_byte[0] ^ 0xFF]).unwrap();
         f.flush().unwrap();
         node_a.storage.fd_cache().invalidate_prefix(pack_path.parent().unwrap());
@@ -5300,7 +5317,7 @@ can_delete_repo = true
         drop(guard_b);
 
         // Repair the flipped byte on Node A, clear caches, and verify Node B now converges all 3!
-        f.seek(SeekFrom::Start(needle_off + NEEDLE_HEADER_LEN as u64)).unwrap();
+        f.seek(SeekFrom::Start(needle_off + NEEDLE_HEADER_LEN_V2 as u64)).unwrap();
         f.write_all(&orig_byte).unwrap();
         f.flush().unwrap();
         node_a.storage.fd_cache().invalidate_prefix(pack_path.parent().unwrap());
@@ -6272,11 +6289,11 @@ can_delete_repo = true
                 .debug_blob_disk_location(&ObjectId::with_digest(ObjectKind::Data, d_verify_dig).unwrap())
                 .unwrap();
 
-            corrupt_at(&p_cfg, off_cfg + NEEDLE_HEADER_LEN as u64);
-            corrupt_at(&p_sm, off_sm + NEEDLE_HEADER_LEN as u64);
+            corrupt_at(&p_cfg, off_cfg + NEEDLE_HEADER_LEN_V2 as u64);
+            corrupt_at(&p_sm, off_sm + NEEDLE_HEADER_LEN_V2 as u64);
             // Corrupt header magic of large blob so stream_blob_range detects before 200 OK headers!
             corrupt_at(&p_lg, off_lg);
-            corrupt_at(&p_vr, off_vr + NEEDLE_HEADER_LEN as u64);
+            corrupt_at(&p_vr, off_vr + NEEDLE_HEADER_LEN_V2 as u64);
         }
         node_b
             .storage

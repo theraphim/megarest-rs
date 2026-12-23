@@ -25,14 +25,15 @@ use super::fd_cache::{
     pread_exact_into, punch_hole_interior, pwrite_all_at, sync_dir, FdCache,
 };
 use super::pack_format::{
-    pack_filename, scan_deletes_log, scan_pack_needles, write_pack_toc_and_footer, DeleteRecord,
-    DeletesLogHeader, NeedleHeader, PackFileHeader, TocEntry, DELETES_LOG_HEADER_LEN,
-    NEEDLE_HEADER_LEN, PACK_FILE_HEADER_LEN,
+    pack_filename, scan_deletes_log, scan_pack_needles, write_pack_toc_and_footer_versioned,
+    DeleteRecord, DeletesLogHeader, DeletesLogVersion, NeedleHeader, PackFileHeader, PackVersion,
+    TocEntry, DELETES_LOG_HEADER_LEN_V1, DELETES_LOG_HEADER_LEN_V2, DELETE_RECORD_LEN_V2,
+    NEEDLE_HEADER_LEN_V2, PACK_FILE_HEADER_LEN,
 };
 use super::redb_index::{
-    encode_seq_value, encode_stats, make_blob_key, recompute_stats_from_packs, BlobLocation,
-    KindHashesPage, PackRecord, RebuildOutcome, RedbIndex, SeqEntry, Watermark, WriteOrigin,
-    META_STATS, META_WATERMARK,
+    encode_seq_value, encode_stats, intern_seq_origin, make_blob_key, recompute_stats_from_packs,
+    BlobLocation, KindHashesPage, PackRecord, RebuildOutcome, RedbIndex, SeqEntry, SeqEntryOp,
+    Watermark, WriteSource, META_MIN_RETAINED_DELETE_SEQ, META_STATS, META_WATERMARK,
 };
 use super::{
     unix_now_secs, BlobEntry, CompactOptions, CompactProgress, CompactReport, ObjectId,
@@ -58,6 +59,8 @@ pub struct LocalRepoConfig {
     pub max_upload_size: u64,
     pub punch_hole: bool,
     pub punch_hole_min_bytes: u64,
+    pub tombstone_max_age: Duration,
+    pub tombstone_max_entries: usize,
 }
 
 impl LocalRepoConfig {
@@ -71,6 +74,8 @@ impl LocalRepoConfig {
             max_upload_size: storage.max_upload_size,
             punch_hole: storage.punch_hole,
             punch_hole_min_bytes: storage.punch_hole_min_bytes,
+            tombstone_max_age: storage.tombstone_max_age,
+            tombstone_max_entries: storage.tombstone_max_entries,
         }
     }
 }
@@ -246,7 +251,7 @@ struct PendingPut {
     id: ObjectId,
     payload: StagedPayload,
     actual_sha256: [u8; 32],
-    origin: WriteOrigin,
+    source: WriteSource,
     replace_corrupt: bool,
     reply: oneshot::Sender<Result<(), StorageError>>,
 }
@@ -257,7 +262,7 @@ struct CommittedPackItem {
     needle_offset: u64,
     payload_len: u64,
     seq: u64,
-    origin: WriteOrigin,
+    source: WriteSource,
     replace_corrupt: bool,
     reply: oneshot::Sender<Result<(), StorageError>>,
 }
@@ -304,6 +309,7 @@ enum CommitCmd {
     },
     DeleteBlob {
         id: ObjectId,
+        source: WriteSource,
         reply: oneshot::Sender<Result<u64, StorageError>>,
     },
     PutLock {
@@ -750,6 +756,8 @@ impl LocalRepo {
             Arc::clone(&seq_allocator),
             Arc::clone(&stats),
             open_res.watermark,
+            open_res.deletes_log_version,
+            open_res.min_retained_delete_seq,
         )?;
 
         let (commit_tx, commit_rx) = mpsc::unbounded_channel();
@@ -801,7 +809,7 @@ impl LocalRepo {
         id: ObjectId,
         payload: StagedPayload,
         actual_sha256: [u8; 32],
-        origin: WriteOrigin,
+        source: WriteSource,
         replace_corrupt: bool,
     ) -> Result<(), StorageError> {
         let (tx, rx) = oneshot::channel();
@@ -814,7 +822,7 @@ impl LocalRepo {
                 id,
                 payload,
                 actual_sha256,
-                origin,
+                source,
                 replace_corrupt,
                 reply: tx,
             });
@@ -913,6 +921,10 @@ impl LocalRepo {
         self.index.max_local_seq()
     }
 
+    pub fn min_retained_delete_seq(&self) -> u64 {
+        self.index.min_retained_delete_seq()
+    }
+
     pub fn list_seq_since(
         &self,
         after_seq: u64,
@@ -928,6 +940,16 @@ impl LocalRepo {
         limit: usize,
     ) -> Result<(u64, Vec<SeqEntry>, bool), StorageError> {
         self.index.list_local_seq_since(after_seq, limit)
+    }
+
+    pub fn list_seq_since_for_peer(
+        &self,
+        requester_node_id: Option<[u8; 16]>,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<(u64, u64, Vec<SeqEntry>, bool), StorageError> {
+        self.index
+            .list_seq_since_for_peer(requester_node_id, after_seq, limit)
     }
 
     pub fn list_kind_hashes(
@@ -978,9 +1000,10 @@ impl LocalRepo {
         let expected_kind = id.kind;
         tokio::task::spawn_blocking(move || {
             let _pin = pin;
-            let mut hbuf = [0u8; NEEDLE_HEADER_LEN];
-            pread_exact_into(&file, loc.needle_offset, &mut hbuf)?;
-            let hdr = NeedleHeader::decode(&hbuf)
+            let hdr_len = loc.pack_version.needle_header_len() as usize;
+            let mut hbuf = [0u8; NEEDLE_HEADER_LEN_V2];
+            pread_exact_into(&file, loc.needle_offset, &mut hbuf[..hdr_len])?;
+            let hdr = NeedleHeader::decode_versioned(loc.pack_version, &hbuf[..hdr_len])
                 .map_err(|e| StorageError::Corrupt(format!("corrupt needle header: {e}")))?;
             if hdr.kind != expected_kind || hdr.payload_len != loc.payload_len {
                 return Err(StorageError::Corrupt(
@@ -995,11 +1018,11 @@ impl LocalRepo {
 
     pub async fn put_blob_bytes(&self, id: ObjectId, data: &[u8]) -> Result<(), StorageError> {
         let cursor = std::io::Cursor::new(data);
-        self.put_blob_from_reader_with_origin(
+        self.put_blob_from_reader_with_source(
             id,
             Some(data.len() as u64),
             cursor,
-            WriteOrigin::Local,
+            WriteSource::Local,
             false,
         )
         .await
@@ -1009,16 +1032,11 @@ impl LocalRepo {
         &self,
         id: ObjectId,
         data: &[u8],
+        source: WriteSource,
     ) -> Result<(), StorageError> {
         let cursor = std::io::Cursor::new(data);
-        self.put_blob_from_reader_with_origin(
-            id,
-            Some(data.len() as u64),
-            cursor,
-            WriteOrigin::Replicated,
-            false,
-        )
-        .await
+        self.put_blob_from_reader_with_source(id, Some(data.len() as u64), cursor, source, false)
+            .await
     }
 
     pub async fn put_blob_from_reader<R: AsyncRead + Unpin>(
@@ -1027,7 +1045,7 @@ impl LocalRepo {
         expected_len: Option<u64>,
         reader: R,
     ) -> Result<(), StorageError> {
-        self.put_blob_from_reader_with_origin(id, expected_len, reader, WriteOrigin::Local, false)
+        self.put_blob_from_reader_with_source(id, expected_len, reader, WriteSource::Local, false)
             .await
     }
 
@@ -1037,11 +1055,11 @@ impl LocalRepo {
         expected_len: Option<u64>,
         reader: R,
     ) -> (Result<(), StorageError>, UploadTimings) {
-        self.put_blob_from_reader_with_origin_timed(
+        self.put_blob_from_reader_with_source_timed(
             id,
             expected_len,
             reader,
-            WriteOrigin::Local,
+            WriteSource::Local,
             false,
         )
         .await
@@ -1052,15 +1070,10 @@ impl LocalRepo {
         id: ObjectId,
         expected_len: Option<u64>,
         reader: R,
+        source: WriteSource,
     ) -> Result<(), StorageError> {
-        self.put_blob_from_reader_with_origin(
-            id,
-            expected_len,
-            reader,
-            WriteOrigin::Replicated,
-            false,
-        )
-        .await
+        self.put_blob_from_reader_with_source(id, expected_len, reader, source, false)
+            .await
     }
 
     /// Replaces a corrupt or missing pack blob from a verified replicated payload,
@@ -1070,20 +1083,15 @@ impl LocalRepo {
         id: ObjectId,
         expected_len: Option<u64>,
         reader: R,
+        source: WriteSource,
     ) -> Result<(), StorageError> {
         if id.kind == ObjectKind::Locks {
             return Err(StorageError::InvalidInput(
                 "heal_blob_from_reader does not support locks".to_string(),
             ));
         }
-        self.put_blob_from_reader_with_origin(
-            id,
-            expected_len,
-            reader,
-            WriteOrigin::Replicated,
-            true,
-        )
-        .await?;
+        self.put_blob_from_reader_with_source(id, expected_len, reader, source, true)
+            .await?;
         self.flush().await?;
         self.fd_cache.invalidate_prefix(&self.repo_dir);
         if let (Some(cache), Some(rk)) = (&self.cache, &self.repo_key) {
@@ -1092,9 +1100,14 @@ impl LocalRepo {
         Ok(())
     }
 
-    pub async fn heal_blob_bytes(&self, id: ObjectId, data: &[u8]) -> Result<(), StorageError> {
+    pub async fn heal_blob_bytes(
+        &self,
+        id: ObjectId,
+        data: &[u8],
+        source: WriteSource,
+    ) -> Result<(), StorageError> {
         let cursor = std::io::Cursor::new(data);
-        self.heal_blob_from_reader(id, Some(data.len() as u64), cursor)
+        self.heal_blob_from_reader(id, Some(data.len() as u64), cursor, source)
             .await
     }
 
@@ -1115,20 +1128,15 @@ impl LocalRepo {
         expected_len: Option<u64>,
         staged: StagedUpload,
         replace_corrupt: bool,
+        source: WriteSource,
     ) -> Result<(), StorageError> {
         if id.kind == ObjectKind::Locks {
             return Err(StorageError::InvalidInput(
                 "commit_staged_replicated_blob does not support locks".to_string(),
             ));
         }
-        self.commit_staged_non_lock_blob(
-            id,
-            expected_len,
-            staged,
-            WriteOrigin::Replicated,
-            replace_corrupt,
-        )
-        .await?;
+        self.commit_staged_non_lock_blob(id, expected_len, staged, source, replace_corrupt)
+            .await?;
         if replace_corrupt {
             self.flush().await?;
             self.fd_cache.invalidate_prefix(&self.repo_dir);
@@ -1144,7 +1152,7 @@ impl LocalRepo {
         id: ObjectId,
         expected_len: Option<u64>,
         staged: StagedUpload,
-        origin: WriteOrigin,
+        source: WriteSource,
         replace_corrupt: bool,
     ) -> Result<(), StorageError> {
         if self.closed.load(Ordering::Acquire) {
@@ -1178,29 +1186,29 @@ impl LocalRepo {
         }
 
         let actual_sha = staged.sha256();
-        self.submit_put_blob(id, staged.payload, actual_sha, origin, replace_corrupt)
+        self.submit_put_blob(id, staged.payload, actual_sha, source, replace_corrupt)
             .await
     }
 
-    async fn put_blob_from_reader_with_origin<R: AsyncRead + Unpin>(
+    async fn put_blob_from_reader_with_source<R: AsyncRead + Unpin>(
         &self,
         id: ObjectId,
         expected_len: Option<u64>,
         reader: R,
-        origin: WriteOrigin,
+        source: WriteSource,
         replace_corrupt: bool,
     ) -> Result<(), StorageError> {
-        self.put_blob_from_reader_with_origin_timed(id, expected_len, reader, origin, replace_corrupt)
+        self.put_blob_from_reader_with_source_timed(id, expected_len, reader, source, replace_corrupt)
             .await
             .0
     }
 
-    async fn put_blob_from_reader_with_origin_timed<R: AsyncRead + Unpin>(
+    async fn put_blob_from_reader_with_source_timed<R: AsyncRead + Unpin>(
         &self,
         id: ObjectId,
         expected_len: Option<u64>,
         mut reader: R,
-        origin: WriteOrigin,
+        source: WriteSource,
         replace_corrupt: bool,
     ) -> (Result<(), StorageError>, UploadTimings) {
         if self.closed.load(Ordering::Acquire) {
@@ -1332,7 +1340,7 @@ impl LocalRepo {
 
         let t_store = Instant::now();
         let res = self
-            .commit_staged_non_lock_blob(id, expected_len, staged, origin, replace_corrupt)
+            .commit_staged_non_lock_blob(id, expected_len, staged, source, replace_corrupt)
             .await;
         let storage = t_store.elapsed();
         (res, UploadTimings { body_read, storage })
@@ -1397,7 +1405,7 @@ impl LocalRepo {
             }
             let abs_offset = loc_fast
                 .needle_offset
-                .checked_add(NEEDLE_HEADER_LEN as u64)
+                .checked_add(loc_fast.pack_version.needle_header_len())
                 .and_then(|x| x.checked_add(start))
                 .ok_or_else(|| StorageError::InvalidInput("offset overflow".to_string()))?;
             let key = CacheKey::local_slice(Arc::clone(rk), loc_fast.vol_id, abs_offset, len as u32);
@@ -1419,9 +1427,10 @@ impl LocalRepo {
         }
         let target = usize::try_from(len)
             .map_err(|_| StorageError::InvalidInput("read_blob_range length too large".to_string()))?;
+        let hdr_len = loc.pack_version.needle_header_len() as usize;
         let abs_offset = loc
             .needle_offset
-            .checked_add(NEEDLE_HEADER_LEN as u64)
+            .checked_add(hdr_len as u64)
             .and_then(|x| x.checked_add(start))
             .ok_or_else(|| StorageError::InvalidInput("offset overflow".to_string()))?;
         let cache_key = if len <= CACHE_MAX_RANGE_BYTES {
@@ -1446,18 +1455,16 @@ impl LocalRepo {
         let expected_id = id.id;
         let expected_len = loc.payload_len;
         let needle_offset = loc.needle_offset;
+        let pack_version = loc.pack_version;
 
         let bytes = tokio::task::spawn_blocking(move || {
             let _pin = pin;
             if full_verified_read {
-                let total = NEEDLE_HEADER_LEN
+                let total = hdr_len
                     .checked_add(target)
                     .ok_or_else(|| StorageError::InvalidInput("read length overflow".to_string()))?;
                 let raw = pread_exact(&file, needle_offset, total)?;
-                let hdr_arr: &[u8; NEEDLE_HEADER_LEN] = raw[..NEEDLE_HEADER_LEN]
-                    .try_into()
-                    .map_err(|_| StorageError::Corrupt("short needle header".to_string()))?;
-                let hdr = NeedleHeader::decode(hdr_arr).map_err(|e| {
+                let hdr = NeedleHeader::decode_versioned(pack_version, &raw[..hdr_len]).map_err(|e| {
                     StorageError::Corrupt(format!("corrupt needle header: {e}"))
                 })?;
                 if hdr.kind != expected_kind || hdr.payload_len != expected_len {
@@ -1472,7 +1479,7 @@ impl LocalRepo {
                         "needle header sha256 mismatch".to_string(),
                     ));
                 }
-                let payload = raw.slice(NEEDLE_HEADER_LEN..);
+                let payload = raw.slice(hdr_len..);
                 let actual = sha256_bytes(&payload);
                 if actual != hdr.sha256 {
                     return Err(StorageError::Corrupt(
@@ -1517,9 +1524,10 @@ impl LocalRepo {
             return Err(StorageError::InvalidInput("range out of bounds".to_string()));
         }
 
+        let hdr_len = loc.pack_version.needle_header_len() as usize;
         let abs_start = loc
             .needle_offset
-            .checked_add(NEEDLE_HEADER_LEN as u64)
+            .checked_add(hdr_len as u64)
             .and_then(|x| x.checked_add(start))
             .ok_or_else(|| StorageError::InvalidInput("offset overflow".to_string()))?;
         let validate_hdr = start == 0;
@@ -1527,6 +1535,7 @@ impl LocalRepo {
         let expected_id = id.id;
         let expected_len = loc.payload_len;
         let needle_offset = loc.needle_offset;
+        let pack_version = loc.pack_version;
         let first_len = len.min(IO_BUF_BYTES as u64) as usize;
 
         // Read/validate header and first chunk synchronously BEFORE returning Ok(rx) so missing/
@@ -1534,9 +1543,9 @@ impl LocalRepo {
         let file_first = Arc::clone(&file);
         let first_chunk = tokio::task::spawn_blocking(move || -> Result<Bytes, StorageError> {
             if validate_hdr {
-                let mut hbuf = [0u8; NEEDLE_HEADER_LEN];
-                pread_exact_into(&file_first, needle_offset, &mut hbuf)?;
-                let hdr = NeedleHeader::decode(&hbuf).map_err(|e| {
+                let mut hbuf = [0u8; NEEDLE_HEADER_LEN_V2];
+                pread_exact_into(&file_first, needle_offset, &mut hbuf[..hdr_len])?;
+                let hdr = NeedleHeader::decode_versioned(pack_version, &hbuf[..hdr_len]).map_err(|e| {
                     StorageError::Corrupt(format!("corrupt needle header: {e}"))
                 })?;
                 if hdr.kind != expected_kind || hdr.payload_len != expected_len {
@@ -1643,16 +1652,15 @@ impl LocalRepo {
         let expected_len = loc.payload_len;
         let needle_offset = loc.needle_offset;
 
+        let hdr_len = loc.pack_version.needle_header_len() as usize;
+        let pack_version = loc.pack_version;
         let file_first = Arc::clone(&file);
         let first_chunk = tokio::task::spawn_blocking(move || -> Result<Bytes, StorageError> {
-            let total = NEEDLE_HEADER_LEN
+            let total = hdr_len
                 .checked_add(first_len)
                 .ok_or_else(|| StorageError::InvalidInput("read length overflow".to_string()))?;
             let raw = pread_exact(&file_first, needle_offset, total)?;
-            let hdr_arr: &[u8; NEEDLE_HEADER_LEN] = raw[..NEEDLE_HEADER_LEN]
-                .try_into()
-                .map_err(|_| StorageError::Corrupt("short needle header".to_string()))?;
-            let hdr = NeedleHeader::decode(hdr_arr)
+            let hdr = NeedleHeader::decode_versioned(pack_version, &raw[..hdr_len])
                 .map_err(|e| StorageError::Corrupt(format!("corrupt needle header: {e}")))?;
             if hdr.kind != expected_kind || hdr.payload_len != expected_len {
                 return Err(StorageError::Corrupt(
@@ -1669,7 +1677,7 @@ impl LocalRepo {
             if first_len == 0 {
                 Ok(Bytes::new())
             } else {
-                Ok(raw.slice(NEEDLE_HEADER_LEN..))
+                Ok(raw.slice(hdr_len..))
             }
         })
         .await
@@ -1682,7 +1690,7 @@ impl LocalRepo {
 
         let abs_payload_start = loc
             .needle_offset
-            .checked_add(NEEDLE_HEADER_LEN as u64)
+            .checked_add(hdr_len as u64)
             .ok_or_else(|| StorageError::InvalidInput("offset overflow".to_string()))?;
         let rem_start = abs_payload_start
             .checked_add(first_len as u64)
@@ -1737,6 +1745,14 @@ impl LocalRepo {
     }
 
     pub async fn delete_blob(&self, id: &ObjectId) -> Result<u64, StorageError> {
+        self.delete_blob_with_source(id, WriteSource::Local).await
+    }
+
+    pub async fn delete_blob_with_source(
+        &self,
+        id: &ObjectId,
+        source: WriteSource,
+    ) -> Result<u64, StorageError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(StorageError::Cancelled);
         }
@@ -1763,6 +1779,7 @@ impl LocalRepo {
         self.commit_tx
             .send(CommitCmd::DeleteBlob {
                 id: *id,
+                source,
                 reply: tx,
             })
             .map_err(|_| StorageError::Cancelled)?;
@@ -2057,7 +2074,7 @@ impl LocalRepo {
                         .write(true)
                         .open(&tmp_path)?,
                 );
-                out_file.write_all(&PackFileHeader { vol_id: new_vol_id }.encode())?;
+                out_file.write_all(&PackFileHeader::new_v2(new_vol_id).encode())?;
                 let mut write_off = PACK_FILE_HEADER_LEN as u64;
 
                 let mut toc = Vec::new();
@@ -2081,13 +2098,17 @@ impl LocalRepo {
                         continue;
                     }
 
-                    let mut hbuf = [0u8; NEEDLE_HEADER_LEN];
-                    if let Err(e) = pread_exact_into(&src_file, loc.needle_offset, &mut hbuf) {
+                    let src_hdr_len = loc.pack_version.needle_header_len() as usize;
+                    let mut hbuf = [0u8; NEEDLE_HEADER_LEN_V2];
+                    if let Err(e) =
+                        pread_exact_into(&src_file, loc.needle_offset, &mut hbuf[..src_hdr_len])
+                    {
                         tracing::error!(vol_id = pack_vol_id, offset = loc.needle_offset, error = %e, "compact: unreadable needle header, dropping");
                         damaged += 1;
                         continue;
                     }
-                    let Ok(hdr) = NeedleHeader::decode(&hbuf) else {
+                    let Ok(hdr) = NeedleHeader::decode_versioned(loc.pack_version, &hbuf[..src_hdr_len])
+                    else {
                         tracing::error!(vol_id = pack_vol_id, offset = loc.needle_offset, "compact: corrupt needle header, dropping");
                         damaged += 1;
                         continue;
@@ -2106,12 +2127,18 @@ impl LocalRepo {
                     }
 
                     let header_pos = write_off;
-                    let new_nh = NeedleHeader::new(kind, loc.seq, hdr.payload_len, hdr.sha256)?;
-                    out_file.write_all(&new_nh.encode()?)?;
+                    let new_nh = NeedleHeader::new_with_source(
+                        kind,
+                        loc.seq,
+                        hdr.payload_len,
+                        hdr.sha256,
+                        hdr.source_node_id,
+                    )?;
+                    out_file.write_all(&new_nh.encode_v2()?)?;
 
                     let mut hasher = Sha256Hasher::new();
                     let mut rem = hdr.payload_len;
-                    let mut cur = loc.needle_offset + NEEDLE_HEADER_LEN as u64;
+                    let mut cur = loc.needle_offset + src_hdr_len as u64;
                     let mut read_ok = true;
                     while rem > 0 {
                         let chunk = rem.min(scratch.len() as u64) as usize;
@@ -2146,6 +2173,7 @@ impl LocalRepo {
                         kind,
                         id_len: new_nh.id_len,
                         sha256: actual_sha,
+                        source_node_id: hdr.source_node_id,
                     });
                     copied.push(CopiedNeedle {
                         key,
@@ -2155,7 +2183,7 @@ impl LocalRepo {
                         payload_len: hdr.payload_len,
                         seq: loc.seq,
                     });
-                    write_off = header_pos + NEEDLE_HEADER_LEN as u64 + hdr.payload_len;
+                    write_off = header_pos + NEEDLE_HEADER_LEN_V2 as u64 + hdr.payload_len;
                     copied_bytes += hdr.payload_len;
                 }
 
@@ -2176,7 +2204,7 @@ impl LocalRepo {
                 let inner_file = out_file
                     .into_inner()
                     .map_err(|e| StorageError::Io(e.into_error()))?;
-                write_pack_toc_and_footer(&inner_file, write_off, toc)?;
+                write_pack_toc_and_footer_versioned(&inner_file, PackVersion::V2, write_off, toc)?;
                 inner_file.sync_data()?;
                 let meta = inner_file.metadata()?;
                 Ok(CopyPackOutcome {
@@ -2369,10 +2397,11 @@ impl LocalRepo {
                     }
                     let f = Arc::clone(&file);
                     let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
-                        let mut hbuf = [0u8; NEEDLE_HEADER_LEN];
-                        pread_exact_into(&f, loc.needle_offset, &mut hbuf)
+                        let hdr_len = loc.pack_version.needle_header_len() as usize;
+                        let mut hbuf = [0u8; NEEDLE_HEADER_LEN_V2];
+                        pread_exact_into(&f, loc.needle_offset, &mut hbuf[..hdr_len])
                             .map_err(|e| format!("read header at {}: {e}", loc.needle_offset))?;
-                        let hdr = NeedleHeader::decode(&hbuf)
+                        let hdr = NeedleHeader::decode_versioned(loc.pack_version, &hbuf[..hdr_len])
                             .map_err(|e| format!("decode header: {e}"))?;
                         if hdr.kind != kind || hdr.payload_len != loc.payload_len {
                             return Err("needle header metadata mismatch".to_string());
@@ -2385,7 +2414,7 @@ impl LocalRepo {
                         let mut hasher = Sha256Hasher::new();
                         let mut buf = vec![0u8; IO_BUF_BYTES];
                         let mut rem = hdr.payload_len;
-                        let mut cur = loc.needle_offset + NEEDLE_HEADER_LEN as u64;
+                        let mut cur = loc.needle_offset + hdr_len as u64;
                         while rem > 0 {
                             let chunk = rem.min(buf.len() as u64) as usize;
                             pread_exact_into(&f, cur, &mut buf[..chunk])
@@ -2617,21 +2646,28 @@ fn seal_lane_sync(
             Some(toc) => toc,
             None => {
                 let mut scanned = Vec::new();
-                scan_pack_needles(&mut f, PACK_FILE_HEADER_LEN as u64, data_end, |off, nh| {
-                    scanned.push(TocEntry {
-                        needle_offset: off,
-                        payload_len: nh.payload_len,
-                        seq: nh.seq,
-                        kind: nh.kind,
-                        id_len: nh.id_len,
-                        sha256: nh.sha256,
-                    });
-                })?;
+                scan_pack_needles(
+                    &mut f,
+                    PackVersion::V2,
+                    PACK_FILE_HEADER_LEN as u64,
+                    data_end,
+                    |off, nh| {
+                        scanned.push(TocEntry {
+                            needle_offset: off,
+                            payload_len: nh.payload_len,
+                            seq: nh.seq,
+                            kind: nh.kind,
+                            id_len: nh.id_len,
+                            sha256: nh.sha256,
+                            source_node_id: nh.source_node_id,
+                        });
+                    },
+                )?;
                 scanned
             }
         };
         f.seek(SeekFrom::Start(data_end))?;
-        write_pack_toc_and_footer(&f, data_end, entries)?;
+        write_pack_toc_and_footer_versioned(&f, PackVersion::V2, data_end, entries)?;
         let t = Instant::now();
         f.sync_data()?;
         crate::telemetry::record_writer_fdatasync(t.elapsed());
@@ -2771,7 +2807,7 @@ impl LaneDriverCtx {
         let mut created_pack: Option<CreatedPackInfo> = None;
 
         // Seal active lane pack BEFORE batch if item[0] would exceed `pack_target_size`.
-        let first_needed = NEEDLE_HEADER_LEN as u64 + batch[0].payload.len();
+        let first_needed = NEEDLE_HEADER_LEN_V2 as u64 + batch[0].payload.len();
         if lane.vol_id != 0
             && lane.offset > PACK_FILE_HEADER_LEN as u64
             && lane.offset.saturating_add(first_needed) > self.cfg.pack_target_size
@@ -2797,7 +2833,7 @@ impl LaneDriverCtx {
         let mut projected = start_base.saturating_add(first_needed);
         let mut split_at = batch.len();
         for (idx, item) in batch.iter().enumerate().skip(1) {
-            let need = NEEDLE_HEADER_LEN as u64 + item.payload.len();
+            let need = NEEDLE_HEADER_LEN_V2 as u64 + item.payload.len();
             if projected.saturating_add(need) > self.cfg.pack_target_size {
                 split_at = idx;
                 break;
@@ -2816,7 +2852,7 @@ impl LaneDriverCtx {
             pending_notify.notify_waiters();
         }
 
-        // Create a fresh pack segment if lane is currently empty.
+        // Create a fresh MRPK0002 pack segment if lane is currently empty.
         if lane.vol_id == 0 {
             let vid = self.next_vol_id.fetch_add(1, Ordering::AcqRel);
             let pack_path = packs_dir.join(pack_filename(vid));
@@ -2827,7 +2863,7 @@ impl LaneDriverCtx {
                     .read(true)
                     .write(true)
                     .open(&pack_path)?;
-                f.write_all(&PackFileHeader { vol_id: vid }.encode())?;
+                f.write_all(&PackFileHeader::new_v2(vid).encode())?;
                 if self.cfg.durability == DurabilityMode::GroupCommit {
                     sync_dir(&packs_dir)?;
                 }
@@ -2880,17 +2916,18 @@ impl LaneDriverCtx {
         let mut cur_off = batch_start_offset;
         for item in &batch {
             offsets.push(cur_off);
-            cur_off += NEEDLE_HEADER_LEN as u64 + item.payload.len();
+            cur_off += NEEDLE_HEADER_LEN_V2 as u64 + item.payload.len();
         }
         let batch_end_offset = cur_off;
 
         // Validate needle metadata BEFORE reserving seq numbers or writing payloads.
         for item in &batch {
-            if let Err(e) = NeedleHeader::new(
+            if let Err(e) = NeedleHeader::new_with_source(
                 item.id.kind,
                 0,
                 item.payload.len(),
                 item.actual_sha256,
+                item.source.node_id(),
             ) {
                 let msg = StorageError::Format(e).to_string();
                 let replies: Vec<_> = batch.into_iter().map(|b| b.reply).collect();
@@ -2936,7 +2973,7 @@ impl LaneDriverCtx {
         let mut scratch: Vec<u8> = Vec::new();
         let phase1_res: Result<(), StorageError> = (|| {
             for (i, item) in batch.iter().enumerate() {
-                let payload_off = offsets[i] + NEEDLE_HEADER_LEN as u64;
+                let payload_off = offsets[i] + NEEDLE_HEADER_LEN_V2 as u64;
                 match &item.payload {
                     StagedPayload::Mem(bytes) => {
                         pwrite_all_at(f, payload_off, bytes)?;
@@ -2976,18 +3013,19 @@ impl LaneDriverCtx {
             return;
         }
 
-        // Phase 2: reserve contiguous `(ticket, start_seq)`, pwrite 64B headers, sync_data().
+        // Phase 2: reserve contiguous `(ticket, start_seq)`, pwrite 80B v2 headers, sync_data().
         let (ticket, start_seq) = self.seq_allocator.reserve_pack_batch(batch.len() as u64);
         let phase2_res: Result<(u64, u64), StorageError> = (|| {
             for (i, item) in batch.iter().enumerate() {
                 let seq = start_seq + i as u64;
-                let nh = NeedleHeader::new(
+                let nh = NeedleHeader::new_with_source(
                     item.id.kind,
                     seq,
                     item.payload.len(),
                     item.actual_sha256,
+                    item.source.node_id(),
                 )?;
-                let nh_bytes = nh.encode()?;
+                let nh_bytes = nh.encode_v2()?;
                 pwrite_all_at(f, offsets[i], &nh_bytes)?;
             }
             if self.cfg.durability == DurabilityMode::GroupCommit {
@@ -3019,6 +3057,7 @@ impl LaneDriverCtx {
                             kind: item.id.kind,
                             id_len,
                             sha256: item.actual_sha256,
+                            source_node_id: item.source.node_id(),
                         });
                     }
                 }
@@ -3038,7 +3077,7 @@ impl LaneDriverCtx {
                             needle_offset: offsets[i],
                             payload_len: item.payload.len(),
                             seq,
-                            origin: item.origin,
+                            source: item.source,
                             replace_corrupt: item.replace_corrupt,
                             reply: item.reply,
                         }
@@ -3096,6 +3135,7 @@ enum PendingPackTicket {
 enum ImmediateCommitCmd {
     DeleteBlob {
         id: ObjectId,
+        source: WriteSource,
         reply: oneshot::Sender<Result<u64, StorageError>>,
     },
     PutLock {
@@ -3159,10 +3199,12 @@ struct CommitActorState {
     stats: Arc<parking_lot::RwLock<RepoStats>>,
     packs_cache: BTreeMap<u64, PackRecord>,
     watermark: Watermark,
+    deletes_log_version: DeletesLogVersion,
+    min_retained_delete_seq: u64,
     deletes_file: File,
     expected_ticket: u64,
     reorder_buf: BTreeMap<u64, PendingPackTicket>,
-    deferred_punches: Vec<(u64, u64, u64)>,
+    deferred_punches: Vec<(u64, u64, u64, u64)>, // (vol_id, needle_offset, needle_header_len, payload_len)
     dirty_redb: bool,
     last_durable_redb: Instant,
 }
@@ -3181,6 +3223,8 @@ impl CommitActorState {
         seq_allocator: Arc<SeqAllocator>,
         stats: Arc<parking_lot::RwLock<RepoStats>>,
         watermark: Watermark,
+        deletes_log_version: DeletesLogVersion,
+        min_retained_delete_seq: u64,
     ) -> Result<Self, StorageError> {
         let packs_cache = Self::load_packs_map(&index)?;
         let del_path = repo_dir.join("deletes.log");
@@ -3200,6 +3244,8 @@ impl CommitActorState {
             stats,
             packs_cache,
             watermark,
+            deletes_log_version,
+            min_retained_delete_seq,
             deletes_file,
             expected_ticket: 0,
             reorder_buf: BTreeMap::new(),
@@ -3210,27 +3256,30 @@ impl CommitActorState {
     }
 
     fn load_packs_map(index: &RedbIndex) -> Result<BTreeMap<u64, PackRecord>, StorageError> {
-        Ok(index
-            .list_packs()?
-            .into_iter()
-            .map(|s| {
-                (
-                    s.vol_id,
-                    PackRecord {
-                        sealed: s.sealed,
-                        live_blobs: s.live_blobs,
-                        total_blobs: s.total_blobs,
-                        live_bytes: s.live_bytes,
-                        dead_bytes: s.dead_bytes,
-                        punched_bytes: s.punched_bytes,
-                        apparent_bytes: s.apparent_bytes,
-                        allocated_bytes: s.allocated_bytes,
-                        created_unix: s.created_unix,
-                        sealed_unix: s.sealed_unix,
-                    },
-                )
-            })
-            .collect())
+        let mut out = BTreeMap::new();
+        for s in index.list_packs()? {
+            let pack_version = index
+                .get_pack(s.vol_id)?
+                .map(|p| p.pack_version)
+                .unwrap_or(PackVersion::V2);
+            out.insert(
+                s.vol_id,
+                PackRecord {
+                    sealed: s.sealed,
+                    pack_version,
+                    live_blobs: s.live_blobs,
+                    total_blobs: s.total_blobs,
+                    live_bytes: s.live_bytes,
+                    dead_bytes: s.dead_bytes,
+                    punched_bytes: s.punched_bytes,
+                    apparent_bytes: s.apparent_bytes,
+                    allocated_bytes: s.allocated_bytes,
+                    created_unix: s.created_unix,
+                    sealed_unix: s.sealed_unix,
+                },
+            );
+        }
+        Ok(out)
     }
 
     fn classify_cmd(
@@ -3278,8 +3327,8 @@ impl CommitActorState {
                     },
                 );
             }
-            CommitCmd::DeleteBlob { id, reply } => {
-                immediate.push(ImmediateCommitCmd::DeleteBlob { id, reply });
+            CommitCmd::DeleteBlob { id, source, reply } => {
+                immediate.push(ImmediateCommitCmd::DeleteBlob { id, source, reply });
             }
             CommitCmd::PutLock { id, data, reply } => {
                 immediate.push(ImmediateCommitCmd::PutLock { id, data, reply });
@@ -3511,7 +3560,7 @@ impl CommitActorState {
         let mut stats = self.stats.read().clone();
         recompute_stats_from_packs(&mut stats, &self.packs_cache);
 
-        self.index.write_txn(true, |_, packs_tbl, _, meta_tbl, _| {
+        self.index.write_txn(true, |_, packs_tbl, _, meta_tbl, _, _| {
             for &vid in &dead_sealed_vols {
                 packs_tbl
                     .remove(vid)
@@ -3538,7 +3587,8 @@ impl CommitActorState {
 
         if !dead_sealed_vols.is_empty() {
             let dead_set: HashSet<u64> = dead_sealed_vols.iter().copied().collect();
-            self.deferred_punches.retain(|(v, _, _)| !dead_set.contains(v));
+            self.deferred_punches
+                .retain(|(v, _, _, _)| !dead_set.contains(v));
             let packs_dir = self.repo_dir.join("packs");
             {
                 let _wg = self.io_lock.blocking_write();
@@ -3597,7 +3647,7 @@ impl CommitActorState {
             self.refresh_watermark_active();
             let mut stats = self.stats.read().clone();
             recompute_stats_from_packs(&mut stats, &self.packs_cache);
-            self.index.write_txn(true, |_, packs_tbl, _, meta_tbl, _| {
+            self.index.write_txn(true, |_, packs_tbl, _, meta_tbl, _, _| {
                 for &vid in &dead_sealed_vols {
                     packs_tbl
                         .remove(vid)
@@ -3625,7 +3675,8 @@ impl CommitActorState {
 
         if !dead_sealed_vols.is_empty() {
             let dead_set: HashSet<u64> = dead_sealed_vols.iter().copied().collect();
-            self.deferred_punches.retain(|(v, _, _)| !dead_set.contains(v));
+            self.deferred_punches
+                .retain(|(v, _, _, _)| !dead_set.contains(v));
             let packs_dir = self.repo_dir.join("packs");
             {
                 let _wg = self.io_lock.blocking_write();
@@ -3724,11 +3775,12 @@ impl CommitActorState {
 
         let mut blob_put_ops: Vec<(Vec<u8>, BlobLocation)> = Vec::new();
         let mut blob_del_ops: Vec<Vec<u8>> = Vec::new();
-        let mut seq_put_ops: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut seq_put_ops: Vec<(u64, SeqEntryOp, WriteSource, ObjectKind, Option<[u8; 32]>)> =
+            Vec::new();
         let mut seq_del_ops: Vec<u64> = Vec::new();
         let mut lock_put_ops: Vec<([u8; 32], Vec<u8>)> = Vec::new();
         let mut lock_del_ops: Vec<[u8; 32]> = Vec::new();
-        let mut pending_deletes: Vec<(u64, u64, u64)> = Vec::new();
+        let mut pending_deletes: Vec<(u64, u64, u64, u64)> = Vec::new();
         let mut overlay_blobs: HashMap<Vec<u8>, Option<BlobLocation>> = HashMap::new();
         let mut overlay_locks: HashMap<[u8; 32], bool> = HashMap::new();
         let mut dirty_vols: HashSet<u64> = HashSet::new();
@@ -3757,6 +3809,7 @@ impl CommitActorState {
                 if let Some(c) = created {
                     packs_cache.entry(c.vol_id).or_insert(PackRecord {
                         sealed: false,
+                        pack_version: PackVersion::V2,
                         apparent_bytes: c.apparent_bytes,
                         allocated_bytes: c.allocated_bytes,
                         created_unix: c.created_unix,
@@ -3816,13 +3869,12 @@ impl CommitActorState {
 
                         if cur_loc.is_some() && item.id.kind.is_immutable() && !item.replace_corrupt
                         {
-                            // Duplicate arrived before InFlightKeys/staging check: tombstone written needle.
-                            let del_seq = self.seq_allocator.alloc_delete_seq();
-                            let rec = DeleteRecord {
+                            // Site 1: Duplicate immutable needle race -> physical-only tombstone, NO SeqEntry::Delete.
+                            let rec = DeleteRecord::physical_only(
                                 vol_id,
-                                needle_offset: item.needle_offset,
-                                seq: del_seq,
-                            };
+                                item.needle_offset,
+                                item.seq,
+                            );
                             if let Err(e) = self.append_delete_record(rec) {
                                 replies.push(BatchReply::Unit(item.reply, Err(e)));
                                 continue;
@@ -3833,7 +3885,12 @@ impl CommitActorState {
                                 p.total_blobs += 1;
                                 p.dead_bytes += item.payload_len;
                             }
-                            pending_deletes.push((vol_id, item.needle_offset, item.payload_len));
+                            pending_deletes.push((
+                                vol_id,
+                                item.needle_offset,
+                                NEEDLE_HEADER_LEN_V2 as u64,
+                                item.payload_len,
+                            ));
                             replies.push(BatchReply::Unit(
                                 item.reply,
                                 Err(StorageError::AlreadyExists(format!("{:?}", item.id))),
@@ -3842,12 +3899,12 @@ impl CommitActorState {
                         }
 
                         if let Some(prev) = cur_loc {
-                            let del_seq = self.seq_allocator.alloc_delete_seq();
-                            let rec = DeleteRecord {
-                                vol_id: prev.vol_id,
-                                needle_offset: prev.needle_offset,
-                                seq: del_seq,
-                            };
+                            // Site 2: Config / replace_corrupt overwrite -> physical-only tombstone, NO SeqEntry::Delete.
+                            let rec = DeleteRecord::physical_only(
+                                prev.vol_id,
+                                prev.needle_offset,
+                                prev.seq,
+                            );
                             if let Err(e) = self.append_delete_record(rec) {
                                 replies.push(BatchReply::Unit(item.reply, Err(e)));
                                 continue;
@@ -3860,7 +3917,12 @@ impl CommitActorState {
                                 dirty_vols.insert(prev.vol_id);
                             }
                             seq_del_ops.push(prev.seq);
-                            pending_deletes.push((prev.vol_id, prev.needle_offset, prev.payload_len));
+                            pending_deletes.push((
+                                prev.vol_id,
+                                prev.needle_offset,
+                                prev.pack_version.needle_header_len(),
+                                prev.payload_len,
+                            ));
                         } else if item.id.kind == ObjectKind::Snapshots {
                             stats.snapshot_count += 1;
                         }
@@ -3871,6 +3933,7 @@ impl CommitActorState {
                             needle_offset: item.needle_offset,
                             payload_len: item.payload_len,
                             seq: item.seq,
+                            pack_version: PackVersion::V2,
                         };
                         if let Some(p) = self.packs_cache.get_mut(&vol_id) {
                             p.total_blobs += 1;
@@ -3881,7 +3944,10 @@ impl CommitActorState {
                         blob_put_ops.push((item.key, new_loc));
                         seq_put_ops.push((
                             item.seq,
-                            encode_seq_value(item.origin, item.id.kind, item.id.id),
+                            SeqEntryOp::Put,
+                            item.source,
+                            item.id.kind,
+                            item.id.id,
                         ));
                         stats.last_modified_unix = now;
                         replies.push(BatchReply::Unit(item.reply, Ok(())));
@@ -3932,7 +3998,7 @@ impl CommitActorState {
                     dirty_redb_local = true;
                     replies.push(BatchReply::Unit(reply, Ok(())));
                 }
-                ImmediateCommitCmd::DeleteBlob { id, reply } => {
+                ImmediateCommitCmd::DeleteBlob { id, source, reply } => {
                     let key = id.to_db_key();
                     let cur_loc = if let Some(opt) = overlay_blobs.get(&key) {
                         *opt
@@ -3946,11 +4012,23 @@ impl CommitActorState {
                         ));
                         continue;
                     };
-                    let del_seq = self.seq_allocator.alloc_delete_seq();
-                    let rec = DeleteRecord {
-                        vol_id: loc.vol_id,
-                        needle_offset: loc.needle_offset,
-                        seq: del_seq,
+                    // Site 3: Explicit DeleteBlob -> logical MRDEL002 + SeqEntryOp::Delete in same txn.
+                    let delete_seq = self.seq_allocator.alloc_delete_seq();
+                    let rec = match DeleteRecord::logical(
+                        loc.vol_id,
+                        loc.needle_offset,
+                        loc.seq,
+                        delete_seq,
+                        id.kind,
+                        id.id,
+                        source.node_id(),
+                        now,
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            replies.push(BatchReply::Size(reply, Err(StorageError::Format(e))));
+                            continue;
+                        }
                     };
                     if let Err(e) = self.append_delete_record(rec) {
                         replies.push(BatchReply::Size(reply, Err(e)));
@@ -3971,7 +4049,19 @@ impl CommitActorState {
                     overlay_blobs.insert(key.clone(), None);
                     blob_del_ops.push(key);
                     seq_del_ops.push(loc.seq);
-                    pending_deletes.push((loc.vol_id, loc.needle_offset, loc.payload_len));
+                    seq_put_ops.push((
+                        delete_seq,
+                        SeqEntryOp::Delete,
+                        source,
+                        id.kind,
+                        id.id,
+                    ));
+                    pending_deletes.push((
+                        loc.vol_id,
+                        loc.needle_offset,
+                        loc.pack_version.needle_header_len(),
+                        loc.payload_len,
+                    ));
                     replies.push(BatchReply::Size(reply, Ok(loc.payload_len)));
                 }
             }
@@ -4004,7 +4094,7 @@ impl CommitActorState {
         if dirty_redb_local || need_immediate_redb || !dirty_vols.is_empty() {
             let commit_res = self.index.write_txn(
                 need_immediate_redb,
-                |blobs_tbl, packs_tbl, locks_tbl, meta_tbl, seq_tbl| {
+                |blobs_tbl, packs_tbl, locks_tbl, meta_tbl, seq_tbl, origins_tbl| {
                     for k in &blob_del_ops {
                         blobs_tbl
                             .remove(k.as_slice())
@@ -4015,14 +4105,16 @@ impl CommitActorState {
                             .insert(k.as_slice(), loc.encode().as_slice())
                             .map_err(|e| StorageError::Db(e.to_string()))?;
                     }
-                    for (seq, val) in &seq_put_ops {
-                        seq_tbl
-                            .insert(*seq, val.as_slice())
-                            .map_err(|e| StorageError::Db(e.to_string()))?;
-                    }
                     for seq in &seq_del_ops {
                         seq_tbl
                             .remove(*seq)
+                            .map_err(|e| StorageError::Db(e.to_string()))?;
+                    }
+                    for &(seq, op, source, kind, sha) in &seq_put_ops {
+                        let source_slot = intern_seq_origin(origins_tbl, seq_tbl, source)?;
+                        let val = encode_seq_value(op, source_slot, kind, sha);
+                        seq_tbl
+                            .insert(seq, val.as_slice())
                             .map_err(|e| StorageError::Db(e.to_string()))?;
                     }
                     for k in &lock_del_ops {
@@ -4072,7 +4164,8 @@ impl CommitActorState {
 
         if !dead_sealed_vols.is_empty() {
             let dead_set: HashSet<u64> = dead_sealed_vols.iter().copied().collect();
-            self.deferred_punches.retain(|(v, _, _)| !dead_set.contains(v));
+            self.deferred_punches
+                .retain(|(v, _, _, _)| !dead_set.contains(v));
             let packs_dir = self.repo_dir.join("packs");
             {
                 let _wg = self.io_lock.blocking_write();
@@ -4107,7 +4200,7 @@ impl CommitActorState {
 
     fn process_deferred_punches(
         &mut self,
-        new_deletes: Vec<(u64, u64, u64)>,
+        new_deletes: Vec<(u64, u64, u64, u64)>,
         packs_cache: &mut BTreeMap<u64, PackRecord>,
         stats: &mut RepoStats,
     ) -> Result<(), StorageError> {
@@ -4119,9 +4212,9 @@ impl CommitActorState {
 
         let mut pinned_cache: HashMap<u64, bool> = HashMap::new();
         let mut touched_vols: HashSet<u64> = HashSet::new();
-        let mut still_deferred: Vec<(u64, u64, u64)> = Vec::new();
+        let mut still_deferred: Vec<(u64, u64, u64, u64)> = Vec::new();
 
-        for (vid, off, plen) in candidates {
+        for (vid, off, hdr_len, plen) in candidates {
             if plen < self.cfg.punch_hole_min_bytes || !packs_cache.contains_key(&vid) {
                 continue;
             }
@@ -4130,10 +4223,10 @@ impl CommitActorState {
                 self.active_vol_pins.is_pinned(vid)
             });
             if is_pinned {
-                still_deferred.push((vid, off, plen));
+                still_deferred.push((vid, off, hdr_len, plen));
                 continue;
             }
-            let punched = self.punch_needle_hole_unpinned(vid, off, plen);
+            let punched = self.punch_needle_hole_unpinned(vid, off, hdr_len, plen);
             if punched > 0
                 && let Some(p) = packs_cache.get_mut(&vid)
             {
@@ -4159,7 +4252,7 @@ impl CommitActorState {
         }
 
         recompute_stats_from_packs(stats, packs_cache);
-        self.index.write_txn(false, |_, packs_tbl, _, meta_tbl, _| {
+        self.index.write_txn(false, |_, packs_tbl, _, meta_tbl, _, _| {
             for &vid in &touched_vols {
                 if let Some(p) = packs_cache.get(&vid) {
                     packs_tbl
@@ -4177,8 +4270,84 @@ impl CommitActorState {
         Ok(())
     }
 
+    fn upgrade_deletes_log_to_v2(&mut self) -> Result<(), StorageError> {
+        if self.deletes_log_version == DeletesLogVersion::V2 {
+            return Ok(());
+        }
+        let cur_len = self.watermark.deletes_log_offset;
+        let mut upgraded: Vec<DeleteRecord> = Vec::new();
+        if cur_len > DELETES_LOG_HEADER_LEN_V1 as u64 {
+            scan_deletes_log(
+                &mut self.deletes_file,
+                DeletesLogVersion::V1,
+                DELETES_LOG_HEADER_LEN_V1 as u64,
+                cur_len,
+                |rec| {
+                    upgraded.push(DeleteRecord::physical_only(
+                        rec.vol_id,
+                        rec.needle_offset,
+                        rec.target_seq,
+                    ));
+                },
+            )?;
+        }
+
+        let tmp_dir = self.repo_dir.join("tmp");
+        fs::create_dir_all(&tmp_dir)?;
+        let tmp_path = tmp_dir.join("deletes.log.tmp");
+        let new_gen = self.watermark.deletes_log_gen.saturating_add(1);
+        let new_offset = {
+            let f = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&tmp_path)?;
+            let mut bw = BufWriter::with_capacity(IO_BUF_BYTES, f);
+            bw.write_all(&DeletesLogHeader::new_v2(new_gen, self.min_retained_delete_seq).encode_v2())?;
+            for rec in &upgraded {
+                bw.write_all(&rec.encode_v2()?)?;
+            }
+            let inner = bw
+                .into_inner()
+                .map_err(|e| StorageError::Io(e.into_error()))?;
+            inner.sync_data()?;
+            DELETES_LOG_HEADER_LEN_V2 as u64 + (upgraded.len() as u64) * DELETE_RECORD_LEN_V2 as u64
+        };
+
+        let final_path = self.repo_dir.join("deletes.log");
+        fs::rename(&tmp_path, &final_path)?;
+        sync_dir(&self.repo_dir)?;
+
+        let mut reopened = OpenOptions::new().read(true).write(true).open(&final_path)?;
+        reopened.seek(SeekFrom::Start(new_offset))?;
+        self.deletes_file = reopened;
+        self.deletes_log_version = DeletesLogVersion::V2;
+        self.watermark.deletes_log_gen = new_gen;
+        self.watermark.deletes_log_offset = new_offset;
+
+        self.index.write_txn(true, |_, _, _, meta_tbl, _, _| {
+            meta_tbl
+                .insert(META_WATERMARK, self.watermark.encode().as_slice())
+                .map_err(|e| StorageError::Db(e.to_string()))?;
+            meta_tbl
+                .insert(
+                    META_MIN_RETAINED_DELETE_SEQ,
+                    self.min_retained_delete_seq.to_le_bytes().as_slice(),
+                )
+                .map_err(|e| StorageError::Db(e.to_string()))?;
+            Ok(())
+        })?;
+        self.dirty_redb = false;
+        self.last_durable_redb = Instant::now();
+        Ok(())
+    }
+
     fn append_delete_record(&mut self, rec: DeleteRecord) -> Result<(), StorageError> {
-        let encoded = rec.encode();
+        if self.deletes_log_version == DeletesLogVersion::V1 {
+            self.upgrade_deletes_log_to_v2()?;
+        }
+        let encoded = rec.encode_v2()?;
         self.deletes_file
             .seek(SeekFrom::Start(self.watermark.deletes_log_offset))?;
         self.deletes_file.write_all(&encoded)?;
@@ -4186,12 +4355,18 @@ impl CommitActorState {
         Ok(())
     }
 
-    fn punch_needle_hole_unpinned(&self, vol_id: u64, needle_offset: u64, payload_len: u64) -> u64 {
+    fn punch_needle_hole_unpinned(
+        &self,
+        vol_id: u64,
+        needle_offset: u64,
+        needle_header_len: u64,
+        payload_len: u64,
+    ) -> u64 {
         let pack_path = self.repo_dir.join("packs").join(pack_filename(vol_id));
         let Ok(f) = OpenOptions::new().read(true).write(true).open(&pack_path) else {
             return 0;
         };
-        punch_hole_interior(&f, needle_offset, payload_len).unwrap_or(0)
+        punch_hole_interior(&f, needle_offset, needle_header_len, payload_len).unwrap_or(0)
     }
 
     fn drop_empty_sealed_packs(&mut self, vol_ids: &[u64]) -> Result<(u64, u64), StorageError> {
@@ -4219,7 +4394,7 @@ impl CommitActorState {
         st.deletes_since_compaction = 0;
         recompute_stats_from_packs(&mut st, &self.packs_cache);
 
-        self.index.write_txn(true, |_, packs_tbl, _, meta_tbl, _| {
+        self.index.write_txn(true, |_, packs_tbl, _, meta_tbl, _, _| {
             for &vid in &to_remove {
                 packs_tbl
                     .remove(vid)
@@ -4236,7 +4411,8 @@ impl CommitActorState {
 
         let packs_dir = self.repo_dir.join("packs");
         let rm_set: HashSet<u64> = to_remove.iter().copied().collect();
-        self.deferred_punches.retain(|(v, _, _)| !rm_set.contains(v));
+        self.deferred_punches
+            .retain(|(v, _, _, _)| !rm_set.contains(v));
         {
             let _wg = self.io_lock.blocking_write();
             for &vid in &to_remove {
@@ -4284,6 +4460,7 @@ impl CommitActorState {
         let mut tombstones = Vec::new();
         let mut new_prec = PackRecord {
             sealed: true,
+            pack_version: PackVersion::V2,
             total_blobs: copied.len() as u64,
             apparent_bytes,
             allocated_bytes,
@@ -4304,17 +4481,18 @@ impl CommitActorState {
                         needle_offset: c.new_offset,
                         payload_len: c.payload_len,
                         seq: c.seq,
+                        pack_version: PackVersion::V2,
                     },
                 ));
                 new_prec.live_blobs += 1;
                 new_prec.live_bytes += c.payload_len;
             } else {
-                let del_seq = self.seq_allocator.alloc_delete_seq();
-                tombstones.push(DeleteRecord {
-                    vol_id: new_vol_id,
-                    needle_offset: c.new_offset,
-                    seq: del_seq,
-                });
+                // Site 4: mid-compaction delete forwarding -> physical-only tombstone, NO SeqEntry::Delete.
+                tombstones.push(DeleteRecord::physical_only(
+                    new_vol_id,
+                    c.new_offset,
+                    c.seq,
+                ));
                 new_prec.dead_bytes += c.payload_len;
             }
         }
@@ -4340,7 +4518,7 @@ impl CommitActorState {
         st.deletes_since_compaction = 0;
         recompute_stats_from_packs(&mut st, &self.packs_cache);
 
-        self.index.write_txn(true, |blobs_tbl, packs_tbl, _, meta_tbl, _| {
+        self.index.write_txn(true, |blobs_tbl, packs_tbl, _, meta_tbl, _, _| {
             for (k, loc) in &live_remaps {
                 blobs_tbl
                     .insert(k.as_slice(), loc.encode().as_slice())
@@ -4369,7 +4547,8 @@ impl CommitActorState {
         self.last_durable_redb = Instant::now();
 
         let old_set: HashSet<u64> = old_vol_ids.iter().copied().collect();
-        self.deferred_punches.retain(|(v, _, _)| !old_set.contains(v));
+        self.deferred_punches
+            .retain(|(v, _, _, _)| !old_set.contains(v));
         {
             let _wg = self.io_lock.blocking_write();
             for &old_vid in old_vol_ids {
@@ -4394,32 +4573,95 @@ impl CommitActorState {
 
     fn compact_deletes_log_if_needed(&mut self, min_bytes: u64) -> Result<bool, StorageError> {
         let cur_len = self.watermark.deletes_log_offset;
-        if cur_len <= DELETES_LOG_HEADER_LEN as u64 || cur_len < min_bytes {
+        let cur_hdr_len = self.deletes_log_version.header_len();
+        if cur_len <= cur_hdr_len || cur_len < min_bytes {
             return Ok(false);
         }
 
+        let upgraded_from_v1 = self.deletes_log_version == DeletesLogVersion::V1;
         let live_vols: HashSet<u64> = self.packs_cache.keys().copied().collect();
+        let now = unix_now_secs();
+        let max_age_secs = self.cfg.tombstone_max_age.as_secs();
 
         let mut total = 0u64;
-        let mut kept = Vec::new();
+        let mut kept_live_phys: Vec<DeleteRecord> = Vec::new();
+        let mut logical_candidates: Vec<DeleteRecord> = Vec::new();
+        let mut converted_to_logical = 0u64;
+        let mut dropped_max_delete_seq = 0u64;
+        let mut dropped_delete_seqs: Vec<u64> = Vec::new();
+
         scan_deletes_log(
             &mut self.deletes_file,
-            DELETES_LOG_HEADER_LEN as u64,
+            self.deletes_log_version,
+            cur_hdr_len,
             cur_len,
-            |rec| {
+            |mut rec| {
                 total += 1;
-                if live_vols.contains(&rec.vol_id) {
-                    kept.push(rec);
+                if rec.vol_id != 0 && live_vols.contains(&rec.vol_id) {
+                    kept_live_phys.push(if upgraded_from_v1 {
+                        DeleteRecord::physical_only(rec.vol_id, rec.needle_offset, rec.target_seq)
+                    } else {
+                        rec
+                    });
+                } else if rec.is_logical() {
+                    if rec.vol_id != 0 || rec.needle_offset != 0 || rec.target_seq != 0 {
+                        rec.vol_id = 0;
+                        rec.needle_offset = 0;
+                        rec.target_seq = 0;
+                        converted_to_logical += 1;
+                    }
+                    if now.saturating_sub(rec.created_unix) > max_age_secs {
+                        dropped_max_delete_seq = dropped_max_delete_seq.max(rec.delete_seq);
+                        dropped_delete_seqs.push(rec.delete_seq);
+                    } else {
+                        logical_candidates.push(rec);
+                    }
                 }
             },
         )?;
 
-        if (kept.len() as u64) * 2 >= total {
+        // Enforce per-repo tombstone count cap (never drop live-pack physical records).
+        let live_logical_count = kept_live_phys.iter().filter(|r| r.is_logical()).count();
+        let max_logical_candidates = self
+            .cfg
+            .tombstone_max_entries
+            .saturating_sub(live_logical_count);
+        if logical_candidates.len() > max_logical_candidates {
+            logical_candidates.sort_by_key(|r| r.delete_seq);
+            let drop_count = logical_candidates.len() - max_logical_candidates;
+            for rec in logical_candidates.drain(..drop_count) {
+                dropped_max_delete_seq = dropped_max_delete_seq.max(rec.delete_seq);
+                dropped_delete_seqs.push(rec.delete_seq);
+            }
+        }
+
+        // Keep `min_retained_delete_seq` strictly contiguous if clock skew aged out a newer seq.
+        if dropped_max_delete_seq > 0 {
+            let mut remaining = Vec::with_capacity(logical_candidates.len());
+            for rec in logical_candidates {
+                if rec.delete_seq <= dropped_max_delete_seq {
+                    dropped_delete_seqs.push(rec.delete_seq);
+                } else {
+                    remaining.push(rec);
+                }
+            }
+            logical_candidates = remaining;
+        }
+
+        let mut kept = kept_live_phys;
+        kept.extend(logical_candidates);
+
+        let should_rewrite = (kept.len() as u64) * 2 < total
+            || dropped_max_delete_seq > 0
+            || upgraded_from_v1
+            || converted_to_logical > 0;
+        if !should_rewrite {
             self.deletes_file
                 .seek(SeekFrom::Start(self.watermark.deletes_log_offset))?;
             return Ok(false);
         }
 
+        let new_min_retained = self.min_retained_delete_seq.max(dropped_max_delete_seq);
         let tmp_dir = self.repo_dir.join("tmp");
         fs::create_dir_all(&tmp_dir)?;
         let tmp_path = tmp_dir.join("deletes.log.tmp");
@@ -4432,15 +4674,15 @@ impl CommitActorState {
                 .write(true)
                 .open(&tmp_path)?;
             let mut bw = BufWriter::with_capacity(IO_BUF_BYTES, f);
-            bw.write_all(&DeletesLogHeader { log_gen: new_gen }.encode())?;
+            bw.write_all(&DeletesLogHeader::new_v2(new_gen, new_min_retained).encode_v2())?;
             for rec in &kept {
-                bw.write_all(&rec.encode())?;
+                bw.write_all(&rec.encode_v2()?)?;
             }
             let inner = bw
                 .into_inner()
                 .map_err(|e| StorageError::Io(e.into_error()))?;
             inner.sync_data()?;
-            DELETES_LOG_HEADER_LEN as u64 + (kept.len() as u64) * 32
+            DELETES_LOG_HEADER_LEN_V2 as u64 + (kept.len() as u64) * DELETE_RECORD_LEN_V2 as u64
         };
 
         let final_path = self.repo_dir.join("deletes.log");
@@ -4450,12 +4692,25 @@ impl CommitActorState {
         let mut reopened = OpenOptions::new().read(true).write(true).open(&final_path)?;
         reopened.seek(SeekFrom::Start(new_offset))?;
         self.deletes_file = reopened;
+        self.deletes_log_version = DeletesLogVersion::V2;
+        self.min_retained_delete_seq = new_min_retained;
         self.watermark.deletes_log_gen = new_gen;
         self.watermark.deletes_log_offset = new_offset;
 
-        self.index.write_txn(true, |_, _, _, meta_tbl, _| {
+        self.index.write_txn(true, |_, _, _, meta_tbl, seq_tbl, _| {
+            for &dseq in &dropped_delete_seqs {
+                seq_tbl
+                    .remove(dseq)
+                    .map_err(|e| StorageError::Db(e.to_string()))?;
+            }
             meta_tbl
                 .insert(META_WATERMARK, self.watermark.encode().as_slice())
+                .map_err(|e| StorageError::Db(e.to_string()))?;
+            meta_tbl
+                .insert(
+                    META_MIN_RETAINED_DELETE_SEQ,
+                    new_min_retained.to_le_bytes().as_slice(),
+                )
                 .map_err(|e| StorageError::Db(e.to_string()))?;
             Ok(())
         })?;
@@ -4476,6 +4731,8 @@ impl CommitActorState {
 
         let outcome = self.index.rebuild_exclusive(preserve_locks)?;
         self.watermark = outcome.watermark;
+        self.min_retained_delete_seq = outcome.min_retained_delete_seq;
+        self.deletes_log_version = outcome.deletes_log_version;
         self.packs_cache = Self::load_packs_map(&self.index)?;
 
         let mut del_f = OpenOptions::new()
@@ -4539,6 +4796,8 @@ mod tests {
             max_upload_size: 64 * 1024 * 1024,
             punch_hole: false,
             punch_hole_min_bytes: 1024 * 1024,
+            tombstone_max_age: crate::config::DEFAULT_TOMBSTONE_MAX_AGE,
+            tombstone_max_entries: crate::config::DEFAULT_TOMBSTONE_MAX_ENTRIES,
         }
     }
 
@@ -4703,7 +4962,7 @@ mod tests {
         let clean_pack_len = fs::metadata(&active_pack).unwrap().len();
         {
             let mut f = OpenOptions::new().append(true).open(&active_pack).unwrap();
-            f.write_all(&crate::storage::pack_format::TOC_MARKER).unwrap();
+            f.write_all(&crate::storage::pack_format::TOC_MARKER_V2).unwrap();
             f.write_all(&[0xDEu8; 17]).unwrap();
         }
         let clean_del_len = fs::metadata(repo_dir.join("deletes.log")).unwrap().len();
@@ -4791,7 +5050,7 @@ mod tests {
         let pack_p = repo_dir.join("packs").join(pack_filename(loc_a.vol_id));
         {
             let mut pf = OpenOptions::new().read(true).write(true).open(&pack_p).unwrap();
-            let target = loc_a.needle_offset + NEEDLE_HEADER_LEN as u64 + 10;
+            let target = loc_a.needle_offset + NEEDLE_HEADER_LEN_V2 as u64 + 10;
             pf.seek(SeekFrom::Start(target)).unwrap();
             let mut b = [0u8; 1];
             pf.read_exact(&mut b).unwrap();
@@ -4848,7 +5107,7 @@ mod tests {
             .write(true)
             .open(&tmp_path)
             .unwrap();
-        out_file.write_all(&PackFileHeader { vol_id: new_vid }.encode()).unwrap();
+        out_file.write_all(&PackFileHeader::new_v2(new_vid).encode()).unwrap();
         let mut write_off = PACK_FILE_HEADER_LEN as u64;
         let mut toc = Vec::new();
         let mut copied = Vec::new();
@@ -4859,7 +5118,7 @@ mod tests {
                 .read_blob_range(&ObjectId::with_digest(kind, dig).unwrap(), 0, loc.payload_len)
                 .await
                 .unwrap();
-            out_file.write_all(&nh.encode().unwrap()).unwrap();
+            out_file.write_all(&nh.encode_v2().unwrap()).unwrap();
             out_file.write_all(&payload).unwrap();
             toc.push(TocEntry {
                 needle_offset: write_off,
@@ -4868,6 +5127,7 @@ mod tests {
                 kind,
                 id_len: nh.id_len,
                 sha256: dig,
+                source_node_id: nh.source_node_id,
             });
             copied.push(CopiedNeedle {
                 key: make_blob_key(kind, nh.id_len, &dig),
@@ -4877,9 +5137,9 @@ mod tests {
                 payload_len: loc.payload_len,
                 seq: loc.seq,
             });
-            write_off += NEEDLE_HEADER_LEN as u64 + loc.payload_len;
+            write_off += NEEDLE_HEADER_LEN_V2 as u64 + loc.payload_len;
         }
-        write_pack_toc_and_footer(&out_file, write_off, toc).unwrap();
+        write_pack_toc_and_footer_versioned(&out_file, PackVersion::V2, write_off, toc).unwrap();
         out_file.sync_data().unwrap();
         let meta = out_file.metadata().unwrap();
 
@@ -4985,12 +5245,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn seq_index_origins_deletes_compaction_and_v1_rebuild() {
+    async fn seq_index_origins_deletes_compaction_and_v2_rebuild() {
         let dir = tempfile::tempdir().unwrap();
         let repo_dir = dir.path().join("seq-repo");
         make_empty_repo(&repo_dir);
         let fd_cache = Arc::new(FdCache::new(32));
 
+        let peer_id = [0x77u8; 16];
+        let peer_source = WriteSource::Peer(peer_id);
         let repo = LocalRepo::open(&repo_dir, test_cfg(4096), Arc::clone(&fd_cache)).unwrap();
         // seq 1: local config
         repo.put_blob_bytes(ObjectId::config(), b"cfg-v1").await.unwrap();
@@ -5005,13 +5267,15 @@ mod tests {
         // seq 2: local data d1
         repo.put_blob_bytes(d1_id, &d1).await.unwrap();
         // seq 3: replicated data d2 (rolls pack 1 -> sealed!)
-        repo.put_replicated_blob_bytes(d2_id, &d2).await.unwrap();
+        repo.put_replicated_blob_bytes(d2_id, &d2, peer_source)
+            .await
+            .unwrap();
         // seq 4: local snapshot d3
         repo.put_blob_bytes(d3_id, &d3).await.unwrap();
-        // seq 5 (write) + seq 6 (delete tombstone of seq 1): local config overwrite
+        // seq 5: local config overwrite (physical-only tombstone for seq 1, NO SeqEntry::Delete)
         repo.put_blob_bytes(ObjectId::config(), b"cfg-v2").await.unwrap();
 
-        // local_only=true skips replicated d2 and displaced seq 1.
+        // local_only=true skips peer_source d2 and displaced seq 1.
         let (max_s, local_entries) = repo.list_seq_since(0, 100, true).unwrap();
         assert_eq!(max_s, repo.max_seq().unwrap());
         let local_kinds: Vec<ObjectKind> = local_entries.iter().map(|e| e.kind).collect();
@@ -5021,18 +5285,22 @@ mod tests {
         );
         assert_eq!(local_entries[0].sha256, d1_id.id);
         assert_eq!(local_entries[1].sha256, d3_id.id);
-        assert_eq!(local_entries[2].origin, WriteOrigin::Local);
+        assert_eq!(local_entries[2].source, WriteSource::Local);
 
-        // local_only=false returns replicated d2 too.
+        // local_only=false returns peer-origin d2 too.
         let (_, all_entries) = repo.list_seq_since(0, 100, false).unwrap();
         assert_eq!(all_entries.len(), 4);
-        assert_eq!(all_entries[1].origin, WriteOrigin::Replicated);
+        assert_eq!(all_entries[1].source, peer_source);
         assert_eq!(all_entries[1].sha256, d2_id.id);
 
-        // Delete d1 -> pruned from list_seq_since; compaction preserves remaining seqs without new Local entries.
+        // Delete d1 -> emits logical Delete entry at delete_seq; compaction preserves Put origins
+        // AND retains the logical Delete tombstone!
         repo.delete_blob(&d1_id).await.unwrap();
         let (_, after_del) = repo.list_seq_since(0, 100, true).unwrap();
-        assert_eq!(after_del.len(), 2);
+        assert_eq!(after_del.len(), 3);
+        assert_eq!(after_del[2].op, SeqEntryOp::Delete);
+        assert_eq!(after_del[2].sha256, d1_id.id);
+        assert_eq!(after_del[2].source, WriteSource::Local);
         let pre_compact_seqs: Vec<u64> = after_del.iter().map(|e| e.seq).collect();
 
         repo.compact(
@@ -5054,11 +5322,15 @@ mod tests {
             pre_compact_seqs
         );
 
-        // Downgrade META_SCHEMA_VERSION to 1 and reopen -> automatic TOC rebuild restores seq_index!
+        // Downgrade META_SCHEMA_VERSION to 2 and reopen -> automatic TOC rebuild restores exact
+        // peer_source Put origin AND retained Delete entry!
         repo.index
-            .write_txn(true, |_, _, _, meta_tbl, _| {
+            .write_txn(true, |_, _, _, meta_tbl, _, _| {
                 meta_tbl
-                    .insert(crate::storage::redb_index::META_SCHEMA_VERSION, 1u32.to_le_bytes().as_slice())
+                    .insert(
+                        crate::storage::redb_index::META_SCHEMA_VERSION,
+                        2u32.to_le_bytes().as_slice(),
+                    )
                     .map_err(|e| StorageError::Db(e.to_string()))?;
                 Ok(())
             })
@@ -5067,12 +5339,106 @@ mod tests {
 
         let reopened_idx = RedbIndex::open_or_rebuild(&repo_dir).unwrap();
         assert!(reopened_idx.rebuilt);
-        let (_, rebuilt_entries) = reopened_idx.index.list_seq_since(0, 100, true).unwrap();
-        assert_eq!(rebuilt_entries.len(), 3); // d2, d3, config
-        assert!(rebuilt_entries.iter().any(|e| e.sha256 == d2_id.id));
-        assert!(rebuilt_entries.iter().any(|e| e.sha256 == d3_id.id));
-        assert!(rebuilt_entries.iter().any(|e| e.kind == ObjectKind::Config));
+        let (_, _, rebuilt_all, _) = reopened_idx
+            .index
+            .list_seq_since_for_peer(None, 0, 100)
+            .unwrap();
+        assert_eq!(rebuilt_all.len(), 4); // d2 (Peer), d3 (Local), config (Local), Delete d1 (Local)
+        assert!(rebuilt_all
+            .iter()
+            .any(|e| e.op == SeqEntryOp::Put && e.sha256 == d2_id.id && e.source == peer_source));
+        assert!(rebuilt_all
+            .iter()
+            .any(|e| e.op == SeqEntryOp::Put && e.sha256 == d3_id.id && e.source == WriteSource::Local));
+        assert!(rebuilt_all
+            .iter()
+            .any(|e| e.op == SeqEntryOp::Put && e.kind == ObjectKind::Config));
+        assert!(rebuilt_all
+            .iter()
+            .any(|e| e.op == SeqEntryOp::Delete && e.sha256 == d1_id.id && e.source == WriteSource::Local));
+        // Excluding peer_id filters out d2 but keeps Local entries including Delete d1.
+        let (_, _, for_peer, _) = reopened_idx
+            .index
+            .list_seq_since_for_peer(Some(peer_id), 0, 100)
+            .unwrap();
+        assert!(!for_peer.iter().any(|e| e.sha256 == d2_id.id));
+        assert_eq!(for_peer.len(), 3);
         reopened_idx.index.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deletes_log_v1_auto_upgrades_and_tombstone_compaction_advances_floor() {
+        use crate::storage::pack_format::{read_deletes_log_header, DELETES_LOG_HEADER_LEN_V1};
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("del-upgrade-repo");
+        make_empty_repo(&repo_dir);
+        let fd_cache = Arc::new(FdCache::new(32));
+
+        // Seed a legacy MRDEL001 deletes.log before opening LocalRepo.
+        let mut df = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(repo_dir.join("deletes.log"))
+            .unwrap();
+        df.write_all(&DeletesLogHeader::new_v1(1).encode_v1())
+            .unwrap();
+        df.sync_data().unwrap();
+        assert_eq!(
+            fs::metadata(repo_dir.join("deletes.log")).unwrap().len(),
+            DELETES_LOG_HEADER_LEN_V1 as u64
+        );
+
+        let mut cfg = test_cfg(4096);
+        cfg.write_lanes = 1; // deterministic pack rolling for packs 1 and 2
+        cfg.tombstone_max_entries = 1; // keep only 1 logical tombstone after pack reclaim
+        let repo = LocalRepo::open(&repo_dir, cfg, Arc::clone(&fd_cache)).unwrap();
+
+        let p1 = vec![0x11u8; 3000];
+        let p2 = vec![0x22u8; 3000];
+        let p3 = vec![0x33u8; 3000];
+        let (id1, _) = data_id(&p1);
+        let (id2, _) = data_id(&p2);
+        let (id3, _) = data_id(&p3);
+        let peer_id = [0x44u8; 16];
+
+        repo.put_blob_bytes(id1, &p1).await.unwrap();
+        repo.put_blob_bytes(id2, &p2).await.unwrap();
+        repo.put_blob_bytes(id3, &p3).await.unwrap();
+
+        // Deleting id1 auto-upgrades MRDEL001 -> MRDEL002 and unlinks empty sealed pack 1.
+        repo.delete_blob(&id1).await.unwrap();
+        let mut f_check = File::open(repo_dir.join("deletes.log")).unwrap();
+        assert_eq!(
+            read_deletes_log_header(&mut f_check).unwrap().version,
+            DeletesLogVersion::V2
+        );
+        // Deleting id2 with peer source unlinks pack 2, creating a 2nd logical-only tombstone.
+        repo.delete_blob_with_source(&id2, WriteSource::Peer(peer_id))
+            .await
+            .unwrap();
+
+        // Compaction converts reclaimed records to logical-only and prunes the lowest delete_seq
+        // to honor tombstone_max_entries = 1, advancing min_retained_delete_seq!
+        assert!(repo.compact_deletes_log(1).await.unwrap());
+        let min_ret = repo.min_retained_delete_seq();
+        assert!(min_ret > 0, "expected min_retained_delete_seq to advance");
+
+        let mut f_after = File::open(repo_dir.join("deletes.log")).unwrap();
+        let hdr_after = read_deletes_log_header(&mut f_after).unwrap();
+        assert_eq!(hdr_after.version, DeletesLogVersion::V2);
+        assert_eq!(hdr_after.min_retained_delete_seq, min_ret);
+
+        // Only the newer Delete (id2) remains in seq_index; older Delete (id1) was pruned.
+        let (_, ret_after, entries, _) = repo.list_seq_since_for_peer(None, 0, 100).unwrap();
+        assert_eq!(ret_after, min_ret);
+        assert!(!entries.iter().any(|e| e.op == SeqEntryOp::Delete && e.sha256 == id1.id));
+        assert!(entries.iter().any(|e| {
+            e.op == SeqEntryOp::Delete
+                && e.sha256 == id2.id
+                && e.source == WriteSource::Peer(peer_id)
+        }));
+        repo.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -5165,9 +5531,15 @@ mod tests {
         assert_eq!(staged_mem.len(), small.len() as u64);
         assert_eq!(staged_mem.sha256(), small_sha);
         assert!(matches!(staged_mem.payload, StagedPayload::Mem(_)));
-        repo.commit_staged_replicated_blob(small_id, Some(small.len() as u64), staged_mem, false)
-            .await
-            .unwrap();
+        repo.commit_staged_replicated_blob(
+            small_id,
+            Some(small.len() as u64),
+            staged_mem,
+            false,
+            WriteSource::Peer([0x11u8; 16]),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             repo.read_blob_range(&small_id, 0, small.len() as u64)
                 .await
@@ -5185,7 +5557,8 @@ mod tests {
                 small_id,
                 Some(small.len() as u64),
                 staged_dup,
-                false
+                false,
+                WriteSource::Peer([0x11u8; 16]),
             )
             .await,
             Err(StorageError::AlreadyExists(_))
@@ -5197,8 +5570,14 @@ mod tests {
         stager_bad.write_chunk(b"hello").await.unwrap();
         let staged_bad = stager_bad.finish().await.unwrap();
         assert!(matches!(
-            repo.commit_staged_replicated_blob(wrong_id, Some(5), staged_bad, false)
-                .await,
+            repo.commit_staged_replicated_blob(
+                wrong_id,
+                Some(5),
+                staged_bad,
+                false,
+                WriteSource::Peer([0x11u8; 16]),
+            )
+            .await,
             Err(StorageError::ChecksumMismatch)
         ));
 
@@ -5213,9 +5592,15 @@ mod tests {
         assert_eq!(staged_file.len(), big.len() as u64);
         assert_eq!(staged_file.sha256(), big_sha);
         assert!(matches!(staged_file.payload, StagedPayload::File { .. }));
-        repo.commit_staged_replicated_blob(big_id, Some(big.len() as u64), staged_file, false)
-            .await
-            .unwrap();
+        repo.commit_staged_replicated_blob(
+            big_id,
+            Some(big.len() as u64),
+            staged_file,
+            false,
+            WriteSource::Peer([0x11u8; 16]),
+        )
+        .await
+        .unwrap();
         assert_eq!(fs::read_dir(repo_dir.join("tmp")).unwrap().count(), 0);
         assert_eq!(
             repo.read_blob_range(&big_id, 0, big.len() as u64)

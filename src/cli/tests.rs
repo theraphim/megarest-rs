@@ -341,6 +341,8 @@ async fn offline_reindex_checks_active_flock_and_parallel_verify_detects_corrupt
         max_upload_size: 16 * 1024 * 1024,
         punch_hole: false,
         punch_hole_min_bytes: 1024 * 1024,
+        tombstone_max_age: crate::config::DEFAULT_TOMBSTONE_MAX_AGE,
+        tombstone_max_entries: crate::config::DEFAULT_TOMBSTONE_MAX_ENTRIES,
     };
     let repo = LocalRepo::open(&repo_dir, cfg, Arc::new(FdCache::new(32))).unwrap();
     repo.put_blob_bytes(ObjectId::config(), b"cfg").await.unwrap();
