@@ -797,6 +797,13 @@ pub async fn serve(
         ));
     }
 
+    // Register signal handlers BEFORE sending READY=1: systemd (v257+) with
+    // Type=notify-reload inspects SigCgt on READY=1 and refuses startup if SIGHUP
+    // is not yet caught.
+    let mut sighup = signal(SignalKind::hangup())?;
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sigint = signal(SignalKind::interrupt())?;
+
     let initial_status = format_serving_status(&storage);
     send_sd_status(&[NotifyState::Ready, NotifyState::Status(&initial_status)]);
 
@@ -853,10 +860,6 @@ pub async fn serve(
             }
         }
     });
-
-    let mut sighup = signal(SignalKind::hangup())?;
-    let mut sigterm = signal(SignalKind::terminate())?;
-    let mut sigint = signal(SignalKind::interrupt())?;
 
     loop {
         tokio::select! {
