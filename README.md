@@ -92,7 +92,7 @@ MEGAREST_PORTAL_PUBLIC_URL="https://backup.stingr.net"
 
 Ferron 3 strips the matched `location` prefix before forwarding, and `megarest` automatically trusts `X-Forwarded-Prefix`, `X-Forwarded-Proto`, `X-Forwarded-Host`, and `X-Forwarded-For` from Unix socket peers:
 
-```nginx
+```kdl
 backup.stingr.net {
     # Block Prometheus metrics externally (labels expose group and repo names)
     status 404 {
@@ -126,6 +126,59 @@ backup.stingr.net {
     }
 }
 ```
+
+#### Nginx Reverse Proxy
+
+Use the following `location` blocks inside an Nginx `server { ... }` block (or an `include`d vhost snippet):
+
+```nginx
+# Block Prometheus metrics externally (labels expose group and repo names)
+location = /metrics {
+    return 404;
+}
+location = /admin/metrics {
+    return 404;
+}
+
+# Normalize /admin -> /admin/ so relative links and Path=/admin cookies match cleanly
+location = /admin {
+    return 301 $scheme://$host/admin/;
+}
+
+# Admin Web UI on dedicated ui_only socket (optionally restrict by LAN/VPN IP here)
+location /admin/ {
+    # allow 10.0.0.0/8;
+    # deny all;
+    proxy_pass http://unix:/run/megarest/ui.sock:/;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Prefix /admin;
+    proxy_buffering off;
+    proxy_read_timeout 3600s;
+}
+
+# Backups (/backup/*, /t/*) + User Portal (/portal/*, /static/*, GET / -> /portal/)
+location / {
+    proxy_pass http://unix:/run/megarest/server.sock;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    client_max_body_size 0;
+    proxy_request_buffering off;
+    proxy_buffering off;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+}
+```
+
+*(Ensure the Nginx worker user—typically `nginx` or `www-data`—can connect to `/run/megarest/*.sock`, for example by adding it to the `megarest` group or adjusting socket permissions. `megarest` also sends `X-Accel-Buffering: no` automatically on SSE endpoints.)*
 
 ### 4. OAuth2 / OIDC Callbacks & Local Metrics
 
