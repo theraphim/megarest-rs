@@ -50,7 +50,7 @@ For the external HTTP API, TOML schemas, Admin UI routes, CLI commands, and `MEG
 
 ```text
 $MEGAREST_BASE_PATH/
-  .s3-locks.redb                         # Shared lock DB for all S3-backed groups
+  .peer-state.redb                       # Node identity, group epochs, cursors & tx journal (peer mode)
   {group}/
     {repo}/                              # Self-contained local repository
       packs/
@@ -356,7 +356,7 @@ Each S3-configured group constructs an `Arc<AmazonS3>` via `object_store::aws::A
   - `POST` → Stream `<= stage_mem_limit` in RAM (or `> stage_mem_limit` via `store.put_multipart(&path)` streaming `8 MiB` parts while updating `Sha256`): **only call `upload.complete()` if `Sha256 == id`** (else `upload.abort().await` and return `400 Bad Request`). For non-`config` objects, pass `PutMode::Create` (`If-None-Match: *`) where supported (`Error::AlreadyExists` → `403 Forbidden`).
   - `LIST v1/v2` → `store.list(Some(&prefix))` mapping `ObjectMeta { location, size }` and **immediately aborting with `500`/`502` on any stream `Err`** (never returning truncated `200 OK`).
   - `DELETE` → `store.delete(&path)` (`Error::NotFound` → `404`).
-- **Locks:** Stored locally in `$MEGAREST_BASE_PATH/.s3-locks.redb` (`[group]\0[repo]\0[sha256]` → raw bytes) protected by the same group-commit / `redb` handle.
+- **Locks:** Stored natively in S3 at `s3://{bucket}/{prefix}/{repo}/locks/{64hex}` using `PutMode::Create` (`If-None-Match: *`) and bypassing `S3FifoCache`, so stateless multi-frontend S3 deployments require zero local disk state (replaced the legacy `.s3-locks.redb` store in Phase 7).
 - **Async Stats Warming:** Startup and reload spawn bounded-concurrency (`4`) S3 prefix scanners under the server's `CancellationToken` to populate cached `RepoStats` (`logical_bytes`, `snapshot_count`, `disk_bytes == logical_bytes`, `garbage_bytes == 0`), updated incrementally on live traffic and rescanned when stale (`> 1h`).
 
 ---
@@ -419,7 +419,7 @@ megarest-rs/
     │   ├── pack_format.rs            # MRPK0001 / MRND / MRTOC001 / MRPKEND1 / MRDEL001 / MRDL codecs
     │   ├── redb_index.rs             # Disposable index.redb wrapper, multi-unsealed catch-up, lookup_batch_state, full reindex
     │   ├── local_repo.rs             # Staging, Stage A WriteLanePool + Stage B CommitActor, ActiveVolPins + async Range streaming, post-commit punch_hole, non-blocking compact, verify
-    │   ├── s3_repo.rs                # object_store S3Backend (streaming Range, multipart SHA-256, .s3-locks.redb)
+    │   ├── s3_repo.rs                # object_store S3Backend (streaming Range, multipart SHA-256, native S3 locks)
     │   ├── multi_repo.rs             # RwLock-backed coalesced open, RAII RepoGuard, flock-safe warm_local_stats, singleflight free-space, idle/LRU eviction, trash & auto-purge
     │   └── verify.rs                 # Shared SHA-256 verification + offline verify/reindex entrypoints
     ├── http/
@@ -441,7 +441,7 @@ megarest-rs/
   - `fd_cache.rs`, `redb_index.rs`, `local_repo.rs` (`writer_actor` group-commit, streaming staging, `pread` Range, watermark catch-up, full TOC reindex, `O(1)` dead-pack unlink, opt-in `FALLOC_FL_PUNCH_HOLE`, non-blocking incremental compaction, `verify`), `multi_repo.rs` (RAII `RepoGuard`, coalesced opens, idle/LRU eviction, `.trash-*`/`.purging-*`).
   - Intensive crash-simulation, 16 GiB offset boundary (`> 4 GiB` sparse seek tests), concurrent compact + delete, and corruption-recovery tests.
 - **Phase 3 — S3 Backend (`object_store`) & `S3FifoCache`:**
-  - `s3_repo.rs` (streaming `get_range`, multipart SHA-256 upload, strict list error handling, `.s3-locks.redb`, bounded background stats warming), `has_local_repos` safety guard, `s3fifo.rs` integration, and MinIO/mock `InMemory` integration tests.
+  - `s3_repo.rs` (streaming `get_range`, multipart SHA-256 upload, strict list error handling, bounded background stats warming; locks initially in `.s3-locks.redb`, replaced with S3-native `{prefix}/{repo}/locks/{64hex}` in Phase 7), `has_local_repos` safety guard, `s3fifo.rs` integration, and MinIO/mock `InMemory` integration tests.
 - **Phase 4 — HTTP Server, Restic Wire Protocol & Daemon Lifecycle:**
   - Port `crabfiler` `http/mod.rs`, `ranges.rs`, `telemetry.rs`, `reload.rs`, `x509.rs`, `systemd` socket activation & `sd_notify`.
   - Implement `/backup/{group}/{repo}/{path...}`, `/healthz`, `/metrics`, plus comprehensive HTTP integration tests covering v1/v2 `[]`, `Range` + suffix ranges, `HEAD /config`, missing lock `404`, chunked HTTP/2 uploads, `can_delete`/`can_delete_repo`, and auth cache invalidation.

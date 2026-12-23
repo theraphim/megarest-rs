@@ -23,7 +23,7 @@
       <div class="small">deletes.log: {{ data.deletes_log_human }} (offset {{ data.watermark.deletes_log_offset }})</div>
       <div class="small">Next seq: {{ data.watermark.next_seq }}</div>
       {% else %}
-      <div class="small text-body-secondary">S3 direct object layout (locks in .s3-locks.redb)</div>
+      <div class="small text-body-secondary">S3 direct object layout (native S3 locks)</div>
       {% endif %}
     </div></div>
   </div>

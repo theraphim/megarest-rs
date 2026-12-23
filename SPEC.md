@@ -64,7 +64,7 @@ Base path: `/backup/{group}/{repo}/{path...}`. All requests require HTTP Basic A
 
 #### Path & Object Rules
 
-- **Group & repo names:** Both `{group}` and `{repo}` are mandatory and validated against `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$` (also rejecting `"."` and `".."`). Because leading `.` is disallowed, repository names can never collide with internal `.trash-*`, `.purging-*`, or `.s3-locks.redb` entries.
+- **Group & repo names:** Both `{group}` and `{repo}` are mandatory and validated against `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$` (also rejecting `"."` and `".."`). Because leading `.` is disallowed, repository names can never collide with internal `.trash-*`, `.purging-*`, or `.peer-state.redb` entries.
 - **Valid object kinds (`{kind}`):** `config`, `keys`, `locks`, `snapshots`, `index`, `data`.
 - **`config` singleton:** `{kind} == "config"` MUST NOT have a trailing object ID (`/backup/{group}/{repo}/config` only; trailing non-empty segments return `400`). Both `GET` and `HEAD` are supported on `/config`. Uploading `config` overwrites the existing singleton.
 - **Content-addressed objects (`keys`, `locks`, `snapshots`, `index`, `data`):**
@@ -188,8 +188,8 @@ Groups configured with `backend = "s3"` route repository operations to S3-compat
 
 - **Native restic S3 layout:**
   - Config singleton: `s3://{bucket}/{prefix}/{repo}/config`
-  - All other objects (except locks): `s3://{bucket}/{prefix}/{repo}/{kind}/{64hex}`
-- **Lock storage:** S3 repository locks bypass S3 and live in a shared local `redb` database at `$MEGAREST_BASE_PATH/.s3-locks.redb`, keyed by `[group]\0[repo]\0[sha256: 32B]`. *(Phase 3 single-node behavior; planned Phase 7 in [`REPLICATION.md`](REPLICATION.md) moves locks natively to S3 `{prefix}/{repo}/locks/{64hex}` for stateless multi-frontend S3 deployments.)*
+  - All other objects (including locks): `s3://{bucket}/{prefix}/{repo}/{kind}/{64hex}`
+- **Lock storage:** S3 repository locks are stored natively in S3 at `s3://{bucket}/{prefix}/{repo}/locks/{64hex}` using `PutMode::Create` (`If-None-Match: *`) and always bypass `S3FifoCache`, enabling stateless multi-frontend S3 deployments with zero local disk state. *(Replaced the Phase 3 `.s3-locks.redb` store in Phase 7; see [`REPLICATION.md`](REPLICATION.md).)*
 - **Behavioral rules:**
   - `POST /backup/{group}/{repo}/?create=true` → `200 OK` no-op (prefix emerges on first upload; S3 stats record marks repo initialized if queried).
   - `DELETE /backup/{group}/{repo}/` → `501 Not Implemented`.
@@ -303,7 +303,7 @@ All byte sizes accept `B`, `K`/`KB`, `Ki`/`KiB`, `M`/`MB`, `Mi`/`MiB`, `G`/`GB`,
 
 | Variable | Default | Description |
 |---|---|---|
-| `MEGAREST_BASE_PATH` | `/var/lib/megarest` | Root directory containing `{group}/{repo}` repositories and `.s3-locks.redb`. |
+| `MEGAREST_BASE_PATH` | `/var/lib/megarest` | Root directory containing `{group}/{repo}` repositories (and `.peer-state.redb` when peer replication is enabled). |
 | `MEGAREST_AUTH_CONFIG_FILE` | `/etc/megarest/config.toml` (or `$CONFIGURATION_DIRECTORY/config.toml`) | Path to main backup `config.toml`. |
 | `MEGAREST_LISTEN_HTTP` | `127.0.0.1:18183` (if no listeners configured) | Comma-separated HTTP/1.1 + `h2c` TCP bind addresses. |
 | `MEGAREST_LISTEN_HTTPS` | *(empty)* | Comma-separated TLS TCP addresses (requires TLS cert/key). |
