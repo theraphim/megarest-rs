@@ -40,6 +40,66 @@ const PEER_UDP_SOCKET_BUF_BYTES: usize = 8 * 1024 * 1024;
 const PEER_UDP_SOCKET_BUF_WARN_MIN: usize = 4 * 1024 * 1024;
 const PEER_EVENT_CHANNEL_CAPACITY: usize = 256;
 const PEER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+
+/// Deduplicates resolved socket addresses while preserving `getaddrinfo`'s
+/// preferred first family, then interleaving the two address families so
+/// IPv4/IPv6 fallback is always tried on attempt #2.
+fn interleave_addr_families(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut seen = HashSet::new();
+    let mut first_is_v4 = None;
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+    for addr in addrs {
+        if !seen.insert(addr) {
+            continue;
+        }
+        let pref_v4 = *first_is_v4.get_or_insert(addr.is_ipv4());
+        if addr.is_ipv4() == pref_v4 {
+            primary.push(addr);
+        } else {
+            secondary.push(addr);
+        }
+    }
+    let mut out = Vec::with_capacity(primary.len() + secondary.len());
+    let mut p = primary.into_iter();
+    let mut s = secondary.into_iter();
+    loop {
+        match (p.next(), s.next()) {
+            (Some(a), Some(b)) => {
+                out.push(a);
+                out.push(b);
+            }
+            (Some(a), None) => {
+                out.push(a);
+                out.extend(p);
+                break;
+            }
+            (None, Some(b)) => {
+                out.push(b);
+                out.extend(s);
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+    out
+}
+
+/// Checks via a local kernel FIB lookup (`UdpSocket::connect`, zero packets sent)
+/// whether `target` has a route on this host, filtering out `ENETUNREACH` addresses
+/// before QUIC transmits anything.
+fn probe_udp_routable(target: SocketAddr) -> bool {
+    let bind_addr = if target.is_ipv6() {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+    } else {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+    };
+    let Ok(sock) = UdpSocket::bind(bind_addr) else {
+        return false;
+    };
+    sock.connect(target).is_ok()
+}
 
 pub(crate) fn tune_peer_udp_socket(udp: &UdpSocket) {
     let sock = socket2::SockRef::from(udp);
@@ -1508,7 +1568,7 @@ impl PeerTransport {
         )
         .map_err(PeerError::Handshake)?;
 
-        let mut addrs: Vec<SocketAddr> = tokio::select! {
+        let addrs: Vec<SocketAddr> = tokio::select! {
             biased;
             _ = slot.slot_cancel.cancelled() => return Err(PeerError::NotConnected),
             res = tokio::net::lookup_host(endpoint_str) => res
@@ -1520,23 +1580,30 @@ impl PeerTransport {
                 "no addresses resolved for {endpoint_str}"
             )));
         }
-        let ep_is_v4 = self
-            .outbound_endpoint
-            .local_addr()
-            .map(|a| a.is_ipv4())
-            .unwrap_or(true);
-        addrs.sort_by_key(|a| if a.is_ipv4() == ep_is_v4 { 0 } else { 1 });
+        let ordered = interleave_addr_families(addrs);
+        let routable: Vec<SocketAddr> = ordered
+            .into_iter()
+            .filter(|a| {
+                let ok = probe_udp_routable(*a);
+                if !ok {
+                    tracing::debug!(
+                        peer = %slot.peer_name,
+                        addr = %a,
+                        "skipping unroutable peer address"
+                    );
+                }
+                ok
+            })
+            .collect();
+        if routable.is_empty() {
+            return Err(PeerError::Handshake(format!(
+                "no routable addresses for {endpoint_str}"
+            )));
+        }
 
-        let target = addrs[0];
-        let ep = self.dial_endpoint_for(target)?;
-        let connecting = ep
-            .connect_with(client_cfg, target, PEER_SNI)
-            .map_err(|e| PeerError::Handshake(format!("quinn connect: {e}")))?;
-        let conn = tokio::select! {
-            biased;
-            _ = slot.slot_cancel.cancelled() => return Err(PeerError::NotConnected),
-            res = connecting => res?,
-        };
+        let conn = self
+            .connect_happy_eyeballs(slot, client_cfg, &routable)
+            .await?;
         tokio::select! {
             biased;
             _ = slot.slot_cancel.cancelled() => {
@@ -1545,6 +1612,125 @@ impl PeerTransport {
             }
             res = self.handle_outbound_conn(slot, conn.clone(), entry.cert_sha256) => res,
         }
+    }
+
+    async fn connect_happy_eyeballs(
+        self: &Arc<Self>,
+        slot: &Arc<PeerSlot>,
+        client_cfg: quinn::ClientConfig,
+        targets: &[SocketAddr],
+    ) -> Result<quinn::Connection, PeerError> {
+        if targets.is_empty() {
+            return Err(PeerError::Handshake("no target addresses".into()));
+        }
+
+        let spawn_attempt =
+            |js: &mut JoinSet<(SocketAddr, Result<quinn::Connection, PeerError>)>,
+             target: SocketAddr| {
+                let ep_res = self.dial_endpoint_for(target);
+                let cfg = client_cfg.clone();
+                js.spawn(async move {
+                    let ep = match ep_res {
+                        Ok(ep) => ep,
+                        Err(e) => return (target, Err(e)),
+                    };
+                    let connecting = match ep.connect_with(cfg, target, PEER_SNI) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            return (
+                                target,
+                                Err(PeerError::Handshake(format!("quinn connect {target}: {e}"))),
+                            );
+                        }
+                    };
+                    let res = tokio::time::timeout(PEER_HANDSHAKE_TIMEOUT, connecting)
+                        .await
+                        .map_err(|_| {
+                            PeerError::Handshake(format!("quinn connect {target} timed out"))
+                        })
+                        .and_then(|r| r.map_err(PeerError::from));
+                    (target, res)
+                });
+            };
+
+        let close_losers =
+            |js: &mut JoinSet<(SocketAddr, Result<quinn::Connection, PeerError>)>| {
+                js.abort_all();
+                while let Some(res) = js.try_join_next() {
+                    if let Ok((_, Ok(extra))) = res {
+                        extra.close(0u32.into(), b"happy-eyeballs superseded");
+                    }
+                }
+            };
+
+        let mut attempts = JoinSet::new();
+        spawn_attempt(&mut attempts, targets[0]);
+        let mut next_idx = 1usize;
+        let mut last_err: Option<PeerError> = None;
+
+        while next_idx < targets.len() || !attempts.is_empty() {
+            if next_idx < targets.len() {
+                let timer = tokio::time::sleep(HAPPY_EYEBALLS_DELAY);
+                tokio::pin!(timer);
+                tokio::select! {
+                    biased;
+                    _ = slot.slot_cancel.cancelled() => {
+                        close_losers(&mut attempts);
+                        return Err(PeerError::NotConnected);
+                    }
+                    joined = attempts.join_next(), if !attempts.is_empty() => {
+                        match joined {
+                            Some(Ok((_addr, Ok(conn)))) => {
+                                close_losers(&mut attempts);
+                                return Ok(conn);
+                            }
+                            Some(Ok((addr, Err(err)))) => {
+                                tracing::debug!(peer = %slot.peer_name, %addr, error = %err, "peer connect attempt failed");
+                                last_err = Some(err);
+                                spawn_attempt(&mut attempts, targets[next_idx]);
+                                next_idx += 1;
+                            }
+                            Some(Err(join_err)) => {
+                                last_err = Some(PeerError::Handshake(format!("connect task failed: {join_err}")));
+                                spawn_attempt(&mut attempts, targets[next_idx]);
+                                next_idx += 1;
+                            }
+                            None => {}
+                        }
+                    }
+                    _ = &mut timer => {
+                        spawn_attempt(&mut attempts, targets[next_idx]);
+                        next_idx += 1;
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = slot.slot_cancel.cancelled() => {
+                        close_losers(&mut attempts);
+                        return Err(PeerError::NotConnected);
+                    }
+                    joined = attempts.join_next() => {
+                        match joined {
+                            Some(Ok((_addr, Ok(conn)))) => {
+                                close_losers(&mut attempts);
+                                return Ok(conn);
+                            }
+                            Some(Ok((addr, Err(err)))) => {
+                                tracing::debug!(peer = %slot.peer_name, %addr, error = %err, "peer connect attempt failed");
+                                last_err = Some(err);
+                            }
+                            Some(Err(join_err)) => {
+                                last_err = Some(PeerError::Handshake(format!("connect task failed: {join_err}")));
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| PeerError::Handshake("all peer addresses failed".into())))
     }
 
     async fn handle_outbound_conn(
@@ -3052,5 +3238,95 @@ mod tests {
         assert_eq!(zero.loss_pct, 0.0);
         assert_eq!(zero.tx_dgrams_per_io, 0.0);
         assert_eq!(zero.rx_dgrams_per_tx_ack, 0.0);
+    }
+
+    #[test]
+    fn interleave_addr_families_dedups_and_alternates_families() {
+        let v6_a: SocketAddr = "[2001:db8::1]:7443".parse().unwrap();
+        let v6_b: SocketAddr = "[2001:db8::2]:7443".parse().unwrap();
+        let v4_a: SocketAddr = "192.0.2.1:7443".parse().unwrap();
+        let v4_b: SocketAddr = "192.0.2.2:7443".parse().unwrap();
+
+        assert_eq!(
+            interleave_addr_families(vec![v6_a, v6_b, v6_a, v4_a, v4_b, v4_a]),
+            vec![v6_a, v4_a, v6_b, v4_b]
+        );
+        assert_eq!(
+            interleave_addr_families(vec![v4_a, v4_b, v6_a]),
+            vec![v4_a, v6_a, v4_b]
+        );
+    }
+
+    #[test]
+    fn probe_udp_routable_accepts_loopback() {
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert!(probe_udp_routable(udp.local_addr().unwrap()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn happy_eyeballs_falls_back_past_unresponsive_first_address() {
+        let cert_l = TempDir::new().unwrap();
+        let cert_d = TempDir::new().unwrap();
+        let sha_l = make_node_certs(cert_l.path(), PeerKeyAlg::MlDsa65, "listener");
+        let sha_d = make_node_certs(cert_d.path(), PeerKeyAlg::MlDsa65, "dialer");
+
+        let (udp_l, addr_l_str) = bind_local_udp();
+        let addr_l: SocketAddr = addr_l_str.parse().unwrap();
+        // Bind a UDP socket nobody reads from so QUIC Initials are silently blackholed.
+        let blackhole_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr_blackhole = blackhole_udp.local_addr().unwrap();
+
+        let peers_l = build_peers_toml("listener", &[peer_toml_block("dialer", &sha_d, None, "")]);
+        let peers_d = build_peers_toml("dialer", &[peer_toml_block("listener", &sha_l, None, "")]);
+
+        let noop_rpc: Arc<dyn PeerRpcHandler> = Arc::new(DefaultPeerRpcHandler);
+        let listener = start_test_node_with(
+            cert_l,
+            vec![udp_l],
+            peers_l,
+            None,
+            0,
+            Arc::new(|_| Vec::new()),
+            Arc::clone(&noop_rpc),
+        )
+        .await;
+        let dialer = start_test_node_with(
+            cert_d,
+            Vec::new(),
+            peers_d,
+            None,
+            0,
+            Arc::new(|_| Vec::new()),
+            noop_rpc,
+        )
+        .await;
+
+        let slot = dialer.transport.slots.read().get("listener").cloned().unwrap();
+        let entry = slot.entry.read().clone();
+        let client_cfg = build_peer_client_config(
+            dialer.transport.local_certs.clone(),
+            dialer.transport.local_key.clone_key(),
+            entry.cert_sha256,
+            dialer.transport.peer_cfg.congestion_control,
+        )
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let conn = dialer
+            .transport
+            .connect_happy_eyeballs(&slot, client_cfg, &[addr_blackhole, addr_l])
+            .await
+            .expect("happy eyeballs should fall back to live listener address");
+        let elapsed = started.elapsed();
+        assert_eq!(conn.remote_address(), addr_l);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected staggered fallback well under 2s, took {elapsed:?}"
+        );
+        conn.close(0u32.into(), b"done");
+
+        dialer.transport.shutdown().await;
+        listener.transport.shutdown().await;
+        drop(blackhole_udp);
     }
 }
