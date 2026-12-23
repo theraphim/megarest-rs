@@ -35,8 +35,7 @@ struct DeltaTracker {
     fd_evictions: AtomicU64,
     proc_nvcsw: AtomicU64,
     proc_nivcsw: AtomicU64,
-    peer_fetch_out_chunks: AtomicU64,
-    peer_fetch_in_chunks: AtomicU64,
+    peer_fetch_chunks: Mutex<HashMap<String, (u64, u64)>>,
     s3_ops: Mutex<HashMap<(String, &'static str, &'static str), u64>>,
 }
 
@@ -221,47 +220,51 @@ fn describe_all_metrics() {
     );
     metrics::describe_gauge!(
         "megarest_peer_connected",
-        "Whether PQC QUIC peer transport is currently connected (1 or 0)"
+        "Whether PQC QUIC peer transport is currently connected per peer (1 or 0)"
     );
     metrics::describe_gauge!(
         "megarest_peer_rtt_seconds",
-        "Latest peer QUIC ping round-trip time in seconds"
+        "Latest peer QUIC ping round-trip time in seconds per peer"
     );
     metrics::describe_gauge!(
-        "megarest_peer_cluster_epoch",
-        "Current cluster fencing epoch from .peer-state.redb"
+        "megarest_group_epoch",
+        "Current per-group fencing epoch from .peer-state.redb"
     );
     metrics::describe_gauge!(
-        "megarest_peer_standalone_mode",
-        "Whether node is operating in fenced break-glass standalone mode (1 or 0)"
+        "megarest_group_needs_rebootstrap",
+        "Whether a replicated group requires rebootstrap due to epoch mismatch (1 or 0)"
     );
     metrics::describe_gauge!(
-        "megarest_peer_needs_rebootstrap",
-        "Whether peer transport requires rebootstrap due to cluster epoch mismatch (1 or 0)"
+        "megarest_group_replicas_total",
+        "Configured non-fenced replica count per group and role (active, passive, archive)"
+    );
+    metrics::describe_gauge!(
+        "megarest_group_replicas_healthy",
+        "Healthy connected non-fenced replica count per group and role (active, passive, archive)"
     );
     metrics::describe_gauge!(
         "megarest_peer_repo_lag_seqs",
-        "Per-repository replication sequence lag relative to peer max_local_seq"
+        "Per-peer, per-repository replication sequence lag relative to peer max_local_seq"
     );
     metrics::describe_gauge!(
         "megarest_peer_repo_unsynced_bytes",
-        "Per-repository queued unsynced payload bytes awaiting inbound pull"
+        "Per-peer, per-repository queued unsynced payload bytes awaiting inbound pull"
     );
     metrics::describe_counter!(
         "megarest_peer_replicated_blobs_total",
-        "Blobs transferred over peer replication transport by direction"
+        "Blobs transferred over peer replication transport by peer and direction"
     );
     metrics::describe_counter!(
         "megarest_peer_replicated_bytes_total",
-        "Bytes transferred over peer replication transport by direction"
+        "Bytes transferred over peer replication transport by peer and direction"
     );
     metrics::describe_counter!(
         "megarest_peer_healed_blobs_total",
         "Corrupt local pack blobs transparently healed from peer"
     );
     metrics::describe_counter!(
-        "megarest_peer_sync_ops_total",
-        "Synchronous peer-first coordination operations by op and result"
+        "megarest_peer_2pc_ops_total",
+        "N-active 2PC coordination operations by op and result"
     );
     metrics::describe_gauge!(
         "megarest_peer_config_version",
@@ -826,34 +829,22 @@ pub fn refresh_process_metrics() {
         .increment(dnivcsw);
 }
 
-/// Synchronizes memory-only peer replication gauges from a cached [`crate::peer::PeerLinkStatus`].
+/// Synchronizes memory-only per-peer replication gauges from a cached [`crate::peer::PeerLinkStatus`].
 pub fn refresh_peer_metrics(status: &crate::peer::PeerLinkStatus) {
     use crate::peer::PeerConnectionState;
     let _ = init_prometheus();
+    let peer = status.peer_name.clone();
     let connected = if status.state == PeerConnectionState::Connected {
         1.0
     } else {
         0.0
     };
-    let needs_rebootstrap = if status.state == PeerConnectionState::NeedsRebootstrap {
-        1.0
-    } else {
-        0.0
-    };
-    let max_group_epoch = status
-        .peer_group_hellos
-        .iter()
-        .map(|g| g.group_epoch)
-        .max()
-        .unwrap_or(0);
-    metrics::gauge!("megarest_peer_connected").set(connected);
-    metrics::gauge!("megarest_peer_rtt_seconds").set(status.rtt_ms.unwrap_or(0.0) / 1000.0);
-    // Milestone 2 compat; Phase 19 replaces these node-global gauges with per-group/per-peer metrics.
-    metrics::gauge!("megarest_peer_cluster_epoch").set(max_group_epoch as f64);
-    metrics::gauge!("megarest_peer_standalone_mode").set(0.0);
-    metrics::gauge!("megarest_peer_needs_rebootstrap").set(needs_rebootstrap);
-    metrics::gauge!("megarest_peer_config_version").set(status.config_version as f64);
-    metrics::gauge!("megarest_peer_config_conflict").set(
+    metrics::gauge!("megarest_peer_connected", "peer" => peer.clone()).set(connected);
+    metrics::gauge!("megarest_peer_rtt_seconds", "peer" => peer.clone())
+        .set(status.rtt_ms.unwrap_or(0.0) / 1000.0);
+    metrics::gauge!("megarest_peer_config_version", "peer" => peer.clone())
+        .set(status.config_version as f64);
+    metrics::gauge!("megarest_peer_config_conflict", "peer" => peer.clone()).set(
         if status.config_conflict || status.ui_users_conflict {
             1.0
         } else {
@@ -862,21 +853,36 @@ pub fn refresh_peer_metrics(status: &crate::peer::PeerLinkStatus) {
     );
 
     let qs = status.quic_stats.unwrap_or_default();
-    metrics::gauge!("megarest_peer_quic_rtt_seconds").set(qs.rtt_ms / 1000.0);
-    metrics::gauge!("megarest_peer_quic_min_rtt_seconds").set(qs.min_rtt_ms / 1000.0);
-    metrics::gauge!("megarest_peer_quic_cwnd_bytes").set(qs.cwnd_bytes as f64);
-    metrics::gauge!("megarest_peer_quic_mtu_bytes").set(qs.current_mtu as f64);
-    metrics::gauge!("megarest_peer_quic_sent_packets").set(qs.sent_packets as f64);
-    metrics::gauge!("megarest_peer_quic_lost_packets").set(qs.lost_packets as f64);
-    metrics::gauge!("megarest_peer_quic_lost_bytes").set(qs.lost_bytes as f64);
-    metrics::gauge!("megarest_peer_quic_congestion_events").set(qs.congestion_events as f64);
-    metrics::gauge!("megarest_peer_quic_black_holes_detected").set(qs.black_holes_detected as f64);
-    metrics::gauge!("megarest_peer_quic_udp_tx_datagrams").set(qs.udp_tx_datagrams as f64);
-    metrics::gauge!("megarest_peer_quic_udp_tx_ios").set(qs.udp_tx_ios as f64);
-    metrics::gauge!("megarest_peer_quic_udp_tx_bytes").set(qs.udp_tx_bytes as f64);
-    metrics::gauge!("megarest_peer_quic_udp_rx_datagrams").set(qs.udp_rx_datagrams as f64);
-    metrics::gauge!("megarest_peer_quic_udp_rx_ios").set(qs.udp_rx_ios as f64);
-    metrics::gauge!("megarest_peer_quic_udp_rx_bytes").set(qs.udp_rx_bytes as f64);
+    metrics::gauge!("megarest_peer_quic_rtt_seconds", "peer" => peer.clone())
+        .set(qs.rtt_ms / 1000.0);
+    metrics::gauge!("megarest_peer_quic_min_rtt_seconds", "peer" => peer.clone())
+        .set(qs.min_rtt_ms / 1000.0);
+    metrics::gauge!("megarest_peer_quic_cwnd_bytes", "peer" => peer.clone())
+        .set(qs.cwnd_bytes as f64);
+    metrics::gauge!("megarest_peer_quic_mtu_bytes", "peer" => peer.clone())
+        .set(qs.current_mtu as f64);
+    metrics::gauge!("megarest_peer_quic_sent_packets", "peer" => peer.clone())
+        .set(qs.sent_packets as f64);
+    metrics::gauge!("megarest_peer_quic_lost_packets", "peer" => peer.clone())
+        .set(qs.lost_packets as f64);
+    metrics::gauge!("megarest_peer_quic_lost_bytes", "peer" => peer.clone())
+        .set(qs.lost_bytes as f64);
+    metrics::gauge!("megarest_peer_quic_congestion_events", "peer" => peer.clone())
+        .set(qs.congestion_events as f64);
+    metrics::gauge!("megarest_peer_quic_black_holes_detected", "peer" => peer.clone())
+        .set(qs.black_holes_detected as f64);
+    metrics::gauge!("megarest_peer_quic_udp_tx_datagrams", "peer" => peer.clone())
+        .set(qs.udp_tx_datagrams as f64);
+    metrics::gauge!("megarest_peer_quic_udp_tx_ios", "peer" => peer.clone())
+        .set(qs.udp_tx_ios as f64);
+    metrics::gauge!("megarest_peer_quic_udp_tx_bytes", "peer" => peer.clone())
+        .set(qs.udp_tx_bytes as f64);
+    metrics::gauge!("megarest_peer_quic_udp_rx_datagrams", "peer" => peer.clone())
+        .set(qs.udp_rx_datagrams as f64);
+    metrics::gauge!("megarest_peer_quic_udp_rx_ios", "peer" => peer.clone())
+        .set(qs.udp_rx_ios as f64);
+    metrics::gauge!("megarest_peer_quic_udp_rx_bytes", "peer" => peer.clone())
+        .set(qs.udp_rx_bytes as f64);
 
     for (dir, frame, val) in [
         ("tx", "stream", qs.tx_stream_frames),
@@ -894,95 +900,271 @@ pub fn refresh_peer_metrics(status: &crate::peer::PeerLinkStatus) {
         ("tx", "reset_stream", qs.tx_reset_stream),
         ("rx", "reset_stream", qs.rx_reset_stream),
     ] {
-        metrics::gauge!("megarest_peer_quic_frames", "dir" => dir, "frame" => frame).set(val as f64);
+        metrics::gauge!(
+            "megarest_peer_quic_frames",
+            "peer" => peer.clone(),
+            "dir" => dir,
+            "frame" => frame
+        )
+        .set(val as f64);
     }
 
     let qr = status.quic_rates.unwrap_or_default();
-    metrics::gauge!("megarest_peer_quic_tx_bytes_per_second").set(qr.tx_bytes_per_sec);
-    metrics::gauge!("megarest_peer_quic_rx_bytes_per_second").set(qr.rx_bytes_per_sec);
-    metrics::gauge!("megarest_peer_quic_loss_ratio").set(qr.loss_pct);
-    metrics::gauge!("megarest_peer_quic_tx_dgrams_per_io").set(qr.tx_dgrams_per_io);
-    metrics::gauge!("megarest_peer_quic_rx_dgrams_per_tx_ack").set(qr.rx_dgrams_per_tx_ack);
+    metrics::gauge!("megarest_peer_quic_tx_bytes_per_second", "peer" => peer.clone())
+        .set(qr.tx_bytes_per_sec);
+    metrics::gauge!("megarest_peer_quic_rx_bytes_per_second", "peer" => peer.clone())
+        .set(qr.rx_bytes_per_sec);
+    metrics::gauge!("megarest_peer_quic_loss_ratio", "peer" => peer.clone()).set(qr.loss_pct);
+    metrics::gauge!("megarest_peer_quic_tx_dgrams_per_io", "peer" => peer.clone())
+        .set(qr.tx_dgrams_per_io);
+    metrics::gauge!("megarest_peer_quic_rx_dgrams_per_tx_ack", "peer" => peer.clone())
+        .set(qr.rx_dgrams_per_tx_ack);
 
     let ss = status.socket_stats.unwrap_or_default();
-    metrics::gauge!("megarest_peer_udp_socket_rcvbuf_bytes").set(ss.rcvbuf_bytes as f64);
-    metrics::gauge!("megarest_peer_udp_socket_sndbuf_bytes").set(ss.sndbuf_bytes as f64);
-    metrics::gauge!("megarest_peer_udp_socket_rmem_alloc_bytes").set(ss.rmem_alloc_bytes as f64);
-    metrics::gauge!("megarest_peer_udp_socket_wmem_alloc_bytes").set(ss.wmem_alloc_bytes as f64);
-    metrics::gauge!("megarest_peer_udp_socket_drops").set(ss.drops as f64);
+    metrics::gauge!("megarest_peer_udp_socket_rcvbuf_bytes", "peer" => peer.clone())
+        .set(ss.rcvbuf_bytes as f64);
+    metrics::gauge!("megarest_peer_udp_socket_sndbuf_bytes", "peer" => peer.clone())
+        .set(ss.sndbuf_bytes as f64);
+    metrics::gauge!("megarest_peer_udp_socket_rmem_alloc_bytes", "peer" => peer.clone())
+        .set(ss.rmem_alloc_bytes as f64);
+    metrics::gauge!("megarest_peer_udp_socket_wmem_alloc_bytes", "peer" => peer.clone())
+        .set(ss.wmem_alloc_bytes as f64);
+    metrics::gauge!("megarest_peer_udp_socket_drops", "peer" => peer).set(ss.drops as f64);
 }
 
-/// Synchronizes memory-only peer gauges from all configured peer slots (Milestone 2 compat;
-/// Phase 19 replaces these node-global gauges with per-`peer` labels).
+/// Synchronizes memory-only per-peer gauges for all configured peer slots.
 pub fn refresh_all_peer_metrics(statuses: &[crate::peer::PeerLinkStatus]) {
-    use crate::peer::PeerConnectionState;
-    if let Some(primary) = statuses
-        .iter()
-        .find(|s| s.state == PeerConnectionState::Connected)
-        .or_else(|| statuses.first())
-    {
-        refresh_peer_metrics(primary);
-        let any_connected = statuses
-            .iter()
-            .any(|s| s.state == PeerConnectionState::Connected);
-        let any_rebootstrap = statuses
-            .iter()
-            .any(|s| s.state == PeerConnectionState::NeedsRebootstrap);
-        let any_conflict = statuses
-            .iter()
-            .any(|s| s.config_conflict || s.ui_users_conflict);
-        metrics::gauge!("megarest_peer_connected").set(if any_connected { 1.0 } else { 0.0 });
-        metrics::gauge!("megarest_peer_needs_rebootstrap")
-            .set(if any_rebootstrap { 1.0 } else { 0.0 });
-        metrics::gauge!("megarest_peer_config_conflict").set(if any_conflict { 1.0 } else { 0.0 });
-    } else {
-        let _ = init_prometheus();
-        metrics::gauge!("megarest_peer_connected").set(0.0);
-        metrics::gauge!("megarest_peer_needs_rebootstrap").set(0.0);
+    let _ = init_prometheus();
+    for status in statuses {
+        refresh_peer_metrics(status);
     }
 }
 
-/// Synchronizes `FetchBlob` pipeline in-flight, chunk, and stage duration metrics.
-pub fn refresh_peer_pipeline_metrics(stats: &crate::peer::PeerPipelineStats) {
+/// Zeroes live gauges and clears delta tracking for a peer removed via `peers.toml` reload.
+pub fn zero_removed_peer_metrics(peer_name: &str) {
     let _ = init_prometheus();
-    metrics::gauge!("megarest_peer_fetch_in_flight", "dir" => "out")
+    let peer = peer_name.to_owned();
+    metrics::gauge!("megarest_peer_connected", "peer" => peer.clone()).set(0.0);
+    metrics::gauge!(
+        "megarest_peer_fetch_in_flight",
+        "peer" => peer.clone(),
+        "dir" => "in"
+    )
+    .set(0.0);
+    metrics::gauge!(
+        "megarest_peer_fetch_in_flight",
+        "peer" => peer,
+        "dir" => "out"
+    )
+    .set(0.0);
+    deltas().peer_fetch_chunks.lock().remove(peer_name);
+}
+
+/// Synchronizes per-group epoch, rebootstrap, and replica health gauges for hosted local groups.
+/// Updates per-group epoch, rebootstrap, and replica health gauges for one role.
+pub fn refresh_group_metrics(
+    group: &str,
+    epoch: u64,
+    needs_rebootstrap: bool,
+    role: &'static str,
+    total: u64,
+    healthy: u64,
+) {
+    let _ = init_prometheus();
+    metrics::gauge!("megarest_group_epoch", "group" => group.to_owned()).set(epoch as f64);
+    metrics::gauge!("megarest_group_needs_rebootstrap", "group" => group.to_owned())
+        .set(if needs_rebootstrap { 1.0 } else { 0.0 });
+    metrics::gauge!(
+        "megarest_group_replicas_total",
+        "group" => group.to_owned(),
+        "role" => role
+    )
+    .set(total as f64);
+    metrics::gauge!(
+        "megarest_group_replicas_healthy",
+        "group" => group.to_owned(),
+        "role" => role
+    )
+    .set(healthy as f64);
+}
+
+pub fn refresh_group_replication_metrics(
+    auth: &crate::auth::CompiledAuth,
+    repl: &crate::peer::PeerReplicationEngine,
+    statuses: &[crate::peer::PeerLinkStatus],
+) {
+    use crate::auth::{EffectiveBackend, GroupLocalRole};
+    use crate::peer::{PeerConnectionState, PeerGroupRole};
+
+    let _ = init_prometheus();
+    let status_by_peer: HashMap<&str, &crate::peer::PeerLinkStatus> = statuses
+        .iter()
+        .map(|s| (s.peer_name.as_str(), s))
+        .collect();
+    let peers_guard = repl.peers_config().load();
+    let peers_ref = (**peers_guard).as_ref();
+
+    for (gname, g) in &auth.groups {
+        if !g.is_hosted() || !matches!(g.backend, EffectiveBackend::Local { .. }) {
+            continue;
+        }
+        let epoch_state = repl.group_epoch_state(gname);
+        metrics::gauge!("megarest_group_epoch", "group" => gname.clone())
+            .set(epoch_state.group_epoch as f64);
+        metrics::gauge!("megarest_group_needs_rebootstrap", "group" => gname.clone())
+            .set(if epoch_state.needs_rebootstrap { 1.0 } else { 0.0 });
+
+        let mut total = [0u64; 3]; // [active, passive, archive]
+        let mut healthy = [0u64; 3];
+
+        let local_idx = match g.local_role {
+            GroupLocalRole::Active => Some(0usize),
+            GroupLocalRole::Passive => Some(1usize),
+            GroupLocalRole::Archive => Some(2usize),
+            GroupLocalRole::NotHosted => None,
+        };
+        if let Some(idx) = local_idx {
+            total[idx] += 1;
+            if !epoch_state.needs_rebootstrap {
+                healthy[idx] += 1;
+            }
+        }
+
+        for assign in &g.peer_assignments {
+            if epoch_state.fenced_peers.contains(&assign.peer_name) {
+                continue;
+            }
+            let idx = match assign.role {
+                PeerGroupRole::Active => 0usize,
+                PeerGroupRole::PassiveTarget | PeerGroupRole::PassiveSource => {
+                    let is_archive = g.archive_nodes.iter().any(|n| n == &assign.peer_name)
+                        || peers_ref
+                            .and_then(|c| c.peer(&assign.peer_name))
+                            .and_then(|p| p.group_mapping_by_local(gname))
+                            .is_some_and(|m| m.ignore_deletes);
+                    if is_archive { 2usize } else { 1usize }
+                }
+            };
+            total[idx] += 1;
+
+            let is_healthy = status_by_peer
+                .get(assign.peer_name.as_str())
+                .is_some_and(|st| {
+                    if st.state != PeerConnectionState::Connected {
+                        return false;
+                    }
+                    match st
+                        .peer_group_hellos
+                        .iter()
+                        .find(|gh| gh.group == *gname)
+                        .or_else(|| {
+                            st.peer_group_hellos
+                                .iter()
+                                .find(|gh| gh.group == assign.remote_group)
+                        }) {
+                        Some(gh) => !gh.fenced && gh.group_epoch == epoch_state.group_epoch,
+                        None => true,
+                    }
+                });
+            if is_healthy {
+                healthy[idx] += 1;
+            }
+        }
+
+        for (idx, role) in ["active", "passive", "archive"].into_iter().enumerate() {
+            refresh_group_metrics(
+                gname,
+                epoch_state.group_epoch,
+                epoch_state.needs_rebootstrap,
+                role,
+                total[idx],
+                healthy[idx],
+            );
+        }
+    }
+}
+
+/// Synchronizes per-peer `FetchBlob` pipeline in-flight, chunk, and stage duration metrics.
+pub fn refresh_peer_pipeline_metrics(snap: &crate::peer::PeerPipelineStageSnapshot) {
+    let _ = init_prometheus();
+    let mut prev_chunks = deltas().peer_fetch_chunks.lock();
+    for (peer_name, stats) in &snap.by_peer {
+        metrics::gauge!(
+            "megarest_peer_fetch_in_flight",
+            "peer" => peer_name.clone(),
+            "dir" => "out"
+        )
         .set(stats.out_in_flight as f64);
-    metrics::gauge!("megarest_peer_fetch_in_flight", "dir" => "in")
+        metrics::gauge!(
+            "megarest_peer_fetch_in_flight",
+            "peer" => peer_name.clone(),
+            "dir" => "in"
+        )
         .set(stats.in_in_flight as f64);
 
-    let d = deltas();
-    let d_out = bump_delta(&d.peer_fetch_out_chunks, stats.out_chunks);
-    metrics::counter!("megarest_peer_fetch_chunks_total", "dir" => "out").increment(d_out);
-    let d_in = bump_delta(&d.peer_fetch_in_chunks, stats.in_read_chunks);
-    metrics::counter!("megarest_peer_fetch_chunks_total", "dir" => "in").increment(d_in);
+        let entry = prev_chunks.entry(peer_name.clone()).or_insert((0, 0));
+        let d_out = if stats.out_chunks > entry.0 {
+            let delta = stats.out_chunks - entry.0;
+            entry.0 = stats.out_chunks;
+            delta
+        } else {
+            0
+        };
+        let d_in = if stats.in_read_chunks > entry.1 {
+            let delta = stats.in_read_chunks - entry.1;
+            entry.1 = stats.in_read_chunks;
+            delta
+        } else {
+            0
+        };
+        metrics::counter!(
+            "megarest_peer_fetch_chunks_total",
+            "peer" => peer_name.clone(),
+            "dir" => "out"
+        )
+        .increment(d_out);
+        metrics::counter!(
+            "megarest_peer_fetch_chunks_total",
+            "peer" => peer_name.clone(),
+            "dir" => "in"
+        )
+        .increment(d_in);
 
-    for (dir, stage, us) in [
-        ("out", "open_index", stats.out_open_index_us),
-        ("out", "disk_read", stats.out_disk_read_us),
-        ("out", "quic_write", stats.out_quic_write_us),
-        ("out", "finish", stats.out_finish_us),
-        ("in", "rpc_header", stats.in_rpc_header_us),
-        ("in", "quic_read", stats.in_quic_read_us),
-        ("in", "stage_write", stats.in_stage_write_us),
-        ("in", "commit", stats.in_commit_us),
-    ] {
-        metrics::gauge!("megarest_peer_fetch_stage_seconds", "dir" => dir, "stage" => stage)
+        for (dir, stage, us) in [
+            ("out", "open_index", stats.out_open_index_us),
+            ("out", "disk_read", stats.out_disk_read_us),
+            ("out", "quic_write", stats.out_quic_write_us),
+            ("out", "finish", stats.out_finish_us),
+            ("in", "rpc_header", stats.in_rpc_header_us),
+            ("in", "quic_read", stats.in_quic_read_us),
+            ("in", "stage_write", stats.in_stage_write_us),
+            ("in", "commit", stats.in_commit_us),
+        ] {
+            metrics::gauge!(
+                "megarest_peer_fetch_stage_seconds",
+                "peer" => peer_name.clone(),
+                "dir" => dir,
+                "stage" => stage
+            )
             .set(us as f64 / 1_000_000.0);
+        }
     }
 }
 
-/// Synchronizes memory-only per-repo replication gauges from a cached [`crate::peer::ReplicationMetricsSnapshot`].
+/// Synchronizes memory-only per-peer, per-repo replication gauges from a cached [`crate::peer::ReplicationMetricsSnapshot`].
 pub fn refresh_replication_metrics(snap: &crate::peer::ReplicationMetricsSnapshot) {
     let _ = init_prometheus();
     for r in &snap.repos {
         metrics::gauge!(
             "megarest_peer_repo_lag_seqs",
+            "peer" => r.peer_name.clone(),
             "group" => r.group.clone(),
             "repo" => r.repo.clone()
         )
         .set(r.lag_seqs as f64);
         metrics::gauge!(
             "megarest_peer_repo_unsynced_bytes",
+            "peer" => r.peer_name.clone(),
             "group" => r.group.clone(),
             "repo" => r.repo.clone()
         )
@@ -990,24 +1172,38 @@ pub fn refresh_replication_metrics(snap: &crate::peer::ReplicationMetricsSnapsho
     }
 }
 
-pub fn record_peer_replicated(dir: &'static str, blobs: u64, bytes: u64) {
+pub fn record_peer_replicated(peer_name: &str, dir: &'static str, blobs: u64, bytes: u64) {
     let _ = init_prometheus();
     if blobs > 0 {
-        metrics::counter!("megarest_peer_replicated_blobs_total", "dir" => dir).increment(blobs);
+        metrics::counter!(
+            "megarest_peer_replicated_blobs_total",
+            "peer" => peer_name.to_owned(),
+            "dir" => dir
+        )
+        .increment(blobs);
     }
     if bytes > 0 {
-        metrics::counter!("megarest_peer_replicated_bytes_total", "dir" => dir).increment(bytes);
+        metrics::counter!(
+            "megarest_peer_replicated_bytes_total",
+            "peer" => peer_name.to_owned(),
+            "dir" => dir
+        )
+        .increment(bytes);
     }
 }
 
-pub fn record_peer_healed_blob() {
+pub fn record_peer_healed_blob(peer_name: &str) {
     let _ = init_prometheus();
-    metrics::counter!("megarest_peer_healed_blobs_total").increment(1);
+    metrics::counter!(
+        "megarest_peer_healed_blobs_total",
+        "peer" => peer_name.to_owned()
+    )
+    .increment(1);
 }
 
-pub fn record_peer_sync_op(op: &'static str, result: &'static str) {
+pub fn record_peer_2pc_op(op: &'static str, result: &'static str) {
     let _ = init_prometheus();
-    metrics::counter!("megarest_peer_sync_ops_total", "op" => op, "result" => result).increment(1);
+    metrics::counter!("megarest_peer_2pc_ops_total", "op" => op, "result" => result).increment(1);
 }
 
 pub fn record_config_store_sync(backend: &'static str, result: &'static str) {

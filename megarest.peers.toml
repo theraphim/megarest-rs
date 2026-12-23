@@ -1,0 +1,59 @@
+# Node-local peer topology, ML-DSA certificate pins, config sync trust levels,
+# and optional federated group mappings (`MEGAREST_PEERS_FILE`).
+#
+# Security boundary: this file is strictly node-local and read-only in the Admin UI.
+# Reloaded live on SIGHUP (`systemctl reload megarest`) or POST /tools/reload.
+# Generate ML-DSA peer keys with: `megarest peer keygen --out-dir /etc/megarest`
+# Validate syntax & config.toml cross-checks with: `megarest peer validate`
+# Upgrade legacy 2-node v1 setups with: `megarest peer migrate --node-name ... --peer-name ...`
+
+# Canonical local node name (`^[a-z0-9][a-z0-9._-]{0,63}$`), referenced by
+# config.toml placement lists ([replication_profiles.*], active/passive/archive).
+# node_name = "colo"
+
+# -----------------------------------------------------------------------------
+# Own-fleet examples (node "colo")
+# -----------------------------------------------------------------------------
+# 1. Trusted fleet active peer (bidirectional config gossip, placement from config.toml)
+# [[peers]]
+# name = "home"
+# cert_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+# # endpoint omitted: home is behind residential NAT and dials colo proactively
+# sync_config = "bidirectional"
+# max_bandwidth = "40MiB/s"
+# concurrency = 16
+# # congestion_control = "bbr" # "bbr" or "cubic"; defaults to MEGAREST_PEER_CONGESTION_CONTROL
+
+# 2. Fleet passive/archive NAS (colo pushes config to nas; on nas set sync_config = "pull" for colo)
+# [[peers]]
+# name = "nas"
+# cert_sha256 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+# endpoint = "nas.internal:18443"
+# sync_config = "push"
+# max_bandwidth = "25MiB/s"
+# # Optional allowlist restricting a trusted peer to specific local groups:
+# # allowed_groups = ["photos", "work"]
+
+# -----------------------------------------------------------------------------
+# External federated friend example (separate admin, zero config sync, remapped groups)
+# -----------------------------------------------------------------------------
+# [[peers]]
+# name = "friend-bob"
+# cert_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+# endpoint = "backup.bob.example:18443"
+# sync_config = "none" # fail-closed default; rejects ConfigPush completely
+# max_bandwidth = "10MiB/s"
+#
+# # Serve our "photos" group passively to Bob's "from-paul-photos"
+# [[peers.groups]]
+# local = "photos"
+# remote = "from-paul-photos"
+# role = "passive_target"
+#
+# # Pull Bob's "family" group into our append-only archive "friend-bob-family"
+# # (local group [groups.friend-bob-family] must still exist in config.toml)
+# [[peers.groups]]
+# local = "friend-bob-family"
+# remote = "family"
+# role = "passive_source"
+# ignore_deletes = true

@@ -632,6 +632,9 @@ pub async fn serve(
                         let new_peers = PeersConfig::load_from_file(&path)
                             .map_err(|e| format!("load peers file {}: {e}", path.display()))?;
                         let diff = pt.reload_peers(&new_peers).await?;
+                        for removed in &diff.removed {
+                            telemetry::zero_removed_peer_metrics(removed);
+                        }
                         repl.on_peers_reloaded();
                         Ok(format!(
                             "reloaded {} peers (added={}, removed={}, repinned={}, endpoint_changed={}, policy_updated={})",
@@ -663,12 +666,21 @@ pub async fn serve(
     let upkeep_repl = peer_replicator.clone();
     let upkeep_hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         telemetry::refresh_storage_metrics(&upkeep_storage, &upkeep_auth);
-        if let Some(ref pt) = upkeep_peer {
-            telemetry::refresh_all_peer_metrics(&pt.all_statuses());
+        let statuses = upkeep_peer
+            .as_ref()
+            .map(|pt| pt.all_statuses())
+            .unwrap_or_default();
+        if upkeep_peer.is_some() {
+            telemetry::refresh_all_peer_metrics(&statuses);
         }
         if let Some(ref repl) = upkeep_repl {
             telemetry::refresh_replication_metrics(&repl.metrics_snapshot());
-            telemetry::refresh_peer_pipeline_metrics(&repl.pipeline_stats_snapshot());
+            telemetry::refresh_peer_pipeline_metrics(&repl.pipeline_stage_snapshot());
+            telemetry::refresh_group_replication_metrics(
+                &upkeep_auth.snapshot(),
+                repl,
+                &statuses,
+            );
         }
     });
     telemetry::register_upkeep_hook(&upkeep_hook);

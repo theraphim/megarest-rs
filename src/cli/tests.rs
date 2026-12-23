@@ -35,7 +35,7 @@ use super::copy::{CopyOptions, Endpoint, run_copy};
 use super::hash::{read_password_from_reader, run_hash_with_io, validate_bcrypt_cost};
 use super::peer::{
     CONFIRM_BREAK_GLASS, CONFIRM_REBOOTSTRAP, PeerArgs, PeerCommand, PeerConnArgs,
-    run_peer_async_with_io,
+    run_peer_async_with_io, run_peer_with_io,
 };
 use super::run_migrate_config_with_io;
 use super::snapshot::{SnapshotArgs, run_snapshot_with_backend};
@@ -917,9 +917,10 @@ fn peer_cli_keygen_init_and_prometheus_metrics() {
     )
     .unwrap();
     let cert_info = crate::x509::from_certified_key(&ck).unwrap();
+    let peer_name = "peer-b";
     telemetry::refresh_peer_metrics(&PeerLinkStatus {
-        peer_name: "peer-b".to_string(),
-        peer_node_name: "peer-b".to_string(),
+        peer_name: peer_name.to_string(),
+        peer_node_name: peer_name.to_string(),
         state: PeerConnectionState::Connected,
         local_node_id_hex: "00112233".to_string(),
         local_addrs: vec![],
@@ -991,7 +992,7 @@ fn peer_cli_keygen_init_and_prometheus_metrics() {
         peer_config_meta: None,
         peer_ui_users_meta: None,
     });
-    telemetry::refresh_peer_pipeline_metrics(&crate::peer::PeerPipelineStats {
+    let pipe_stats = crate::peer::PeerPipelineStats {
         out_in_flight: 2,
         out_blobs: 5,
         out_bytes: 1_048_576,
@@ -1008,49 +1009,182 @@ fn peer_cli_keygen_init_and_prometheus_metrics() {
         in_quic_read_us: 30_000,
         in_stage_write_us: 15_000,
         in_commit_us: 20_000,
+    };
+    telemetry::refresh_peer_pipeline_metrics(&crate::peer::PeerPipelineStageSnapshot {
+        aggregate: pipe_stats.clone(),
+        by_peer: std::collections::BTreeMap::from([(peer_name.to_string(), pipe_stats)]),
     });
+    telemetry::record_peer_replicated(peer_name, "in", 4, 2048);
+    telemetry::record_peer_healed_blob(peer_name);
+    telemetry::refresh_replication_metrics(&crate::peer::ReplicationMetricsSnapshot {
+        repos: vec![crate::peer::RepoReplicationMetrics {
+            peer_name: peer_name.to_string(),
+            peer_node_id: [0x22; 16],
+            group: "photos".to_string(),
+            repo: "r1".to_string(),
+            peer_pulled_seq: 10,
+            peer_acked_seq: 8,
+            peer_known_max_local_seq: 17,
+            lag_seqs: 7,
+            unsynced_bytes: 4096,
+            state: RepoSyncState::CatchingUp,
+        }],
+        ..Default::default()
+    });
+    telemetry::refresh_group_metrics("photos", 3, true, "active", 2, 1);
+    telemetry::record_peer_2pc_op("delete", "committed");
+
     let metrics_text = telemetry::render_metrics();
+    let assert_metric = |name: &str, expected_labels: &[(&str, &str)], expected_value: &str| {
+        let want: std::collections::BTreeMap<&str, &str> =
+            expected_labels.iter().copied().collect();
+        let found = metrics_text.lines().any(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                return false;
+            }
+            if want.is_empty() {
+                return trimmed == format!("{name} {expected_value}");
+            }
+            let Some(rest) = trimmed.strip_prefix(name) else {
+                return false;
+            };
+            let Some(rest) = rest.strip_prefix('{') else {
+                return false;
+            };
+            let Some((labels_str, val_part)) = rest.split_once("} ") else {
+                return false;
+            };
+            if val_part.trim() != expected_value {
+                return false;
+            }
+            let mut got = std::collections::BTreeMap::new();
+            for pair in labels_str.split(',') {
+                let Some((k, v)) = pair.split_once('=') else {
+                    return false;
+                };
+                let Some(v) = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+                    return false;
+                };
+                got.insert(k.trim(), v);
+            }
+            got == want
+        });
+        assert!(
+            found,
+            "missing metric {name}{want:?} = {expected_value} in:\n{metrics_text}"
+        );
+    };
+
+    for (name, val) in [
+        ("megarest_peer_connected", "1"),
+        ("megarest_peer_rtt_seconds", "0.0125"),
+        ("megarest_peer_config_version", "7"),
+        ("megarest_peer_config_conflict", "1"),
+        ("megarest_peer_quic_rtt_seconds", "0.0085"),
+        ("megarest_peer_quic_min_rtt_seconds", "0.006"),
+        ("megarest_peer_quic_cwnd_bytes", "262144"),
+        ("megarest_peer_quic_mtu_bytes", "1452"),
+        ("megarest_peer_quic_sent_packets", "100"),
+        ("megarest_peer_quic_lost_packets", "2"),
+        ("megarest_peer_quic_lost_bytes", "2904"),
+        ("megarest_peer_quic_congestion_events", "1"),
+        ("megarest_peer_quic_black_holes_detected", "0"),
+        ("megarest_peer_quic_udp_tx_datagrams", "120"),
+        ("megarest_peer_quic_udp_tx_ios", "12"),
+        ("megarest_peer_quic_udp_tx_bytes", "174240"),
+        ("megarest_peer_quic_udp_rx_datagrams", "90"),
+        ("megarest_peer_quic_udp_rx_ios", "30"),
+        ("megarest_peer_quic_udp_rx_bytes", "6480"),
+        ("megarest_peer_quic_tx_bytes_per_second", "12500000"),
+        ("megarest_peer_quic_rx_bytes_per_second", "250000"),
+        ("megarest_peer_quic_loss_ratio", "0.5"),
+        ("megarest_peer_quic_tx_dgrams_per_io", "8"),
+        ("megarest_peer_quic_rx_dgrams_per_tx_ack", "14"),
+        ("megarest_peer_udp_socket_rcvbuf_bytes", "16777216"),
+        ("megarest_peer_udp_socket_sndbuf_bytes", "16777216"),
+        ("megarest_peer_udp_socket_rmem_alloc_bytes", "4096"),
+        ("megarest_peer_udp_socket_wmem_alloc_bytes", "8192"),
+        ("megarest_peer_udp_socket_drops", "3"),
+        ("megarest_peer_healed_blobs_total", "1"),
+    ] {
+        assert_metric(name, &[("peer", peer_name)], val);
+    }
+
+    assert_metric(
+        "megarest_peer_quic_frames",
+        &[("peer", peer_name), ("dir", "tx"), ("frame", "stream_data_blocked")],
+        "3",
+    );
+    assert_metric(
+        "megarest_peer_quic_frames",
+        &[("peer", peer_name), ("dir", "rx"), ("frame", "max_stream_data")],
+        "8",
+    );
+    assert_metric("megarest_peer_fetch_in_flight", &[("peer", peer_name), ("dir", "out")], "2");
+    assert_metric("megarest_peer_fetch_in_flight", &[("peer", peer_name), ("dir", "in")], "1");
+    assert_metric("megarest_peer_fetch_chunks_total", &[("peer", peer_name), ("dir", "out")], "10");
+    assert_metric("megarest_peer_fetch_chunks_total", &[("peer", peer_name), ("dir", "in")], "20");
+    assert_metric(
+        "megarest_peer_fetch_stage_seconds",
+        &[("peer", peer_name), ("dir", "out"), ("stage", "quic_write")],
+        "0.04",
+    );
+    assert_metric(
+        "megarest_peer_fetch_stage_seconds",
+        &[("peer", peer_name), ("dir", "in"), ("stage", "stage_write")],
+        "0.015",
+    );
+    assert_metric(
+        "megarest_peer_replicated_blobs_total",
+        &[("peer", peer_name), ("dir", "in")],
+        "4",
+    );
+    assert_metric(
+        "megarest_peer_replicated_bytes_total",
+        &[("peer", peer_name), ("dir", "in")],
+        "2048",
+    );
+    assert_metric(
+        "megarest_peer_repo_lag_seqs",
+        &[("peer", peer_name), ("group", "photos"), ("repo", "r1")],
+        "7",
+    );
+    assert_metric(
+        "megarest_peer_repo_unsynced_bytes",
+        &[("peer", peer_name), ("group", "photos"), ("repo", "r1")],
+        "4096",
+    );
+    assert_metric("megarest_group_epoch", &[("group", "photos")], "3");
+    assert_metric("megarest_group_needs_rebootstrap", &[("group", "photos")], "1");
+    assert_metric(
+        "megarest_group_replicas_total",
+        &[("group", "photos"), ("role", "active")],
+        "2",
+    );
+    assert_metric(
+        "megarest_group_replicas_healthy",
+        &[("group", "photos"), ("role", "active")],
+        "1",
+    );
+    assert_metric(
+        "megarest_peer_2pc_ops_total",
+        &[("op", "delete"), ("result", "committed")],
+        "1",
+    );
+
+    for removed in [
+        "megarest_peer_cluster_epoch",
+        "megarest_peer_standalone_mode",
+        "megarest_peer_needs_rebootstrap",
+    ] {
+        assert!(
+            !metrics_text.contains(removed),
+            "legacy unlabeled metric `{removed}` must not be emitted:\n{metrics_text}"
+        );
+    }
+
     for line in [
-        "megarest_peer_connected 1",
-        "megarest_peer_rtt_seconds 0.0125",
-        "megarest_peer_cluster_epoch 0",
-        "megarest_peer_standalone_mode 0",
-        "megarest_peer_needs_rebootstrap 0",
-        "megarest_peer_config_version 7",
-        "megarest_peer_config_conflict 1",
-        "megarest_peer_quic_rtt_seconds 0.0085",
-        "megarest_peer_quic_min_rtt_seconds 0.006",
-        "megarest_peer_quic_cwnd_bytes 262144",
-        "megarest_peer_quic_mtu_bytes 1452",
-        "megarest_peer_quic_sent_packets 100",
-        "megarest_peer_quic_lost_packets 2",
-        "megarest_peer_quic_lost_bytes 2904",
-        "megarest_peer_quic_congestion_events 1",
-        "megarest_peer_quic_black_holes_detected 0",
-        "megarest_peer_quic_udp_tx_datagrams 120",
-        "megarest_peer_quic_udp_tx_ios 12",
-        "megarest_peer_quic_udp_tx_bytes 174240",
-        "megarest_peer_quic_udp_rx_datagrams 90",
-        "megarest_peer_quic_udp_rx_ios 30",
-        "megarest_peer_quic_udp_rx_bytes 6480",
-        "megarest_peer_quic_tx_bytes_per_second 12500000",
-        "megarest_peer_quic_rx_bytes_per_second 250000",
-        "megarest_peer_quic_loss_ratio 0.5",
-        "megarest_peer_quic_tx_dgrams_per_io 8",
-        "megarest_peer_quic_rx_dgrams_per_tx_ack 14",
-        "megarest_peer_quic_frames{dir=\"tx\",frame=\"stream_data_blocked\"} 3",
-        "megarest_peer_quic_frames{dir=\"rx\",frame=\"max_stream_data\"} 8",
-        "megarest_peer_udp_socket_rcvbuf_bytes 16777216",
-        "megarest_peer_udp_socket_sndbuf_bytes 16777216",
-        "megarest_peer_udp_socket_rmem_alloc_bytes 4096",
-        "megarest_peer_udp_socket_wmem_alloc_bytes 8192",
-        "megarest_peer_udp_socket_drops 3",
-        "megarest_peer_fetch_in_flight{dir=\"out\"} 2",
-        "megarest_peer_fetch_in_flight{dir=\"in\"} 1",
-        "megarest_peer_fetch_chunks_total{dir=\"out\"} 10",
-        "megarest_peer_fetch_chunks_total{dir=\"in\"} 20",
-        "megarest_peer_fetch_stage_seconds{dir=\"out\",stage=\"quic_write\"} 0.04",
-        "megarest_peer_fetch_stage_seconds{dir=\"in\",stage=\"stage_write\"} 0.015",
         "megarest_process_cpu_user_seconds",
         "megarest_process_cpu_system_seconds",
         "megarest_process_cpu_user_percent",
@@ -1060,7 +1194,7 @@ fn peer_cli_keygen_init_and_prometheus_metrics() {
     ] {
         assert!(
             metrics_text.contains(line),
-            "missing peer metric `{line}` in:\n{metrics_text}"
+            "missing process metric `{line}` in:\n{metrics_text}"
         );
     }
 }
@@ -1680,10 +1814,14 @@ async fn peer_cli_status_break_glass_rebootstrap_and_live_admin_url() {
     let base_path = dir.path().join("data");
     fs::create_dir_all(&base_path).unwrap();
 
-    // Seed .peer-state.redb + one cursor
+    // Seed v2 .peer-state.redb + group epoch + peer identity + one cursor
+    let colo_id = [0xAA; 16];
     let store = PeerStateStore::init_on_base_path(&base_path).unwrap();
+    store.ensure_group_epoch("friends", 1).unwrap();
+    store.record_peer_identity("colo", colo_id).unwrap();
     store
-        .set_cursor(
+        .set_cursor_for_peer(
+            colo_id,
             "friends",
             "host01",
             &PeerRepoCursor {
@@ -1713,8 +1851,9 @@ async fn peer_cli_status_break_glass_rebootstrap_and_live_admin_url() {
         .map(|()| String::from_utf8(out).unwrap())
     };
 
-    // Offline status JSON
+    // Offline status JSON (all peers and filtered by --peer colo)
     let st_s = call_peer(PeerCommand::Status {
+        peer: None,
         conn: PeerConnArgs {
             base_path: base_path.clone(),
             json: true,
@@ -1726,11 +1865,40 @@ async fn peer_cli_status_break_glass_rebootstrap_and_live_admin_url() {
     let st_v: serde_json::Value = serde_json::from_str(&st_s).unwrap();
     assert_eq!(st_v["mode"], "offline");
     assert_eq!(st_v["cluster_epoch"], 1);
+    assert_eq!(st_v["cursors"][0]["peer"], "colo");
     assert_eq!(st_v["cursors"][0]["peer_pulled_seq"], 42);
 
-    // Offline break-glass: wrong confirm fails, right confirm bumps epoch + standalone_mode
+    let st_filtered = call_peer(PeerCommand::Status {
+        peer: Some("colo".into()),
+        conn: PeerConnArgs {
+            base_path: base_path.clone(),
+            json: true,
+            ..PeerConnArgs::default()
+        },
+    })
+    .await
+    .unwrap();
+    let st_fv: serde_json::Value = serde_json::from_str(&st_filtered).unwrap();
+    assert_eq!(st_fv["cursors"].as_array().unwrap().len(), 1);
+    assert!(
+        call_peer(PeerCommand::Status {
+            peer: Some("unknown".into()),
+            conn: PeerConnArgs {
+                base_path: base_path.clone(),
+                json: true,
+                ..PeerConnArgs::default()
+            },
+        })
+        .await
+        .is_err()
+    );
+
+    // Offline break-glass: wrong confirm fails, partial fence evicts only one peer, --all enables standalone
     assert!(
         call_peer(PeerCommand::BreakGlass {
+            group: "friends".into(),
+            fence_peer: Some("colo".into()),
+            all: false,
             confirm: "wrong".into(),
             conn: PeerConnArgs {
                 base_path: base_path.clone(),
@@ -1740,7 +1908,10 @@ async fn peer_cli_status_break_glass_rebootstrap_and_live_admin_url() {
         .await
         .is_err()
     );
-    let bg_s = call_peer(PeerCommand::BreakGlass {
+    let bg_fence_s = call_peer(PeerCommand::BreakGlass {
+        group: "friends".into(),
+        fence_peer: Some("colo".into()),
+        all: false,
         confirm: CONFIRM_BREAK_GLASS.into(),
         conn: PeerConnArgs {
             base_path: base_path.clone(),
@@ -1750,13 +1921,34 @@ async fn peer_cli_status_break_glass_rebootstrap_and_live_admin_url() {
     })
     .await
     .unwrap();
-    let bg_v: serde_json::Value = serde_json::from_str(&bg_s).unwrap();
-    assert_eq!(bg_v["cluster_epoch"], 2);
-    assert_eq!(bg_v["standalone_mode"], true);
+    let bg_fv: serde_json::Value = serde_json::from_str(&bg_fence_s).unwrap();
+    assert_eq!(bg_fv["group"], "friends");
+    assert_eq!(bg_fv["group_epoch"], 2);
+    assert_eq!(bg_fv["standalone_mode"], false);
+    assert_eq!(bg_fv["fenced_peers"], serde_json::json!(["colo"]));
 
-    // Offline rebootstrap: resets cursors + updates epoch & clears standalone_mode
+    let bg_all_s = call_peer(PeerCommand::BreakGlass {
+        group: "friends".into(),
+        fence_peer: None,
+        all: true,
+        confirm: CONFIRM_BREAK_GLASS.into(),
+        conn: PeerConnArgs {
+            base_path: base_path.clone(),
+            json: true,
+            ..PeerConnArgs::default()
+        },
+    })
+    .await
+    .unwrap();
+    let bg_av: serde_json::Value = serde_json::from_str(&bg_all_s).unwrap();
+    assert_eq!(bg_av["group_epoch"], 3);
+    assert_eq!(bg_av["standalone_mode"], true);
+
+    // Offline rebootstrap: wrong confirm fails, targeted group reset updates epoch & clears fence/standalone
     assert!(
         call_peer(PeerCommand::Rebootstrap {
+            group: "friends".into(),
+            from: "colo".into(),
             confirm: "nope".into(),
             epoch: Some(5),
             offline: true,
@@ -1769,6 +1961,8 @@ async fn peer_cli_status_break_glass_rebootstrap_and_live_admin_url() {
         .is_err()
     );
     let rb_s = call_peer(PeerCommand::Rebootstrap {
+        group: "friends".into(),
+        from: "colo".into(),
         confirm: CONFIRM_REBOOTSTRAP.into(),
         epoch: Some(5),
         offline: true,
@@ -1781,12 +1975,15 @@ async fn peer_cli_status_break_glass_rebootstrap_and_live_admin_url() {
     .await
     .unwrap();
     let rb_v: serde_json::Value = serde_json::from_str(&rb_s).unwrap();
-    assert_eq!(rb_v["cluster_epoch"], 5);
+    assert_eq!(rb_v["group"], "friends");
+    assert_eq!(rb_v["from"], "colo");
+    assert_eq!(rb_v["group_epoch"], 5);
     assert_eq!(rb_v["standalone_mode"], false);
+    assert_eq!(rb_v["needs_rebootstrap"], false);
+    assert_eq!(rb_v["fenced_peers"], serde_json::json!([]));
+    assert_eq!(rb_v["cursors_reset"], 1);
     let reopened = PeerStateStore::open_existing(&base_path).unwrap();
-    let cursors = reopened.list_cursors().unwrap();
-    assert_eq!(cursors[0].2.state, RepoSyncState::Bootstrapping);
-    assert_eq!(cursors[0].2.peer_pulled_seq, 0);
+    assert!(reopened.list_cursors_for_peer(colo_id).unwrap().is_empty());
 
     // Live `--admin-url` test against an in-process Admin UI HTTP listener
     let cfg_path = dir.path().join("config.toml");
@@ -1857,6 +2054,7 @@ async fn peer_cli_status_break_glass_rebootstrap_and_live_admin_url() {
     );
 
     let live_s = call_peer(PeerCommand::Status {
+        peer: None,
         conn: PeerConnArgs {
             admin_url: Some(format!("http://{ui_addr}")),
             admin_user: "admin".into(),
@@ -1874,4 +2072,403 @@ async fn peer_cli_status_break_glass_rebootstrap_and_live_admin_url() {
     let _ = shut_tx.send(true);
     let _ = srv_h.await;
     storage.shutdown().await;
+}
+
+fn seed_v1_peer_state(
+    base_path: &std::path::Path,
+    node_id: [u8; 16],
+    cluster_epoch: u64,
+    config_version: u64,
+    config_sha256: [u8; 32],
+) -> u64 {
+    use crate::storage::peer_state::{ClusterMeta, PEER_STATE_FILENAME};
+    use std::os::unix::fs::MetadataExt;
+
+    let init_dev = fs::metadata(base_path).unwrap().dev();
+    let db_path = base_path.join(PEER_STATE_FILENAME);
+    let legacy_meta = ClusterMeta {
+        node_id,
+        cluster_epoch,
+        standalone_mode: false,
+        init_dev,
+        config_version,
+        config_updated_unix: 1_700_000_100,
+        config_origin_node: node_id,
+        config_sha256,
+        config_synced_sha256: config_sha256,
+        config_conflict: false,
+        ui_users_version: 2,
+        ui_users_updated_unix: 1_700_000_050,
+        ui_users_origin_node: node_id,
+        ui_users_sha256: [0x33; 32],
+        ui_users_synced_sha256: [0x33; 32],
+        ui_users_conflict: false,
+    };
+
+    let db = redb::Database::create(&db_path).unwrap();
+    let mut wtxn = db.begin_write().unwrap();
+    wtxn.set_durability(redb::Durability::Immediate);
+    {
+        let tbl_def: redb::TableDefinition<&str, &[u8]> =
+            redb::TableDefinition::new("cluster_meta");
+        let mut tbl = wtxn.open_table(tbl_def).unwrap();
+        let bytes = serde_json::to_vec(&legacy_meta).unwrap();
+        tbl.insert("cluster", bytes.as_slice()).unwrap();
+    }
+    {
+        let cur_def: redb::TableDefinition<&[u8], &[u8]> =
+            redb::TableDefinition::new("repo_cursors");
+        let mut cur_tbl = wtxn.open_table(cur_def).unwrap();
+        let cur_bytes = serde_json::to_vec(&PeerRepoCursor {
+            peer_pulled_seq: 77,
+            peer_acked_seq: 70,
+            last_full_reconcile_unix: 1_700_000_000,
+            last_sync_unix: 1_700_000_090,
+            state: RepoSyncState::Synced,
+        })
+        .unwrap();
+        cur_tbl
+            .insert(b"photos\0laptop".as_slice(), cur_bytes.as_slice())
+            .unwrap();
+    }
+    wtxn.commit().unwrap();
+    init_dev
+}
+
+fn find_v1_backup(path: &std::path::Path) -> std::path::PathBuf {
+    let parent = path.parent().unwrap();
+    let prefix = format!("{}.v1-backup-", path.file_name().unwrap().to_str().unwrap());
+    let mut matches: Vec<_> = fs::read_dir(parent)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.starts_with(&prefix))
+        })
+        .collect();
+    matches.sort();
+    matches
+        .pop()
+        .unwrap_or_else(|| panic!("missing .v1-backup-* for {}", path.display()))
+}
+
+#[test]
+fn peer_cli_migrate_two_node_dry_run_apply_and_validate() {
+    use crate::peer::config::{PeerSyncConfigMode, PeersConfig};
+    use crate::storage::peer_state::{PEER_STATE_FILENAME, PEER_STATE_SCHEMA_VERSION};
+
+    let dir = tempfile::tempdir().unwrap();
+    let home_dir = dir.path().join("home");
+    let colo_dir = dir.path().join("colo");
+    let home_base = home_dir.join("pool");
+    let colo_base = colo_dir.join("pool");
+    fs::create_dir_all(&home_base).unwrap();
+    fs::create_dir_all(&colo_base).unwrap();
+
+    let home_pin = "1111111111111111111111111111111111111111111111111111111111111111";
+    let colo_pin = "2222222222222222222222222222222222222222222222222222222222222222";
+    let home_node_id = [0xA1; 16];
+    let colo_node_id = [0xB2; 16];
+
+    // Intentionally different comments & key ordering across the two v1 config.toml files.
+    let home_cfg_v1 = r#"# home node v1 config
+[meta]
+origin_node = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+updated_unix = 1700000100
+version = 4
+
+[default]
+replicate = true
+pack_target_size = "1GiB"
+backend = "local"
+
+[groups.scratch]
+replicate = false
+
+[groups.photos]
+replicate = true
+
+[groups.offsite]
+backend = "s3"
+s3_endpoint = "https://s3.example.internal"
+s3_bucket = "bkt"
+s3_access_key = "ak"
+s3_secret_key = "sk"
+"#;
+    let colo_cfg_v1 = r#"# colo node v1 config
+[default]
+backend = "local"
+pack_target_size = "1GiB"
+replicate = true
+
+[groups.offsite]
+s3_secret_key = "sk"
+s3_access_key = "ak"
+s3_bucket = "bkt"
+s3_endpoint = "https://s3.example.internal"
+backend = "s3"
+
+[groups.photos]
+replicate = true
+
+[groups.scratch]
+replicate = false
+
+[meta]
+version = 4
+updated_unix = 1700000100
+origin_node = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+"#;
+
+    let home_cfg_path = home_dir.join("config.toml");
+    let colo_cfg_path = colo_dir.join("config.toml");
+    let home_sys_path = home_dir.join("megarest.sysconfig");
+    let colo_sys_path = colo_dir.join("megarest.sysconfig");
+    let home_peers_out = home_dir.join("peers.toml");
+    let colo_peers_out = colo_dir.join("peers.toml");
+    fs::write(&home_cfg_path, home_cfg_v1).unwrap();
+    fs::write(&colo_cfg_path, colo_cfg_v1).unwrap();
+
+    let home_sys_v1 = format!(
+        "MEGAREST_BASE_PATH=\"{}\"\nMEGAREST_AUTH_CONFIG_FILE=\"{}\"\nMEGAREST_PEER_ENDPOINT=\"colo.example:18443\"\nMEGAREST_PEER_CERT_SHA256=\"{}\"\n",
+        home_base.display(),
+        home_cfg_path.display(),
+        colo_pin.to_ascii_uppercase(),
+    );
+    let colo_sys_v1 = format!(
+        "MEGAREST_BASE_PATH=\"{}\"\nMEGAREST_AUTH_CONFIG_FILE=\"{}\"\nMEGAREST_PEER_CERT_SHA256=\"{}\"\n",
+        colo_base.display(),
+        colo_cfg_path.display(),
+        home_pin,
+    );
+    fs::write(&home_sys_path, &home_sys_v1).unwrap();
+    fs::write(&colo_sys_path, &colo_sys_v1).unwrap();
+
+    let home_dev = seed_v1_peer_state(&home_base, home_node_id, 3, 4, [0x44; 32]);
+    let colo_dev = seed_v1_peer_state(&colo_base, colo_node_id, 3, 4, [0x44; 32]);
+    let home_state_path = home_base.join(PEER_STATE_FILENAME);
+    let colo_state_path = colo_base.join(PEER_STATE_FILENAME);
+    let home_state_bytes_before = fs::read(&home_state_path).unwrap();
+    let colo_state_bytes_before = fs::read(&colo_state_path).unwrap();
+
+    // 1. Missing --local-group-owner fails cleanly listing `scratch`, modifying nothing.
+    let missing_err = run_peer_with_io(
+        PeerArgs {
+            command: PeerCommand::Migrate {
+                node_name: "home".into(),
+                peer_name: "colo".into(),
+                sysconfig: home_sys_path.clone(),
+                config_file: None,
+                peers_out: home_peers_out.clone(),
+                base_path: None,
+                peer_cert_sha256: None,
+                peer_endpoint: None,
+                profile_name: "pair".into(),
+                local_group_owners: vec![],
+                force: false,
+                dry_run: true,
+                apply: false,
+            },
+        },
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{missing_err:#}").contains("scratch"),
+        "expected missing local-only group name in error: {missing_err:#}"
+    );
+    assert!(!home_peers_out.exists());
+
+    // 2. --dry-run succeeds and makes ZERO writes to peers.toml, config.toml, sysconfig, or .peer-state.redb.
+    let mut dry_out = Vec::new();
+    run_peer_with_io(
+        PeerArgs {
+            command: PeerCommand::Migrate {
+                node_name: "home".into(),
+                peer_name: "colo".into(),
+                sysconfig: home_sys_path.clone(),
+                config_file: None,
+                peers_out: home_peers_out.clone(),
+                base_path: None,
+                peer_cert_sha256: None,
+                peer_endpoint: None,
+                profile_name: "pair".into(),
+                local_group_owners: vec!["scratch=home".into()],
+                force: false,
+                dry_run: true,
+                apply: false,
+            },
+        },
+        &mut dry_out,
+    )
+    .unwrap();
+    let dry_txt = String::from_utf8(dry_out).unwrap();
+    assert!(dry_txt.contains("DRY RUN"));
+    assert!(dry_txt.contains("node_name = \"home\""));
+    assert!(dry_txt.contains("replication_profile = \"pair\""));
+    assert!(!home_peers_out.exists());
+    assert_eq!(fs::read_to_string(&home_cfg_path).unwrap(), home_cfg_v1);
+    assert_eq!(fs::read_to_string(&home_sys_path).unwrap(), home_sys_v1);
+    assert_eq!(fs::read(&home_state_path).unwrap(), home_state_bytes_before);
+
+    // 3. --apply on both simulated nodes (home and colo).
+    for (self_name, remote_name, sys_p, peers_p) in [
+        ("home", "colo", &home_sys_path, &home_peers_out),
+        ("colo", "home", &colo_sys_path, &colo_peers_out),
+    ] {
+        let mut apply_out = Vec::new();
+        run_peer_with_io(
+            PeerArgs {
+                command: PeerCommand::Migrate {
+                    node_name: self_name.into(),
+                    peer_name: remote_name.into(),
+                    sysconfig: sys_p.clone(),
+                    config_file: None,
+                    peers_out: peers_p.clone(),
+                    base_path: None,
+                    peer_cert_sha256: None,
+                    peer_endpoint: None,
+                    profile_name: "pair".into(),
+                    local_group_owners: vec!["scratch=home".into()],
+                    force: false,
+                    dry_run: false,
+                    apply: true,
+                },
+            },
+            &mut apply_out,
+        )
+        .unwrap();
+    }
+
+    // Refuse to overwrite existing peers.toml without --force.
+    assert!(
+        run_peer_with_io(
+            PeerArgs {
+                command: PeerCommand::Migrate {
+                    node_name: "home".into(),
+                    peer_name: "colo".into(),
+                    sysconfig: home_sys_path.clone(),
+                    config_file: None,
+                    peers_out: home_peers_out.clone(),
+                    base_path: None,
+                    peer_cert_sha256: None,
+                    peer_endpoint: None,
+                    profile_name: "pair".into(),
+                    local_group_owners: vec!["scratch=home".into()],
+                    force: false,
+                    dry_run: false,
+                    apply: true,
+                },
+            },
+            &mut Vec::new(),
+        )
+        .is_err()
+    );
+
+    // Verify peers.toml mode 0640 and parsed content.
+    assert_eq!(fs::metadata(&home_peers_out).unwrap().permissions().mode() & 0o777, 0o640);
+    assert_eq!(fs::metadata(&colo_peers_out).unwrap().permissions().mode() & 0o777, 0o640);
+    let hp = PeersConfig::load_from_file(&home_peers_out).unwrap();
+    assert_eq!(hp.node_name, "home");
+    assert_eq!(hp.peers[0].name, "colo");
+    assert_eq!(hp.peers[0].cert_sha256_hex, colo_pin);
+    assert_eq!(hp.peers[0].endpoint.as_deref(), Some("colo.example:18443"));
+    assert_eq!(hp.peers[0].sync_config, PeerSyncConfigMode::Bidirectional);
+
+    let cp = PeersConfig::load_from_file(&colo_peers_out).unwrap();
+    assert_eq!(cp.node_name, "colo");
+    assert_eq!(cp.peers[0].name, "home");
+    assert_eq!(cp.peers[0].cert_sha256_hex, home_pin);
+    assert_eq!(cp.peers[0].endpoint, None);
+    assert_eq!(cp.peers[0].sync_config, PeerSyncConfigMode::Bidirectional);
+
+    // Verify rewritten config.toml is BYTE-IDENTICAL across both nodes.
+    let home_cfg_v2 = fs::read_to_string(&home_cfg_path).unwrap();
+    let colo_cfg_v2 = fs::read_to_string(&colo_cfg_path).unwrap();
+    assert_eq!(home_cfg_v2, colo_cfg_v2);
+    let cfg_sha: [u8; 32] = Sha256::digest(home_cfg_v2.as_bytes()).into();
+    let parsed_v2 = AuthConfigFile::parse(&home_cfg_v2).unwrap();
+    assert_eq!(
+        parsed_v2.replication_profiles["pair"].active,
+        vec!["colo".to_string(), "home".to_string()]
+    );
+    assert_eq!(
+        parsed_v2.default.as_ref().unwrap().replication_profile.as_deref(),
+        Some("pair")
+    );
+    assert_eq!(
+        parsed_v2.groups["scratch"].active.as_deref(),
+        Some(&["home".to_string()][..])
+    );
+    assert!(parsed_v2.groups["offsite"].replication_profile.is_none());
+    assert!(parsed_v2.groups["offsite"].active.is_none());
+    assert_eq!(parsed_v2.meta.as_ref().unwrap().version, 5);
+    assert_eq!(parsed_v2.meta.as_ref().unwrap().updated_unix, 1_700_000_100);
+    assert_eq!(
+        parsed_v2.meta.as_ref().unwrap().origin_node.as_deref(),
+        Some("00000000000000000000000000000000")
+    );
+
+    // Verify *.v1-backup-* files match the original v1 contents.
+    assert_eq!(fs::read_to_string(find_v1_backup(&home_cfg_path)).unwrap(), home_cfg_v1);
+    assert_eq!(fs::read_to_string(find_v1_backup(&colo_cfg_path)).unwrap(), colo_cfg_v1);
+    assert_eq!(fs::read_to_string(find_v1_backup(&home_sys_path)).unwrap(), home_sys_v1);
+    assert_eq!(fs::read_to_string(find_v1_backup(&colo_sys_path)).unwrap(), colo_sys_v1);
+    assert_eq!(fs::read(find_v1_backup(&home_state_path)).unwrap(), home_state_bytes_before);
+    assert_eq!(fs::read(find_v1_backup(&colo_state_path)).unwrap(), colo_state_bytes_before);
+
+    // Verify sysconfig comments out legacy keys and sets MEGAREST_PEERS_FILE.
+    let home_sys_v2 = fs::read_to_string(&home_sys_path).unwrap();
+    assert!(home_sys_v2.contains(&format!("MEGAREST_PEERS_FILE=\"{}\"", home_peers_out.display())));
+    assert!(home_sys_v2.contains(&format!("# MEGAREST_PEER_ENDPOINT=\"colo.example:18443\"  # migrated to {}", home_peers_out.display())));
+    assert!(home_sys_v2.contains("# MEGAREST_PEER_CERT_SHA256="));
+
+    let colo_sys_v2 = fs::read_to_string(&colo_sys_path).unwrap();
+    assert!(colo_sys_v2.contains(&format!("MEGAREST_PEERS_FILE=\"{}\"", colo_peers_out.display())));
+    assert!(colo_sys_v2.contains("# MEGAREST_PEER_CERT_SHA256="));
+
+    // Verify .peer-state.redb migrated v1 -> v2 on both nodes.
+    for (base, expected_id, expected_dev) in [
+        (&home_base, home_node_id, home_dev),
+        (&colo_base, colo_node_id, colo_dev),
+    ] {
+        let st = PeerStateStore::open_existing(base).unwrap();
+        let nm = st.node_meta();
+        assert_eq!(nm.schema_version, PEER_STATE_SCHEMA_VERSION);
+        assert_eq!(nm.node_id, expected_id);
+        assert_eq!(nm.init_dev, expected_dev);
+        assert_eq!(nm.config_version, 5);
+        assert_eq!(nm.config_sha256, cfg_sha);
+        assert!(!nm.config_conflict);
+        let photos_ep = st.get_group_epoch("photos").unwrap().unwrap();
+        assert_eq!(photos_ep.group_epoch, 3);
+        assert!(!photos_ep.standalone_mode);
+        assert!(st.get_group_epoch("scratch").unwrap().is_none());
+        assert!(st.list_cursors().unwrap().is_empty());
+        assert!(st.list_all_peer_cursors().unwrap().is_empty());
+    }
+
+    // Verify `megarest peer validate` succeeds on both migrated nodes.
+    for (peers_p, cfg_p, base_p) in [
+        (&home_peers_out, &home_cfg_path, &home_base),
+        (&colo_peers_out, &colo_cfg_path, &colo_base),
+    ] {
+        let mut val_out = Vec::new();
+        run_peer_with_io(
+            PeerArgs {
+                command: PeerCommand::Validate {
+                    peers_file: peers_p.clone(),
+                    config_file: Some(cfg_p.clone()),
+                    base_path: base_p.clone(),
+                    json: true,
+                },
+            },
+            &mut val_out,
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&val_out).unwrap();
+        assert_eq!(v["ok"], true);
+    }
 }

@@ -61,17 +61,21 @@ MEGAREST_DURABILITY="group_commit"
 
 # Peer replication (disabled by default for canonical single-node mode)
 # For systemd UDP socket activation, enable megarest-peer@18443.socket instead of MEGAREST_LISTEN_PEER_QUIC.
+# Note: legacy MEGAREST_PEER_ENDPOINT and MEGAREST_PEER_CERT_SHA256 were removed in megarest-peer-v2;
+# run `megarest peer migrate` to generate /etc/megarest/peers.toml and update existing 2-node configs.
 #MEGAREST_PEER_ENABLED="false"
+#MEGAREST_PEERS_FILE="/etc/megarest/peers.toml"
 #MEGAREST_LISTEN_PEER_QUIC=""
-#MEGAREST_PEER_ENDPOINT=""
 #MEGAREST_PEER_TLS_CERT_FILE="/etc/megarest/peer.crt"
 #MEGAREST_PEER_TLS_KEY_FILE="/etc/megarest/peer.key"
-#MEGAREST_PEER_CERT_SHA256=""
 #MEGAREST_PEER_CONCURRENCY="16"
 #MEGAREST_PEER_CONGESTION_CONTROL="bbr"
 #MEGAREST_PEER_MAX_BANDWIDTH="0"
 #MEGAREST_PEER_SYNC_TIMEOUT="5s"
 #MEGAREST_PEER_RECONCILE_INTERVAL="24h"
+#MEGAREST_PEER_2PC_LEASE="10s"
+#MEGAREST_PEER_TOMBSTONE_MAX_AGE="30d"
+#MEGAREST_PEER_TOMBSTONE_MAX_ENTRIES="250000"
 
 # Logging
 #MEGAREST_LOG_LEVEL="info"

@@ -54,11 +54,12 @@ install -D -m 0644 systemd/megarest-peer@.socket %{buildroot}%{_unitdir}/megares
 install -D -m 0644 -T %{SOURCE1} %{buildroot}%{_sysusersdir}/%{name}.conf
 install -D -m 0640 -T megarest.sysconfig %{buildroot}%{_sysconfdir}/sysconfig/megarest
 install -D -m 0640 -T megarest.config.toml %{buildroot}%{_sysconfdir}/%{name}/config.toml
+install -D -m 0640 -T megarest.peers.toml %{buildroot}%{_sysconfdir}/%{name}/peers.toml
 install -D -m 0640 -T megarest.ui-users.toml %{buildroot}%{_sysconfdir}/%{name}/ui-users.toml
 install -d -m 0750 %{buildroot}%{_sharedstatedir}/%{name}
 
 %files
-%doc README.md SPEC.md DESIGN.md REPLICATION.md
+%doc README.md SPEC.md DESIGN.md REPLICATION.md MULTI_PEER_REPLICATION.md
 %{_bindir}/megarest
 %{_unitdir}/megarest.service
 %{_unitdir}/megarest.socket
@@ -70,6 +71,7 @@ install -d -m 0750 %{buildroot}%{_sharedstatedir}/%{name}
 %attr(0640,root,megarest) %config(noreplace) %{_sysconfdir}/sysconfig/megarest
 %dir %attr(0750,megarest,megarest) %{_sysconfdir}/%{name}
 %attr(0640,megarest,megarest) %config(noreplace) %{_sysconfdir}/%{name}/config.toml
+%attr(0640,megarest,megarest) %config(noreplace) %{_sysconfdir}/%{name}/peers.toml
 %attr(0640,megarest,megarest) %config(noreplace) %{_sysconfdir}/%{name}/ui-users.toml
 %dir %attr(0750,megarest,megarest) %{_sharedstatedir}/%{name}
 

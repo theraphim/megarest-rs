@@ -62,7 +62,7 @@ enum PreparePhaseOutcome {
     AllPrepared,
     RetryBusy { holder_node_id: [u8; 16] },
     RetrySeqAdvanced,
-    Fatal(SyncOpError),
+    Fatal(SyncOpError, &'static str),
 }
 
 impl PeerReplicationEngine {
@@ -200,7 +200,6 @@ impl PeerReplicationEngine {
             drop(guard);
             self.storage.invalidate_free_bytes_cache();
             self.notify_local_write(rk, local_max);
-            telemetry::record_peer_sync_op("delete", "standalone");
             return Ok(deleted);
         }
 
@@ -212,29 +211,18 @@ impl PeerReplicationEngine {
             kind: id.kind as u8,
             sha256: id.id,
         };
-        match self
-            .run_two_pc(
-                "delete",
-                rk,
-                pack_target_size,
-                &active_peers,
-                mutation,
-                tx_mutation,
-                None,
-                true,
-                Some(id),
-            )
-            .await
-        {
-            Ok(freed) => {
-                telemetry::record_peer_sync_op("delete", "ok");
-                Ok(freed)
-            }
-            Err(e) => {
-                telemetry::record_peer_sync_op("delete", sync_err_metric_label(&e));
-                Err(e)
-            }
-        }
+        self.run_two_pc(
+            "delete",
+            rk,
+            pack_target_size,
+            &active_peers,
+            mutation,
+            tx_mutation,
+            None,
+            true,
+            Some(id),
+        )
+        .await
     }
 
     pub async fn sync_create_repo(&self, rk: &ObjectRepo) -> Result<(), SyncOpError> {
@@ -247,33 +235,22 @@ impl PeerReplicationEngine {
             self.storage.local().create_repo(rk, pack_target_size).await?;
             let _ = self.peer_state.remove_soft_deleted_repo(&rk.group, &rk.repo);
             self.notify_local_write(rk, 0);
-            telemetry::record_peer_sync_op("create_repo", "standalone");
             return Ok(());
         }
 
-        match self
-            .run_two_pc(
-                "create_repo",
-                rk,
-                pack_target_size,
-                &active_peers,
-                WireTxMutation::CreateRepo,
-                TxMutation::CreateRepo,
-                None,
-                false,
-                None,
-            )
-            .await
-        {
-            Ok(_) => {
-                telemetry::record_peer_sync_op("create_repo", "ok");
-                Ok(())
-            }
-            Err(e) => {
-                telemetry::record_peer_sync_op("create_repo", sync_err_metric_label(&e));
-                Err(e)
-            }
-        }
+        self.run_two_pc(
+            "create_repo",
+            rk,
+            pack_target_size,
+            &active_peers,
+            WireTxMutation::CreateRepo,
+            TxMutation::CreateRepo,
+            None,
+            false,
+            None,
+        )
+        .await
+        .map(|_| ())
     }
 
     pub async fn sync_put_config(&self, rk: &ObjectRepo, bytes: Bytes) -> Result<(), SyncOpError> {
@@ -291,7 +268,6 @@ impl PeerReplicationEngine {
             drop(guard);
             self.storage.invalidate_free_bytes_cache();
             self.notify_local_write(rk, local_max);
-            telemetry::record_peer_sync_op("put_config", "standalone");
             return Ok(());
         }
 
@@ -303,29 +279,19 @@ impl PeerReplicationEngine {
             sha256: sha,
             payload_len: bytes.len() as u64,
         };
-        match self
-            .run_two_pc(
-                "put_config",
-                rk,
-                pack_target_size,
-                &active_peers,
-                mutation,
-                tx_mutation,
-                Some(bytes),
-                true,
-                None,
-            )
-            .await
-        {
-            Ok(_) => {
-                telemetry::record_peer_sync_op("put_config", "ok");
-                Ok(())
-            }
-            Err(e) => {
-                telemetry::record_peer_sync_op("put_config", sync_err_metric_label(&e));
-                Err(e)
-            }
-        }
+        self.run_two_pc(
+            "put_config",
+            rk,
+            pack_target_size,
+            &active_peers,
+            mutation,
+            tx_mutation,
+            Some(bytes),
+            true,
+            None,
+        )
+        .await
+        .map(|_| ())
     }
 
     pub async fn sync_soft_delete_repo(&self, rk: &ObjectRepo) -> Result<(), SyncOpError> {
@@ -354,33 +320,22 @@ impl PeerReplicationEngine {
             self.remove_repo_tracking_all_peers(rk);
             self.storage.invalidate_free_bytes_cache();
             self.notify_downstream_peers_except(rk, 0, None, Some(true));
-            telemetry::record_peer_sync_op("soft_delete_repo", "standalone");
             return Ok(());
         }
 
-        match self
-            .run_two_pc(
-                "soft_delete_repo",
-                rk,
-                _pack_target_size,
-                &active_peers,
-                WireTxMutation::SoftDeleteRepo,
-                TxMutation::SoftDeleteRepo,
-                None,
-                false,
-                None,
-            )
-            .await
-        {
-            Ok(_) => {
-                telemetry::record_peer_sync_op("soft_delete_repo", "ok");
-                Ok(())
-            }
-            Err(e) => {
-                telemetry::record_peer_sync_op("soft_delete_repo", sync_err_metric_label(&e));
-                Err(e)
-            }
-        }
+        self.run_two_pc(
+            "soft_delete_repo",
+            rk,
+            _pack_target_size,
+            &active_peers,
+            WireTxMutation::SoftDeleteRepo,
+            TxMutation::SoftDeleteRepo,
+            None,
+            false,
+            None,
+        )
+        .await
+        .map(|_| ())
     }
 
     // -------------------------------------------------------------------------
@@ -400,7 +355,51 @@ impl PeerReplicationEngine {
         require_repo_exists: bool,
         check_delete_blob: Option<ObjectId>,
     ) -> Result<u64, SyncOpError> {
+        let mut epoch_mismatch = false;
+        let res = self
+            .run_two_pc_inner(
+                op_label,
+                rk,
+                pack_target_size,
+                active_peers,
+                wire_mutation,
+                tx_mutation,
+                put_config_bytes,
+                require_repo_exists,
+                check_delete_blob,
+                &mut epoch_mismatch,
+            )
+            .await;
+        match &res {
+            Ok(_) => telemetry::record_peer_2pc_op(op_label, "committed"),
+            Err(e) => {
+                let result = if epoch_mismatch {
+                    "epoch_mismatch"
+                } else {
+                    two_pc_err_metric_label(e)
+                };
+                telemetry::record_peer_2pc_op(op_label, result);
+            }
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_two_pc_inner(
+        &self,
+        op_label: &'static str,
+        rk: &ObjectRepo,
+        pack_target_size: u64,
+        active_peers: &[String],
+        wire_mutation: WireTxMutation,
+        tx_mutation: TxMutation,
+        put_config_bytes: Option<Bytes>,
+        require_repo_exists: bool,
+        check_delete_blob: Option<ObjectId>,
+        epoch_mismatch: &mut bool,
+    ) -> Result<u64, SyncOpError> {
         if self.is_group_needs_rebootstrap(&rk.group) {
+            *epoch_mismatch = true;
             return Err(SyncOpError::Offline503(format!(
                 "group {:?} needs rebootstrap",
                 rk.group
@@ -608,7 +607,10 @@ impl PeerReplicationEngine {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                     continue;
                 }
-                PreparePhaseOutcome::Fatal(err) => {
+                PreparePhaseOutcome::Fatal(err, metric_result) => {
+                    if metric_result == "epoch_mismatch" {
+                        *epoch_mismatch = true;
+                    }
                     self.abort_prepared_best_effort(&pt, tx_id, &rk.repo, &prepared_peers)
                         .await;
                     lease_guard.release();
@@ -792,9 +794,10 @@ impl PeerReplicationEngine {
             let (peer_name, remote_group, res) = match joined {
                 Ok(v) => v,
                 Err(e) => {
-                    outcome.get_or_insert(PreparePhaseOutcome::Fatal(SyncOpError::Offline503(
-                        format!("prepare task panicked: {e}"),
-                    )));
+                    outcome.get_or_insert(PreparePhaseOutcome::Fatal(
+                        SyncOpError::Offline503(format!("prepare task panicked: {e}")),
+                        "aborted",
+                    ));
                     continue;
                 }
             };
@@ -831,6 +834,7 @@ impl PeerReplicationEngine {
                             .unwrap_or_else(|| "group epoch mismatch".to_string());
                         outcome.get_or_insert(PreparePhaseOutcome::Fatal(
                             SyncOpError::Offline503(format!("{peer_name}: {msg}")),
+                            "epoch_mismatch",
                         ));
                     }
                     PrepareMutationStatus::Conflict => {
@@ -840,7 +844,7 @@ impl PeerReplicationEngine {
                         } else {
                             SyncOpError::Conflict409(msg)
                         };
-                        outcome.get_or_insert(PreparePhaseOutcome::Fatal(err));
+                        outcome.get_or_insert(PreparePhaseOutcome::Fatal(err, "conflict"));
                     }
                     PrepareMutationStatus::Error | PrepareMutationStatus::Prepared => {
                         let msg = resp.message.unwrap_or_else(|| "prepare error".to_string());
@@ -851,18 +855,20 @@ impl PeerReplicationEngine {
                         } else {
                             SyncOpError::Offline503(format!("{peer_name}: {msg}"))
                         };
-                        outcome.get_or_insert(PreparePhaseOutcome::Fatal(err));
+                        outcome.get_or_insert(PreparePhaseOutcome::Fatal(err, "aborted"));
                     }
                 },
                 Ok(Err(e)) => {
-                    outcome.get_or_insert(PreparePhaseOutcome::Fatal(SyncOpError::Offline503(
-                        format!("PrepareMutation({peer_name}) failed: {e}"),
-                    )));
+                    outcome.get_or_insert(PreparePhaseOutcome::Fatal(
+                        SyncOpError::Offline503(format!("PrepareMutation({peer_name}) failed: {e}")),
+                        "aborted",
+                    ));
                 }
                 Err(_) => {
-                    outcome.get_or_insert(PreparePhaseOutcome::Fatal(SyncOpError::Timeout503(
-                        format!("PrepareMutation({peer_name}) timed out"),
-                    )));
+                    outcome.get_or_insert(PreparePhaseOutcome::Fatal(
+                        SyncOpError::Timeout503(format!("PrepareMutation({peer_name}) timed out")),
+                        "timeout",
+                    ));
                 }
             }
         }
@@ -1569,13 +1575,13 @@ fn prep_err(
     }
 }
 
-fn sync_err_metric_label(err: &SyncOpError) -> &'static str {
+fn two_pc_err_metric_label(err: &SyncOpError) -> &'static str {
     match err {
-        SyncOpError::Offline503(_) => "offline_503",
+        SyncOpError::Offline503(_) => "aborted",
         SyncOpError::Timeout503(_) => "timeout",
         SyncOpError::Conflict409(_) => "conflict",
         SyncOpError::Storage(StorageError::RepoAlreadyExists(_)) => "conflict",
-        SyncOpError::Storage(_) => "error",
+        SyncOpError::Storage(_) => "aborted",
     }
 }
 

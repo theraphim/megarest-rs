@@ -3,7 +3,7 @@
 Multi-tenant, single-binary Rust `restic` / `rustic` REST v2 backup server with:
 
 - Local append-only pack storage (`.mrpk` + `deletes.log` + disposable `redb` index, configurable `1 MiB..1 TiB` packs, sparse hole-punched compaction) and S3-compatible object storage backends (with S3-native locks and stateless `ConfigStore`).
-- Optional 2-node asynchronous peer replication over post-quantum QUIC mTLS (ML-DSA + ML-KEM).
+- Optional multi-peer, tiered active/passive/archive replication (`megarest-peer-v2`) over post-quantum QUIC mTLS (ML-DSA + ML-KEM), with relay forwarding, N-active 2PC, per-group fencing, and optional federated friend peering.
 - Managed read-only `bcachefs` subvolume snapshots via direct kernel `ioctl`s with tiered retention and instant `FICLONE` repository restore.
 - Embedded 6-tab **Admin Web UI** (`/admin/` or dedicated UI socket) and strictly isolated **User / Friend Self-Service Portal** (`/portal/`) with built-in bcrypt, trusted forward-auth proxy, Google / GitHub / OIDC PKCE SSO, and single-use expiring friend invite links (`/portal/invite/<secret>`).
 
@@ -11,8 +11,9 @@ See the design and sample files for complete specifications:
 
 - [SPEC.md](SPEC.md) — Core single-node specification & wire contracts.
 - [DESIGN.md](DESIGN.md) — Storage engine internals, pack/index formats & metrics.
-- [REPLICATION.md](REPLICATION.md) — 2-node PQC QUIC replication, stateless S3 `ConfigStore`, `bcachefs` snapshots, quotas & User Portal spec.
-- [megarest.config.toml](megarest.config.toml), [megarest.sysconfig](megarest.sysconfig), [megarest.ui-users.toml](megarest.ui-users.toml) — Sample configuration files.
+- [REPLICATION.md](REPLICATION.md) — PQC QUIC replication, stateless S3 `ConfigStore`, `bcachefs` snapshots, quotas & User Portal spec.
+- [MULTI_PEER_REPLICATION.md](MULTI_PEER_REPLICATION.md) — Multi-peer `megarest-peer-v2` topology, `peers.toml`, N-active 2PC, async tombstones, archive mode, federated peering & v1 → v2 migration guide.
+- [megarest.config.toml](megarest.config.toml), [megarest.peers.toml](megarest.peers.toml), [megarest.sysconfig](megarest.sysconfig), [megarest.ui-users.toml](megarest.ui-users.toml) — Sample configuration files.
 
 ---
 
@@ -41,7 +42,7 @@ To serve backups (`/backup/*`, `/t/*`), the friend User Portal (`/portal/*`), an
 ```bash
 sudo systemctl enable --now megarest.socket megarest-ui.socket megarest.service
 
-# On 2-node Home + Colo pairs (direct UDP QUIC peer replication, not proxied via Ferron):
+# On replicated peer nodes (direct UDP QUIC peer replication, not proxied via Ferron):
 # sudo systemctl enable --now megarest-peer@18443.socket
 ```
 
@@ -164,8 +165,34 @@ curl --unix-socket /run/megarest/server.sock http://localhost/metrics
    Key points:
    - Destination can also be a capability URL (`https://backup.stingr.net/t/mr1_.../laptop/`).
    - **Resumable:** Already-copied `config` and objects are skipped on re-runs.
-   - **Per-repo:** Run once per repository; in 2-node replicated groups, only copy into one node — PQC QUIC replication automatically syncs the objects to the peer.
+   - **Per-repo:** Run once per repository; in replicated groups, only copy into an active node — PQC QUIC replication automatically syncs the objects to peers.
    - Do not run `restic check` / `prune` against the new repo until `megarest copy` finishes uploading `snapshots/` and `data/`.
+
+---
+
+## Multi-Peer Replication (`megarest-peer-v2`) & `peers.toml`
+
+When `MEGAREST_PEER_ENABLED="true"`, node-local peer identity, ML-DSA certificate pins, `sync_config` trust direction (`none`, `pull`, `push`, `bidirectional`), and optional federated `[[peers.groups]]` remappings live in `MEGAREST_PEERS_FILE` (for example `/etc/megarest/peers.toml`; see [megarest.peers.toml](megarest.peers.toml) and [MULTI_PEER_REPLICATION.md](MULTI_PEER_REPLICATION.md)). `peers.toml` is strictly read-only in the Admin UI and hot-reloaded on `SIGHUP` or `POST /tools/reload`.
+
+Key `megarest-peer-v2` environment variables in `/etc/sysconfig/megarest`:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `MEGAREST_PEERS_FILE` | *(required when enabled)* | Path to node-local `peers.toml` |
+| `MEGAREST_PEER_TOMBSTONE_MAX_AGE` | `30d` | Max retention age for logical `MRDEL002` tombstones and `soft_deleted_repos` rows |
+| `MEGAREST_PEER_TOMBSTONE_MAX_ENTRIES` | `250000` | Max retained logical `MRDEL002` tombstone entries per repo |
+| `MEGAREST_PEER_2PC_LEASE` | `10s` | Lease TTL for `PrepareMutation` locks in `tx_journal` |
+
+Legacy `MEGAREST_PEER_ENDPOINT` and `MEGAREST_PEER_CERT_SHA256` were removed from runtime configuration. To upgrade an existing 2-node `megarest-peer-v1` deployment (with both daemons stopped):
+
+```bash
+# Preview changes without modifying disk (repeat on both nodes, swapping --node-name/--peer-name)
+sudo megarest peer migrate --node-name home --peer-name colo --local-group-owner scratch=home
+
+# Apply atomically with *.v1-backup-<unix> backups and validate
+sudo megarest peer migrate --node-name home --peer-name colo --local-group-owner scratch=home --apply
+sudo megarest peer validate --peers-file /etc/megarest/peers.toml --config-file /etc/megarest/config.toml
+```
 
 ---
 
@@ -175,10 +202,17 @@ curl --unix-socket /run/megarest/server.sock http://localhost/metrics
 |---|---|
 | `megarest serve [--env-file <path>]` | Run the server daemon (`serve` is the default command) |
 | `megarest hash [--cost 12]` | Generate a `$2b$` bcrypt hash without leaking passwords in `argv` |
-| `megarest config ...` | Manage users, groups, quotas, capability tokens (`mr1_...`), portal users, SSO providers, and invites (`mri1_...`) across local, QUIC, and S3 `ConfigStore` |
+| `megarest config ...` | Manage users, replication profiles (`profile`), groups, quotas, capability tokens (`mr1_...`), portal users, SSO providers, and invites (`mri1_...`) across local, QUIC, and S3 `ConfigStore` |
 | `megarest ui-user {list,add,passwd,remove}` | Manage Admin UI operator accounts in `ui-users.toml` or S3 `ConfigStore` |
 | `megarest snapshot {list,create,restore,delete,init-group}` | Manage `bcachefs` subvolumes, RO snapshots, and `FICLONE` restores |
-| `megarest peer {keygen,init,status,resync,break-glass,rebootstrap}` | Manage 2-node PQC QUIC peer certificates, replication, and recovery |
+| `megarest peer keygen --out-dir <dir>` | Generate a pinned self-signed ML-DSA-65/87 peer mTLS identity |
+| `megarest peer init [--base-path <dir>]` | Initialize `.peer-state.redb` on a mounted storage pool |
+| `megarest peer validate [--peers-file <p>] [--config-file <c>] [--json]` | Validate `peers.toml`, pin uniqueness, role mappings, and `config.toml` placement |
+| `megarest peer migrate --node-name <self> --peer-name <remote> [--local-group-owner g=n]... [--dry-run \| --apply]` | Offline deterministic v1 → v2 upgrade producing byte-identical `config.toml` across both nodes |
+| `megarest peer status [--peer <name>] [--admin-url <url> \| --base-path <dir>] [--json]` | Show multi-peer connection, config sync, epoch, and lag status |
+| `megarest peer resync [--peer <name>] [--group <g> \| <group>/<repo>] --admin-url <url> [--json]` | Trigger targeted or full peer anti-entropy reconciliation |
+| `megarest peer break-glass --group <g> (--fence-peer <p> \| --all) --confirm "ENABLE STANDALONE MODE"` | Fence one peer or enable standalone mode for a single group |
+| `megarest peer rebootstrap --group <g> --from <p> --confirm "REBOOTSTRAP FROM PEER" [--epoch N] [--offline]` | Reset cursors and rebootstrap one group from peer `<p>` |
 | `megarest copy <src> <dst> [--create] [--verify] [-j N]` | Diff-copy a restic REST repository between servers |
 | `megarest reindex <repo-dir> [--verify]` | Rebuild `index.redb` offline from `.mrpk` packs and `deletes.log` |
 | `megarest verify <repo-dir> [-j N]` | Verify SHA-256 integrity of all live blobs offline |

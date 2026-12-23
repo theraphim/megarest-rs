@@ -609,7 +609,7 @@ impl PeerReplicationEngine {
                 if fin_ok {
                     pipeline.out_blobs.fetch_add(1, Ordering::Relaxed);
                     pipeline.out_bytes.fetch_add(payload_len, Ordering::Relaxed);
-                    telemetry::record_peer_replicated("out", 1, payload_len);
+                    telemetry::record_peer_replicated(peer_name, "out", 1, payload_len);
                 } else {
                     let _ = send.reset(1u32.into());
                 }
@@ -710,7 +710,7 @@ impl PeerReplicationEngine {
         if fin_ok {
             pipeline.out_blobs.fetch_add(1, Ordering::Relaxed);
             pipeline.out_bytes.fetch_add(payload_len, Ordering::Relaxed);
-            telemetry::record_peer_replicated("out", 1, payload_len);
+            telemetry::record_peer_replicated(peer_name, "out", 1, payload_len);
         } else {
             let _ = send.reset(1u32.into());
         }

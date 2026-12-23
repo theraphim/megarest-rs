@@ -3230,6 +3230,24 @@ impl PeerReplicationEngine {
             .map_err(|e| e.to_string())
     }
 
+    /// Removes `peer_name` from `fenced_peers` for `group` and wakes waiting acks.
+    pub fn unfence_group_peer(
+        &self,
+        group: &str,
+        peer_name: &str,
+    ) -> Result<GroupEpochState, String> {
+        validate_repo_or_group_name(group)?;
+        let st = self
+            .peer_state
+            .update_group_epoch(group, |st| {
+                st.fenced_peers.remove(peer_name);
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
+        self.ack_notify.notify_waiters();
+        Ok(st)
+    }
+
     /// Adopts `peer_name`'s higher `group_epoch` for `group`, clears `needs_rebootstrap`,
     /// `fenced_peers`, and `standalone_mode`, resets `group` cursors, trashes repos absent
     /// on `peer_name`, and destructively reconciles `group` while leaving other groups untouched.
@@ -3603,7 +3621,7 @@ impl PeerReplicationEngine {
 
             match res {
                 Ok(FetchOutcome::Written(_)) => {
-                    telemetry::record_peer_healed_blob();
+                    telemetry::record_peer_healed_blob(&peer_name);
                     tracing::warn!(
                         peer = %peer_name,
                         repo = %rk,
@@ -3893,7 +3911,7 @@ async fn fetch_and_commit_blob_with_permit(
         commit_res.map_err(|e| PeerError::Handshake(e.to_string()))?;
         pipeline.in_blobs.fetch_add(1, Ordering::Relaxed);
         pipeline.in_bytes.fetch_add(resp.payload_len, Ordering::Relaxed);
-        telemetry::record_peer_replicated("in", 1, resp.payload_len);
+        telemetry::record_peer_replicated(peer_name, "in", 1, resp.payload_len);
         storage.note_local_bytes_written(resp.payload_len);
         return Ok(FetchOutcome::Written(resp.payload_len));
     }
@@ -3971,7 +3989,7 @@ async fn fetch_and_commit_blob_with_permit(
         Ok(()) => {
             pipeline.in_blobs.fetch_add(1, Ordering::Relaxed);
             pipeline.in_bytes.fetch_add(expected_len, Ordering::Relaxed);
-            telemetry::record_peer_replicated("in", 1, expected_len);
+            telemetry::record_peer_replicated(peer_name, "in", 1, expected_len);
             storage.note_local_bytes_written(expected_len);
             Ok(FetchOutcome::Written(expected_len))
         }
