@@ -1828,6 +1828,9 @@ impl PeerReplicationEngine {
                         let _permit = permit;
                         let _active_local = ActiveSyncGuard::enter(&me.active_sync_repos);
                         let _active_pt = me.record_transport_active_sync(&item.peer_name);
+                        if me.tx_locks.lock().contains_key(&item.repo) {
+                            return;
+                        }
                         if let Err(err) = me
                             .pull_repo_delta_from_peer(&item.peer_name, &item.repo)
                             .await
@@ -2749,6 +2752,35 @@ impl PeerReplicationEngine {
             || self.local_group_role(&repo_key.group) == Some(GroupLocalRole::Archive);
         let effective_delete_extras = delete_extras && !ignore_deletes;
 
+        let existed_locally = self.storage.local().repo_exists_on_disk(repo_key);
+        if !existed_locally {
+            // Probe peer existence before creating the local repo directory so a stale
+            // queued pull racing behind 2PC SoftDeleteRepo never recreates a zombie repo.
+            let probe = race_cancel(
+                &self.cancel,
+                rpc_list_kind_hashes(
+                    &pt,
+                    peer_name,
+                    &remote_group,
+                    &repo_key.repo,
+                    ObjectKind::Data,
+                    None,
+                    1,
+                ),
+            )
+            .await??;
+            if !probe.ok {
+                if probe.code.as_deref() == Some("repo_not_found") {
+                    return Ok(ReconcileReport::default());
+                }
+                return Err(PeerError::Handshake(
+                    probe
+                        .error
+                        .unwrap_or_else(|| "ListKindHashes probe failed".to_string()),
+                ));
+            }
+        }
+
         match self
             .storage
             .local()
@@ -2758,6 +2790,9 @@ impl PeerReplicationEngine {
             Ok(()) | Err(StorageError::RepoAlreadyExists(_)) => {}
             Err(e) => return Err(PeerError::Handshake(e.to_string())),
         }
+        let _ = self
+            .peer_state
+            .remove_soft_deleted_repo(&repo_key.group, &repo_key.repo);
 
         let prev_cursor = self
             .peer_state
@@ -3396,11 +3431,36 @@ impl PeerReplicationEngine {
                     write_frame_header(&mut send, PeerOp::PeerLockPut, &req).await?;
                     send.write_all(&bytes_c).await.map_err(WireError::from)?;
                     send.finish().map_err(|_| PeerError::NotConnected)?;
-                    let _resp: PeerLockPutResponse =
+                    let resp: PeerLockPutResponse =
                         read_typed_frame(&mut recv, PeerOp::PeerLockPut).await?;
-                    Ok::<(), PeerError>(())
+                    Ok::<PeerLockPutResponse, PeerError>(resp)
                 };
-                let _ = tokio::time::timeout(LOCK_RPC_TIMEOUT, fut).await;
+                match tokio::time::timeout(LOCK_RPC_TIMEOUT, fut).await {
+                    Ok(Ok(resp)) if !resp.ok => {
+                        tracing::warn!(
+                            peer = %peer_name,
+                            repo = %req.repo,
+                            error = ?resp.error,
+                            "mirror_lock_put rejected by peer"
+                        );
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => {
+                        tracing::warn!(
+                            peer = %peer_name,
+                            repo = %req.repo,
+                            error = %e,
+                            "mirror_lock_put RPC failed"
+                        );
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            peer = %peer_name,
+                            repo = %req.repo,
+                            "mirror_lock_put RPC timed out"
+                        );
+                    }
+                }
             });
         }
         while js.join_next().await.is_some() {}
@@ -3437,13 +3497,39 @@ impl PeerReplicationEngine {
                     send.finish().map_err(|_| PeerError::NotConnected)?;
                     let resp: PeerLockDeleteResponse =
                         read_typed_frame(&mut recv, PeerOp::PeerLockDelete).await?;
-                    Ok::<bool, PeerError>(resp.ok && resp.deleted)
+                    Ok::<PeerLockDeleteResponse, PeerError>(resp)
                 };
-                tokio::time::timeout(LOCK_RPC_TIMEOUT, fut)
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .unwrap_or(false)
+                match tokio::time::timeout(LOCK_RPC_TIMEOUT, fut).await {
+                    Ok(Ok(resp)) if resp.ok && resp.deleted => true,
+                    Ok(Ok(resp)) => {
+                        if !resp.ok {
+                            tracing::warn!(
+                                peer = %peer_name,
+                                repo = %req.repo,
+                                error = ?resp.error,
+                                "mirror_lock_delete rejected by peer"
+                            );
+                        }
+                        false
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!(
+                            peer = %peer_name,
+                            repo = %req.repo,
+                            error = %e,
+                            "mirror_lock_delete RPC failed"
+                        );
+                        false
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            peer = %peer_name,
+                            repo = %req.repo,
+                            "mirror_lock_delete RPC timed out"
+                        );
+                        false
+                    }
+                }
             });
         }
         let mut any_deleted = false;

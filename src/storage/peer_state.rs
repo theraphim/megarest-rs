@@ -39,7 +39,8 @@ const NODE_META_KEY: &str = "node";
 const LEGACY_CLUSTER_META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("cluster_meta");
 const LEGACY_META_KEY: &str = "cluster";
 
-// TODO(Phase 16-19): remove v1 compat bridge sentinels.
+// Sentinels retained for the legacy v1 compat bridge (`meta()`, `update_meta()`, `list_cursors()`,
+// and `clear_config_conflict()`), still referenced by `src/cli/peer.rs` and `src/ui/peer.rs`.
 const LEGACY_PEER_KEY: [u8; 16] = [0u8; 16];
 const LEGACY_GROUP_KEY: &str = "__legacy_cluster__";
 
@@ -140,8 +141,8 @@ impl Default for GroupEpochState {
     }
 }
 
-// TODO(Phase 16-19): remove v1 compat bridge
-/// Legacy v1 cluster metadata view kept for compatibility until Phases 16–19.
+/// Legacy v1 cluster metadata view retained for atomic v1 -> v2 migration decode,
+/// `src/cli/tests.rs`, `src/cli/peer.rs` (`meta()`), and `clear_config_conflict()` (`src/ui/peer.rs`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterMeta {
     pub node_id: [u8; 16],
@@ -274,7 +275,7 @@ pub struct PeerStateStore {
     db: Mutex<Database>,
     path: PathBuf,
     node_meta_cache: RwLock<NodeMeta>,
-    // TODO(Phase 16-19): remove v1 compat bridge caches.
+    // Retained for `meta()`, `update_meta()`, and `clear_config_conflict()`.
     legacy_epoch_cache: RwLock<(u64, bool)>,
     legacy_synced_cache: RwLock<([u8; 32], [u8; 32])>,
 }
@@ -560,7 +561,7 @@ impl PeerStateStore {
     }
 
     /// Clears the persisted concurrent-edit conflict flag for `config.toml` or `ui-users.toml`.
-    // TODO(Phase 16-19): return NodeMeta once src/ui/peer.rs migrates off ClusterMeta.
+    /// Returns `ClusterMeta` for compatibility with `src/ui/peer.rs`.
     pub fn clear_config_conflict(&self, is_ui_users: bool) -> Result<ClusterMeta, StorageError> {
         self.update_meta(|meta| {
             if is_ui_users {
@@ -1268,7 +1269,8 @@ impl PeerStateStore {
     }
 
     // ---------------------------------------------------------------------
-    // TODO(Phase 16-19): remove v1 compat bridge
+    // Legacy v1 compatibility bridge (retained for `src/cli/peer.rs`,
+    // `src/cli/tests.rs`, and `clear_config_conflict()` in `src/ui/peer.rs`).
     // ---------------------------------------------------------------------
 
     /// Current cached legacy [`ClusterMeta`] view.
@@ -1380,77 +1382,9 @@ impl PeerStateStore {
         Ok(updated)
     }
 
-    /// Fence the legacy cluster epoch and enable `standalone_mode`.
-    pub fn bump_epoch_standalone(&self) -> Result<ClusterMeta, StorageError> {
-        self.update_meta(|meta| {
-            meta.cluster_epoch = meta.cluster_epoch.saturating_add(1);
-            meta.standalone_mode = true;
-            Ok(())
-        })
-    }
-
-    /// Read the legacy per-repository replication cursor backed by `LEGACY_PEER_KEY`.
-    pub fn get_cursor(
-        &self,
-        group: &str,
-        repo: &str,
-    ) -> Result<Option<PeerRepoCursor>, StorageError> {
-        self.get_cursor_for_peer(LEGACY_PEER_KEY, group, repo)
-    }
-
-    /// Persist a legacy per-repository replication cursor backed by `LEGACY_PEER_KEY`.
-    pub fn set_cursor(
-        &self,
-        group: &str,
-        repo: &str,
-        cursor: &PeerRepoCursor,
-    ) -> Result<(), StorageError> {
-        self.set_cursor_for_peer(LEGACY_PEER_KEY, group, repo, cursor)
-    }
-
     /// List all legacy `(group, repo, PeerRepoCursor)` entries backed by `LEGACY_PEER_KEY`.
     pub fn list_cursors(&self) -> Result<Vec<(String, String, PeerRepoCursor)>, StorageError> {
         self.list_cursors_for_peer(LEGACY_PEER_KEY)
-    }
-
-    /// Remove a legacy per-repository cursor entry backed by `LEGACY_PEER_KEY`.
-    pub fn delete_cursor(&self, group: &str, repo: &str) -> Result<bool, StorageError> {
-        self.delete_cursor_for_peer(LEGACY_PEER_KEY, group, repo)
-    }
-
-    /// Reset all legacy per-repository cursors (`LEGACY_PEER_KEY`) to `Bootstrapping` (`seq = 0`).
-    pub fn reset_all_cursors_for_rebootstrap(&self) -> Result<(), StorageError> {
-        let db = self.db.lock();
-        let mut wtxn = db.begin_write().map_err(db_err)?;
-        wtxn.set_durability(Durability::Immediate);
-        {
-            let mut tbl = wtxn.open_table(REPO_CURSORS_TABLE).map_err(db_err)?;
-            let keys: Vec<Vec<u8>> = {
-                let mut matched = Vec::new();
-                for item in tbl.iter().map_err(db_err)? {
-                    let (k, _) = item.map_err(db_err)?;
-                    let (id, _, _) = decode_peer_cursor_key(k.value())?;
-                    if id == LEGACY_PEER_KEY {
-                        matched.push(k.value().to_vec());
-                    }
-                }
-                matched
-            };
-            let reset = PeerRepoCursor {
-                peer_pulled_seq: 0,
-                peer_acked_seq: 0,
-                last_full_reconcile_unix: 0,
-                last_sync_unix: 0,
-                state: RepoSyncState::Bootstrapping,
-            };
-            let encoded = encode_json(&reset)?;
-            for key in keys {
-                tbl.insert(key.as_slice(), encoded.as_slice())
-                    .map_err(db_err)?;
-            }
-        }
-        wtxn.commit().map_err(db_err)?;
-        Ok(())
     }
 }
 
@@ -1645,18 +1579,15 @@ mod tests {
     }
 
     #[test]
-    fn peer_state_bump_epoch_standalone_and_cursors_persist_across_reopen() {
+    fn peer_state_update_meta_and_legacy_cursors_persist_across_reopen() {
         let dir = TempDir::new().unwrap();
         let store = PeerStateStore::init_on_base_path(dir.path()).unwrap();
         let initial_id = store.meta().node_id;
 
-        let fenced = store.bump_epoch_standalone().unwrap();
-        assert_eq!(fenced.cluster_epoch, 2);
-        assert!(fenced.standalone_mode);
-        assert_eq!(fenced.node_id, initial_id);
-
         let custom = store
             .update_meta(|m| {
+                m.cluster_epoch = 2;
+                m.standalone_mode = true;
                 m.config_version = 7;
                 m.config_conflict = true;
                 m.config_sha256 = test_sha(0xAA);
@@ -1664,12 +1595,20 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+        assert_eq!(custom.node_id, initial_id);
+        assert_eq!(custom.cluster_epoch, 2);
+        assert!(custom.standalone_mode);
         assert_eq!(custom.config_version, 7);
         assert!(custom.config_conflict);
         assert_eq!(custom.config_synced_sha256, test_sha(0xBB));
         assert_eq!(store.node_meta().recent_config_sha256s, vec![test_sha(0xAA)]);
 
-        assert!(store.get_cursor("alice", "laptop").unwrap().is_none());
+        assert!(
+            store
+                .get_cursor_for_peer(LEGACY_PEER_KEY, "alice", "laptop")
+                .unwrap()
+                .is_none()
+        );
         let c1 = PeerRepoCursor {
             peer_pulled_seq: 42,
             peer_acked_seq: 39,
@@ -1684,8 +1623,12 @@ mod tests {
             last_sync_unix: 1_700_000_200,
             state: RepoSyncState::Synced,
         };
-        store.set_cursor("alice", "laptop", &c1).unwrap();
-        store.set_cursor("bob", "nas", &c2).unwrap();
+        store
+            .set_cursor_for_peer(LEGACY_PEER_KEY, "alice", "laptop", &c1)
+            .unwrap();
+        store
+            .set_cursor_for_peer(LEGACY_PEER_KEY, "bob", "nas", &c2)
+            .unwrap();
         drop(store);
 
         let reopened = PeerStateStore::open_existing(dir.path()).unwrap();
@@ -1695,10 +1638,17 @@ mod tests {
         assert!(reopened.meta().config_conflict);
         assert_eq!(reopened.meta().config_synced_sha256, test_sha(0xBB));
         assert_eq!(
-            reopened.get_cursor("alice", "laptop").unwrap(),
+            reopened
+                .get_cursor_for_peer(LEGACY_PEER_KEY, "alice", "laptop")
+                .unwrap(),
             Some(c1.clone())
         );
-        assert_eq!(reopened.get_cursor("bob", "nas").unwrap(), Some(c2.clone()));
+        assert_eq!(
+            reopened
+                .get_cursor_for_peer(LEGACY_PEER_KEY, "bob", "nas")
+                .unwrap(),
+            Some(c2.clone())
+        );
         assert!(reopened.list_group_epochs().unwrap().is_empty());
         assert!(reopened.list_all_peer_cursors().unwrap().is_empty());
 
@@ -1710,12 +1660,6 @@ mod tests {
                 ("bob".to_string(), "nas".to_string(), c2),
             ]
         );
-
-        reopened.reset_all_cursors_for_rebootstrap().unwrap();
-        let reset = reopened.list_cursors().unwrap();
-        assert_eq!(reset.len(), 2);
-        assert_eq!(reset[0].2.state, RepoSyncState::Bootstrapping);
-        assert_eq!(reset[0].2.peer_pulled_seq, 0);
     }
 
     #[test]
@@ -1771,7 +1715,7 @@ mod tests {
 
         // Also seed a legacy compat cursor to verify v2 list/reset ignore it.
         store
-            .set_cursor("photos", "legacy-r", &cur_a_photos)
+            .set_cursor_for_peer(LEGACY_PEER_KEY, "photos", "legacy-r", &cur_a_photos)
             .unwrap();
 
         // Rename peer_a in peer_identities; binary-keyed state must survive unchanged.
@@ -1885,7 +1829,13 @@ mod tests {
         assert!(standalone.standalone_mode);
 
         // Compat standalone bump must not pollute v2 list_group_epochs().
-        let _ = store.bump_epoch_standalone().unwrap();
+        let _ = store
+            .update_meta(|m| {
+                m.cluster_epoch = m.cluster_epoch.saturating_add(1);
+                m.standalone_mode = true;
+                Ok(())
+            })
+            .unwrap();
         let listed = store.list_group_epochs().unwrap();
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0].0, "critical");

@@ -736,6 +736,7 @@ fn probe_file_not_locked(path: &Path) -> anyhow::Result<bool> {
             return Ok(true);
         }
         let err = std::io::Error::last_os_error();
+        #[allow(unreachable_patterns)]
         if matches!(
             err.raw_os_error(),
             Some(libc::EWOULDBLOCK) | Some(libc::EAGAIN)

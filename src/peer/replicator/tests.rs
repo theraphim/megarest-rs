@@ -1411,6 +1411,7 @@ async fn consistent_prefix_barrier_halts_index_and_snapshots_if_data_fetch_fails
     let home = ClusterNode::start("home", &p_home, Some(&cfg), None, Some(udp_home), c_home.dir.path().to_path_buf(), None).await;
     let colo = ClusterNode::start("colo", &p_colo, Some(&cfg), None, None, c_colo.dir.path().to_path_buf(), None).await;
     colo.transport.wait_connected("home", Duration::from_secs(5)).await.unwrap();
+    home.transport.wait_connected("colo", Duration::from_secs(5)).await.unwrap();
 
     let rk = ObjectRepo { group: "friends".into(), repo: "rbar".into() };
     home.repl.sync_create_repo(&rk).await.unwrap();
@@ -1470,6 +1471,7 @@ async fn locks_union_mirror_and_active_first_self_healing() {
     let home = ClusterNode::start("home", &p_home, Some(&cfg), None, Some(udp_home), c_home.dir.path().to_path_buf(), None).await;
     let colo = ClusterNode::start("colo", &p_colo, Some(&cfg), None, None, c_colo.dir.path().to_path_buf(), None).await;
     colo.transport.wait_connected("home", Duration::from_secs(5)).await.unwrap();
+    home.transport.wait_connected("colo", Duration::from_secs(5)).await.unwrap();
 
     let rk = ObjectRepo { group: "friends".into(), repo: "rlock".into() };
     home.repl.sync_create_repo(&rk).await.unwrap();
@@ -1484,6 +1486,8 @@ async fn locks_union_mirror_and_active_first_self_healing() {
             .unwrap();
     }
     home.repl.mirror_lock_put(&rk, l1_dig, l1).await;
+    let l1_id = ObjectId::with_digest(ObjectKind::Locks, l1_dig).unwrap();
+    assert!(colo.has_blob(&rk, &l1_id).await);
     let got_lock = colo.repl.fallback_lock_get(&rk, l1_dig).await.unwrap();
     assert_eq!(&got_lock[..], l1);
     let union = colo.repl.union_lock_list(&rk, Vec::new()).await;
@@ -1555,6 +1559,7 @@ async fn graceful_shutdown_aborts_in_flight_replication_promptly() {
 
     let colo = ClusterNode::start("colo", &p_colo, Some(&cfg), None, None, c_colo.dir.path().to_path_buf(), None).await;
     colo.transport.wait_connected("home", Duration::from_secs(5)).await.unwrap();
+    home.transport.wait_connected("colo", Duration::from_secs(5)).await.unwrap();
 
     let repl_c = Arc::clone(&colo.repl);
     let task = tokio::spawn(async move { repl_c.bootstrap_repo_from_peer("home", &rk, false).await });
@@ -1574,5 +1579,439 @@ async fn graceful_shutdown_aborts_in_flight_replication_promptly() {
         .expect("bootstrap_repo_from_peer did not abort promptly");
     assert!(started.elapsed() < Duration::from_secs(3));
 
+    home.shutdown().await;
+}
+
+// -----------------------------------------------------------------------------
+// 14. Mixed MRPK0001/MRPK0002 + MRDEL001/MRDEL002 compaction & full reindex
+// -----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_v1_v2_pack_and_deletes_compact_and_full_reindex() {
+    use crate::config::{DEFAULT_TOMBSTONE_MAX_AGE, DurabilityMode};
+    use crate::storage::fd_cache::FdCache;
+    use crate::storage::local_repo::{LocalRepo, LocalRepoConfig};
+    use crate::storage::pack_format::{
+        DeletesLogHeader, DeletesLogVersion, NeedleHeader, PackFileHeader, pack_filename,
+        read_deletes_log_header,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let repo_dir = dir.path().join("mixed-v1-v2-repo");
+    let packs_dir = repo_dir.join("packs");
+    std::fs::create_dir_all(&packs_dir).unwrap();
+    std::fs::create_dir_all(repo_dir.join("tmp")).unwrap();
+
+    // Seed unsealed legacy MRPK0001 pack 1 with v1_keep (seq 1) and v1_del (seq 2).
+    let v1_keep = vec![0x1Au8; 3000];
+    let v1_keep_sha = sha256_bytes(&v1_keep);
+    let v1_keep_id = ObjectId::with_digest(ObjectKind::Data, v1_keep_sha).unwrap();
+    let v1_del = vec![0x1Bu8; 100];
+    let v1_del_sha = sha256_bytes(&v1_del);
+    let v1_del_id = ObjectId::with_digest(ObjectKind::Data, v1_del_sha).unwrap();
+    {
+        let mut pf = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(packs_dir.join(pack_filename(1)))
+            .unwrap();
+        pf.write_all(&PackFileHeader::new_v1(1).encode()).unwrap();
+        let nh1 = NeedleHeader::new(ObjectKind::Data, 1, v1_keep.len() as u64, v1_keep_sha).unwrap();
+        pf.write_all(&nh1.encode_v1().unwrap()).unwrap();
+        pf.write_all(&v1_keep).unwrap();
+        let nh2 = NeedleHeader::new(ObjectKind::Data, 2, v1_del.len() as u64, v1_del_sha).unwrap();
+        pf.write_all(&nh2.encode_v1().unwrap()).unwrap();
+        pf.write_all(&v1_del).unwrap();
+        pf.sync_data().unwrap();
+    }
+
+    // Seed legacy MRDEL001 deletes.log header.
+    {
+        let mut df = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(repo_dir.join("deletes.log"))
+            .unwrap();
+        df.write_all(&DeletesLogHeader::new_v1(1).encode_v1()).unwrap();
+        df.sync_data().unwrap();
+    }
+
+    let cfg = LocalRepoConfig {
+        pack_target_size: 4096,
+        durability: DurabilityMode::GroupCommit,
+        group_commit_window: Duration::ZERO,
+        write_lanes: 1,
+        stage_mem_limit: 64 * 1024,
+        max_upload_size: 64 * 1024 * 1024,
+        punch_hole: false,
+        punch_hole_min_bytes: 1024 * 1024,
+        tombstone_max_age: DEFAULT_TOMBSTONE_MAX_AGE,
+        tombstone_max_entries: 2,
+    };
+    let fd_cache = Arc::new(FdCache::new(32));
+    let repo = LocalRepo::open(&repo_dir, cfg, fd_cache).unwrap();
+
+    // Legacy MRPK0001 blobs read cleanly.
+    assert_eq!(
+        repo.read_blob_range(&v1_keep_id, 0, v1_keep.len() as u64)
+            .await
+            .unwrap()
+            .as_ref(),
+        v1_keep.as_slice()
+    );
+    assert_eq!(
+        repo.read_blob_range(&v1_del_id, 0, v1_del.len() as u64)
+            .await
+            .unwrap()
+            .as_ref(),
+        v1_del.as_slice()
+    );
+
+    // Append new MRPK0002 blobs across separate packs (write_lanes = 1, 3000B each).
+    let peer_x = [0xAAu8; 16];
+    let peer_y = [0xBBu8; 16];
+    let v2_peer = vec![0x2Au8; 3000];
+    let v2_peer_id = ObjectId::with_digest(ObjectKind::Data, sha256_bytes(&v2_peer)).unwrap();
+    let v2_del_old = vec![0x2Bu8; 3000];
+    let v2_del_old_id =
+        ObjectId::with_digest(ObjectKind::Data, sha256_bytes(&v2_del_old)).unwrap();
+    let v2_del_new = vec![0x2Cu8; 3000];
+    let v2_del_new_id =
+        ObjectId::with_digest(ObjectKind::Data, sha256_bytes(&v2_del_new)).unwrap();
+    let v2_local_keep = vec![0x2Du8; 3000];
+    let v2_local_keep_id =
+        ObjectId::with_digest(ObjectKind::Data, sha256_bytes(&v2_local_keep)).unwrap();
+
+    repo.put_replicated_blob_bytes(v2_peer_id, &v2_peer, WriteSource::Peer(peer_x))
+        .await
+        .unwrap();
+    repo.put_blob_bytes(v2_del_old_id, &v2_del_old).await.unwrap();
+    repo.put_replicated_blob_bytes(v2_del_new_id, &v2_del_new, WriteSource::Peer(peer_y))
+        .await
+        .unwrap();
+    repo.put_blob_bytes(v2_local_keep_id, &v2_local_keep)
+        .await
+        .unwrap();
+
+    // Deleting v1_del upgrades MRDEL001 -> MRDEL002; deleting v2_del_old & v2_del_new unlinks
+    // their empty sealed packs leaving logical vol_id = 0 tombstones.
+    assert_eq!(
+        repo.delete_blob(&v1_del_id).await.unwrap(),
+        v1_del.len() as u64
+    );
+    let del_v1_seq = repo
+        .list_seq_since_for_peer(None, 0, 100)
+        .unwrap()
+        .2
+        .into_iter()
+        .find(|e| e.op == SeqEntryOp::Delete && e.sha256 == v1_del_id.id)
+        .expect("v1_del Delete entry must exist")
+        .seq;
+    assert!(del_v1_seq > 0);
+    let mut f_hdr = std::fs::File::open(repo_dir.join("deletes.log")).unwrap();
+    assert_eq!(
+        read_deletes_log_header(&mut f_hdr).unwrap().version,
+        DeletesLogVersion::V2
+    );
+    drop(f_hdr);
+
+    assert_eq!(
+        repo.delete_blob(&v2_del_old_id).await.unwrap(),
+        v2_del_old.len() as u64
+    );
+    assert_eq!(
+        repo.delete_blob_with_source(&v2_del_new_id, WriteSource::Peer(peer_y))
+            .await
+            .unwrap(),
+        v2_del_new.len() as u64
+    );
+
+    // Compact pack 1 (preserves v1_keep seq + drops v1_del needle), then compact deletes.log
+    // to convert v1_del into a logical tombstone and trim 3 -> tombstone_max_entries (2).
+    repo.compact(
+        CompactOptions {
+            target_vol_id: None,
+            dead_ratio_threshold: 0.0,
+            min_reclaimable_bytes: 0,
+            seal_active_if_dirty: true,
+        },
+        CancellationToken::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    let _ = repo.compact_deletes_log(1).await.unwrap();
+
+    let min_ret_before = repo.min_retained_delete_seq();
+    assert_eq!(min_ret_before, del_v1_seq);
+    let max_local_before = repo.max_local_seq().unwrap();
+    let (_, _, entries_before, _) = repo.list_seq_since_for_peer(None, 0, 100).unwrap();
+    assert!(
+        entries_before
+            .iter()
+            .any(|e| e.op == SeqEntryOp::Put && e.sha256 == v1_keep_id.id && e.seq == 1)
+    );
+    assert!(
+        entries_before.iter().any(|e| {
+            e.op == SeqEntryOp::Put
+                && e.sha256 == v2_peer_id.id
+                && e.source == WriteSource::Peer(peer_x)
+        })
+    );
+    assert!(entries_before.iter().any(|e| {
+        e.op == SeqEntryOp::Delete
+            && e.sha256 == v2_del_old_id.id
+            && e.source == WriteSource::Local
+    }));
+    assert!(entries_before.iter().any(|e| {
+        e.op == SeqEntryOp::Delete
+            && e.sha256 == v2_del_new_id.id
+            && e.source == WriteSource::Peer(peer_y)
+    }));
+    assert!(
+        !entries_before
+            .iter()
+            .any(|e| e.op == SeqEntryOp::Delete && e.sha256 == v1_del_id.id)
+    );
+
+    // Full reindex reconstructs both Put and Delete entries with exact seqs, origins,
+    // max_local_seq, and min_retained_delete_seq.
+    let _ = repo.reindex().await.unwrap();
+    assert_eq!(repo.max_local_seq().unwrap(), max_local_before);
+    assert_eq!(repo.min_retained_delete_seq(), min_ret_before);
+    let (_, min_ret_after, entries_after, _) = repo.list_seq_since_for_peer(None, 0, 100).unwrap();
+    assert_eq!(min_ret_after, min_ret_before);
+    assert_eq!(entries_after, entries_before);
+
+    for (id, expected) in [
+        (&v1_keep_id, &v1_keep),
+        (&v2_peer_id, &v2_peer),
+        (&v2_local_keep_id, &v2_local_keep),
+    ] {
+        assert_eq!(
+            repo.read_blob_range(id, 0, expected.len() as u64)
+                .await
+                .unwrap()
+                .as_ref(),
+            expected.as_slice()
+        );
+    }
+
+    repo.close().await.unwrap();
+}
+
+// -----------------------------------------------------------------------------
+// 15. peer_node_id-keyed state survives peer rename & ML-DSA cert rotation
+// -----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peer_node_id_keyed_state_survives_rename_and_cert_rotation() {
+    use crate::storage::peer_state::RepoSyncState;
+
+    let cfg = two_node_cfg_toml(None);
+    let c_home = make_cert("home");
+    let c_colo = make_cert("colo");
+    let (udp_home, addr_home) = bind_udp();
+    let p_home = format!(
+        "node_name = \"home\"\n\n{}",
+        peer_block("colo", &c_colo.sha_hex, None, "bidirectional", "")
+    );
+    let p_colo = format!(
+        "node_name = \"colo\"\n\n{}",
+        peer_block("home", &c_home.sha_hex, Some(&addr_home), "bidirectional", "")
+    );
+
+    let home = ClusterNode::start(
+        "home",
+        &p_home,
+        Some(&cfg),
+        None,
+        Some(udp_home),
+        c_home.dir.path().to_path_buf(),
+        None,
+    )
+    .await;
+    let colo = ClusterNode::start(
+        "colo",
+        &p_colo,
+        Some(&cfg),
+        None,
+        None,
+        c_colo.dir.path().to_path_buf(),
+        None,
+    )
+    .await;
+    home.transport
+        .wait_connected("colo", Duration::from_secs(5))
+        .await
+        .unwrap();
+    colo.transport
+        .wait_connected("home", Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    let colo_id = colo.node_id();
+    let rk = ObjectRepo {
+        group: "friends".into(),
+        repo: "rrename".into(),
+    };
+    colo.repl.sync_create_repo(&rk).await.unwrap();
+    let (d1, _) = colo
+        .put_local_blob(&rk, ObjectKind::Data, b"before-rename")
+        .await;
+    wait_until(Duration::from_secs(5), || async {
+        home.has_blob(&rk, &d1).await
+            && home
+                .peer_state
+                .get_cursor_for_peer(colo_id, "friends", "rrename")
+                .unwrap()
+                .is_some_and(|c| c.peer_pulled_seq > 0 && c.state == RepoSyncState::Synced)
+    })
+    .await;
+
+    // Push a config edit so home records a non-zero peer_config_sync entry for colo_id.
+    let bob_hash = bcrypt::hash("bob-pw", 4).unwrap();
+    let cfg_res = home
+        .config_store
+        .update_auth_config(0, |doc| {
+            doc.users.push(crate::auth::UserConfig {
+                name: "bob".to_string(),
+                password_hash: bob_hash.clone(),
+                can_delete: false,
+                can_delete_repo: false,
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(cfg_res.peer_pushed, "{:?}", cfg_res.peer_push_error);
+    wait_until(Duration::from_secs(5), || async {
+        colo.auth
+            .verify_request("friends", "bob", "bob-pw", RequiredPerm::ReadWrite)
+            .await
+            .is_ok()
+    })
+    .await;
+
+    assert_eq!(
+        home.peer_state.peer_node_id_by_name("colo").unwrap(),
+        Some(colo_id)
+    );
+    let cursor_before = home
+        .peer_state
+        .get_cursor_for_peer(colo_id, "friends", "rrename")
+        .unwrap()
+        .unwrap();
+    assert!(cursor_before.peer_pulled_seq > 0);
+    let sync_before = home
+        .peer_state
+        .get_peer_config_sync(colo_id)
+        .unwrap()
+        .unwrap();
+    assert_ne!(sync_before.config_synced_sha256, [0u8; 32]);
+
+    // Stop colo, rotate its ML-DSA cert, and rename "colo" -> "colo-renamed" on home.
+    let (disk_colo, _) = colo.stop_preserve_disk().await;
+    wait_until(Duration::from_secs(3), || async {
+        !home.transport.is_connected("colo")
+    })
+    .await;
+
+    let c_colo_new = make_cert("colo-renamed");
+    assert_ne!(c_colo_new.sha_hex, c_colo.sha_hex);
+    let p_home_new_toml = format!(
+        "node_name = \"home\"\n\n{}",
+        peer_block(
+            "colo-renamed",
+            &c_colo_new.sha_hex,
+            None,
+            "bidirectional",
+            ""
+        )
+    );
+    let p_home_new = PeersConfig::from_toml_str(&p_home_new_toml).unwrap();
+    let cfg_renamed_toml = std::fs::read_to_string(&home.cfg_path)
+        .unwrap()
+        .replace("\"colo\"", "\"colo-renamed\"");
+    let doc_renamed = AuthConfigFile::parse(&cfg_renamed_toml).unwrap();
+    let compiled_home_new = CompiledAuth::from_file_doc_with_local_node(
+        &doc_renamed,
+        &home.root_dir.path().join("data"),
+        1024 * 1024,
+        AuthCompileDefaults::default(),
+        Some("home"),
+        Some(&p_home_new),
+    )
+    .unwrap();
+    home.auth.reload(compiled_home_new);
+    let diff = home.transport.reload_peers(&p_home_new).await.unwrap();
+    assert_eq!(diff.removed, vec!["colo".to_string()]);
+    assert_eq!(diff.added, vec!["colo-renamed".to_string()]);
+    home.repl.on_peers_reloaded();
+
+    // Restart colo with the rotated cert on the same disk (same node_id).
+    let colo2 = ClusterNode::start(
+        "colo",
+        &p_colo,
+        None,
+        None,
+        None,
+        c_colo_new.dir.path().to_path_buf(),
+        Some(disk_colo),
+    )
+    .await;
+    assert_eq!(colo2.node_id(), colo_id);
+    home.transport
+        .wait_connected("colo-renamed", Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    // Identity, repo_cursors, and peer_config_sync survive intact under colo_id.
+    assert_eq!(home.transport.peer_node_id("colo-renamed"), Some(colo_id));
+    assert_eq!(home.peer_state.peer_node_id_by_name("colo").unwrap(), None);
+    assert_eq!(
+        home.peer_state.peer_node_id_by_name("colo-renamed").unwrap(),
+        Some(colo_id)
+    );
+    let cursor_after = home
+        .peer_state
+        .get_cursor_for_peer(colo_id, "friends", "rrename")
+        .unwrap()
+        .unwrap();
+    assert_eq!(cursor_after.peer_pulled_seq, cursor_before.peer_pulled_seq);
+    assert_eq!(cursor_after.state, RepoSyncState::Synced);
+    let sync_after = home
+        .peer_state
+        .get_peer_config_sync(colo_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(sync_after, sync_before);
+
+    // Incremental replication continues seamlessly without re-bootstrap.
+    let (d2, _) = colo2
+        .put_local_blob(&rk, ObjectKind::Data, b"after-rename-and-rotate")
+        .await;
+    wait_until(Duration::from_secs(5), || async {
+        home.has_blob(&rk, &d2).await
+            && home
+                .peer_state
+                .get_cursor_for_peer(colo_id, "friends", "rrename")
+                .unwrap()
+                .is_some_and(|c| c.peer_pulled_seq > cursor_before.peer_pulled_seq)
+    })
+    .await;
+
+    let metrics = home.repl.metrics_snapshot();
+    assert!(
+        metrics
+            .repos
+            .iter()
+            .any(|m| m.peer_name == "colo-renamed" && m.peer_node_id == colo_id && m.repo == "rrename")
+    );
+    assert!(!metrics.repos.iter().any(|m| m.peer_name == "colo"));
+
+    colo2.shutdown().await;
     home.shutdown().await;
 }

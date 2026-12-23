@@ -854,6 +854,7 @@ struct PeerUiNode {
     storage: Arc<StorageManager>,
     repl: Arc<PeerReplicationEngine>,
     transport: Arc<PeerTransport>,
+    peers_cfg: crate::peer::PeersConfig,
     shut_tx: watch::Sender<bool>,
     cancel: CancellationToken,
     _dir: tempfile::TempDir,
@@ -871,6 +872,34 @@ impl PeerUiNode {
         cert_dir: std::path::PathBuf,
         peer_sha: [u8; 32],
     ) -> Self {
+        Self::start_with_options(
+            node_name,
+            peer_name,
+            cfg_toml,
+            ui_toml,
+            bind_udp,
+            endpoint,
+            cert_dir,
+            peer_sha,
+            "bidirectional",
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_with_options(
+        node_name: &str,
+        peer_name: &str,
+        cfg_toml: &str,
+        ui_toml: &str,
+        bind_udp: std::net::UdpSocket,
+        endpoint: Option<String>,
+        cert_dir: std::path::PathBuf,
+        peer_sha: [u8; 32],
+        sync_config: &str,
+        bcachefs: Option<Arc<dyn crate::storage::bcachefs::BcachefsBackend>>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
@@ -885,10 +914,10 @@ impl PeerUiNode {
             .map(|ep| format!("endpoint = {ep:?}\n"))
             .unwrap_or_default();
         let peers_toml = format!(
-            "node_name = {node_name:?}\n\n[[peers]]\nname = {peer_name:?}\ncert_sha256 = {peer_sha_hex:?}\nsync_config = \"bidirectional\"\n{ep_line}"
+            "node_name = {node_name:?}\n\n[[peers]]\nname = {peer_name:?}\ncert_sha256 = {peer_sha_hex:?}\nsync_config = {sync_config:?}\n{ep_line}"
         );
         let peers_cfg = crate::peer::PeersConfig::from_toml_str(&peers_toml).unwrap();
-        let peers_handle = Arc::new(arc_swap::ArcSwap::from_pointee(Some(peers_cfg)));
+        let peers_handle = Arc::new(arc_swap::ArcSwap::from_pointee(Some(peers_cfg.clone())));
         let peer_state = Arc::new(PeerStateStore::init_on_base_path(&data_dir).unwrap());
         let validator = ConfigValidator::new(data_dir.clone(), 1024 * 1024, None)
             .with_peers_config(Some(node_name.to_string()), Arc::clone(&peers_handle));
@@ -920,10 +949,21 @@ impl PeerUiNode {
             pack_target_size: 4096,
             group_commit_window: Duration::ZERO,
             min_free_bytes: 0,
+            bcachefs_snapshots: if bcachefs.is_some() {
+                BcachefsSnapshotMode::Enabled
+            } else {
+                BcachefsSnapshotMode::Disabled
+            },
             ..StorageConfig::default()
         };
         let cancel = CancellationToken::new();
-        let storage = Arc::new(StorageManager::open(storage_cfg, cancel.clone()).unwrap());
+        let storage = match bcachefs {
+            Some(backend) => Arc::new(
+                StorageManager::open_with_bcachefs_backend(storage_cfg, cancel.clone(), backend)
+                    .unwrap(),
+            ),
+            None => Arc::new(StorageManager::open(storage_cfg, cancel.clone()).unwrap()),
+        };
         storage.sync_groups(&auth.snapshot(), false).await.unwrap();
 
         bind_udp.set_nonblocking(true).unwrap();
@@ -1063,6 +1103,7 @@ impl PeerUiNode {
             storage,
             repl,
             transport,
+            peers_cfg,
             shut_tx,
             cancel,
             _dir: dir,
@@ -1111,9 +1152,13 @@ async fn ui_peer_single_node_tab_and_sse() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let j: serde_json::Value = serde_json::from_slice(&json_b).unwrap();
-    assert_eq!(j["replication_enabled"], false);
-    assert_eq!(j["connection_state"], "disabled");
-    assert_eq!(j["role"], "standalone");
+    assert_eq!(j["peer_enabled"], false);
+    assert_eq!(j["config_read_only"], false);
+    assert!(j["peers_config_redacted"].is_null());
+    assert_eq!(j["peers"].as_array().unwrap().len(), 0);
+    assert_eq!(j["groups"].as_array().unwrap().len(), 0);
+    assert_eq!(j["repos"].as_array().unwrap().len(), 0);
+    assert!(j["process_resources"].is_object());
 
     // Disabled peer actions fail cleanly with 400 on ?format=json
     let (st, _, _) = send(
@@ -1235,10 +1280,31 @@ async fn ui_two_node_peer_actions_in_ui_config_tokens_portal_ui_users_and_quic_p
     .await;
     assert_eq!(st, StatusCode::OK);
     let pv: serde_json::Value = serde_json::from_slice(&pj).unwrap();
-    assert_eq!(pv["replication_enabled"], true);
-    assert_eq!(pv["connection_state"], "connected");
-    assert_eq!(pv["cluster_epoch"], 1);
-    assert!(pv["peer_node_id_hex"].as_str().is_some());
+    assert_eq!(pv["node_name"], "node-a");
+    assert!(pv["node_id"].as_str().is_some_and(|s| s.len() == 32));
+    assert_eq!(pv["peer_enabled"], true);
+    assert_eq!(pv["config_read_only"], false);
+    assert!(pv["peers_config_redacted"].is_object());
+    let peers_arr = pv["peers"].as_array().unwrap();
+    assert_eq!(peers_arr.len(), 1);
+    assert_eq!(peers_arr[0]["name"], "node-b");
+    assert_eq!(peers_arr[0]["state"], "connected");
+    assert_eq!(peers_arr[0]["sync_config"], "bidirectional");
+    assert!(peers_arr[0]["node_id"].as_str().is_some_and(|s| s.len() == 32));
+    assert!(peers_arr[0]["cert_expiry"].is_object());
+    assert!(peers_arr[0]["pipeline_stats"].is_object());
+    let groups_arr = pv["groups"].as_array().unwrap();
+    assert_eq!(groups_arr.len(), 1);
+    assert_eq!(groups_arr[0]["group"], "seedgrp");
+    assert_eq!(groups_arr[0]["local_role"], "active");
+    assert_eq!(groups_arr[0]["group_epoch"], 1);
+    assert_eq!(groups_arr[0]["standalone_mode"], false);
+    assert_eq!(groups_arr[0]["needs_rebootstrap"], false);
+    assert_eq!(groups_arr[0]["assignments"][0]["peer_name"], "node-b");
+    assert_eq!(groups_arr[0]["assignments"][0]["connected"], true);
+    assert_eq!(groups_arr[0]["assignments"][0]["fenced"], false);
+    assert!(pv["repos"].is_array());
+    assert!(pv["process_resources"].is_object());
 
     let (st, _, resync_b) = send(
         node_a.ui_addr,
@@ -1717,7 +1783,7 @@ async fn ui_two_node_peer_actions_in_ui_config_tokens_portal_ui_users_and_quic_p
             .method(Method::POST)
             .uri("/peer/break-glass")
             .header("cookie", &cookie_a)
-            .body(Full::new(Bytes::from_static(b"confirm=WRONG")))
+            .body(Full::new(Bytes::from_static(b"group=seedgrp&confirm=WRONG")))
             .unwrap(),
     )
     .await;
@@ -1734,6 +1800,19 @@ async fn ui_two_node_peer_actions_in_ui_config_tokens_portal_ui_users_and_quic_p
             .unwrap(),
     )
     .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _, _) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/peer/break-glass")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::from_static(
+                b"group=seedgrp&confirm=ENABLE+STANDALONE+MODE",
+            )))
+            .unwrap(),
+    )
+    .await;
     assert_eq!(st, StatusCode::SEE_OTHER);
     assert_eq!(node_a.repl.group_epoch_state("seedgrp").group_epoch, 2);
     assert!(node_a.repl.group_epoch_state("seedgrp").standalone_mode);
@@ -1745,7 +1824,9 @@ async fn ui_two_node_peer_actions_in_ui_config_tokens_portal_ui_users_and_quic_p
             .method(Method::POST)
             .uri("/peer/rebootstrap")
             .header("cookie", &cookie_b)
-            .body(Full::new(Bytes::from_static(b"confirm=NOPE")))
+            .body(Full::new(Bytes::from_static(
+                b"group=seedgrp&peer=node-a&confirm=NOPE",
+            )))
             .unwrap(),
     )
     .await;
@@ -1760,7 +1841,7 @@ async fn ui_two_node_peer_actions_in_ui_config_tokens_portal_ui_users_and_quic_p
             .uri("/peer/rebootstrap?format=json")
             .header("cookie", &cookie_b)
             .body(Full::new(Bytes::from_static(
-                b"confirm=REBOOTSTRAP+FROM+PEER&epoch=2",
+                b"group=seedgrp&peer=node-a&confirm=REBOOTSTRAP+FROM+PEER&epoch=2",
             )))
             .unwrap(),
     )
@@ -2000,4 +2081,394 @@ async fn ui_group_bcachefs_snapshots_init_create_restore_409_and_delete() {
     let _ = shut_tx.send(true);
     let _ = h_srv.await;
     storage.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ui_admin_soft_delete_2pc_trash_restore_and_readonly_guards() {
+    let certs_dir = tempfile::tempdir().unwrap();
+    let dir_a = certs_dir.path().join("a");
+    let dir_b = certs_dir.path().join("b");
+    let c_a = generate_self_signed_peer_cert(PeerKeyAlg::MlDsa65, "node-a", 365).unwrap();
+    let c_b = generate_self_signed_peer_cert(PeerKeyAlg::MlDsa65, "node-b", 365).unwrap();
+    write_peer_cert_files(&dir_a, &c_a, true).unwrap();
+    write_peer_cert_files(&dir_b, &c_b, true).unwrap();
+    let sha_a = hex::decode(&c_a.sha256_hex).unwrap().try_into().unwrap();
+    let sha_b = hex::decode(&c_b.sha256_hex).unwrap().try_into().unwrap();
+
+    let sock_a = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sock_b = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr_b = sock_b.local_addr().unwrap();
+
+    let user_pw = bcrypt::hash("restic-pass", 4).unwrap();
+    let init_cfg = format!(
+        "[[users]]\nname = \"restic\"\npassword_hash = \"{user_pw}\"\ncan_delete = true\ncan_delete_repo = true\n\n\
+         [replication_profiles.pair]\nactive = [\"node-a\", \"node-b\"]\n\n\
+         [groups.activegrp]\nreplication_profile = \"pair\"\n\n\
+         [groups.passivegrp]\nactive = [\"node-b\"]\npassive = [\"node-a\"]\n\n\
+         [groups.archivegrp]\nactive = [\"node-b\"]\narchive = [\"node-a\"]\n"
+    );
+    let ui_pw = bcrypt::hash("ui-pass-123", 4).unwrap();
+    let init_ui = format!("[[users]]\nusername = \"op\"\npassword_hash = \"{ui_pw}\"\n");
+    let mock_bcachefs = MockBcachefsBackend::new(true, Some(10 * 1024 * 1024 * 1024));
+
+    let node_b = PeerUiNode::start_with_options(
+        "node-b",
+        "node-a",
+        &init_cfg,
+        &init_ui,
+        sock_b,
+        None,
+        dir_b,
+        sha_a,
+        "pull",
+        None,
+    )
+    .await;
+    let node_a = PeerUiNode::start_with_options(
+        "node-a",
+        "node-b",
+        &init_cfg,
+        &init_ui,
+        sock_a,
+        Some(addr_b.to_string()),
+        dir_a,
+        sha_b,
+        "bidirectional",
+        Some(Arc::clone(&mock_bcachefs) as Arc<dyn crate::storage::bcachefs::BcachefsBackend>),
+    )
+    .await;
+
+    assert!(
+        node_a
+            .transport
+            .wait_connected("node-b", Duration::from_secs(5))
+            .await
+            .is_ok()
+    );
+    assert!(
+        node_b
+            .transport
+            .wait_connected("node-a", Duration::from_secs(5))
+            .await
+            .is_ok()
+    );
+
+    let cookie_a = ui_login(node_a.ui_addr, "op", "ui-pass-123").await.unwrap();
+    let cookie_b = ui_login(node_b.ui_addr, "op", "ui-pass-123").await.unwrap();
+
+    // Verify config_read_only flags in /peer?format=json
+    let (st, _, pj_a) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/peer?format=json")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pv_a: serde_json::Value = serde_json::from_slice(&pj_a).unwrap();
+    assert_eq!(pv_a["config_read_only"], false);
+
+    let (st, _, pj_b) = send(
+        node_b.ui_addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/peer?format=json")
+            .header("cookie", &cookie_b)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pv_b: serde_json::Value = serde_json::from_slice(&pj_b).unwrap();
+    assert_eq!(pv_b["config_read_only"], true);
+
+    // Create activegrp/r1 via HTTP (2PC creates on both nodes) and upload config blob
+    let basic = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("restic:restic-pass")
+    );
+    let (st, _, _) = send(
+        node_a.main_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/backup/activegrp/r1/?create=true")
+            .header("authorization", &basic)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let cfg_payload = b"cfg-test-12";
+    let (st, _, _) = send(
+        node_a.main_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/backup/activegrp/r1/config")
+            .header("authorization", &basic)
+            .header("content-length", cfg_payload.len().to_string())
+            .body(Full::new(Bytes::from_static(cfg_payload)))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let rk_active = ObjectRepo {
+        group: "activegrp".to_string(),
+        repo: "r1".to_string(),
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let synced = match node_b
+            .storage
+            .local()
+            .open_repo(&rk_active, 1024 * 1024)
+            .await
+        {
+            Ok(g) => g.head_blob(&ObjectId::config()).is_ok(),
+            Err(_) => false,
+        };
+        if synced {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for activegrp/r1/config to replicate to node-b"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 1. Offline active peer -> Admin UI soft-delete returns 503 and leaves repo intact locally & remotely
+    let empty_peers_a = crate::peer::PeersConfig::from_toml_str("node_name = \"node-a\"\n").unwrap();
+    node_a.transport.reload_peers(&empty_peers_a).await.unwrap();
+    assert!(!node_a.transport.is_connected("node-b"));
+
+    let (st, _, _) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/groups/activegrp/repos/r1/delete?format=json")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::from_static(b"confirm=r1")))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(node_a.storage.local().repo_exists_on_disk(&rk_active));
+    assert!(node_b.storage.local().repo_exists_on_disk(&rk_active));
+
+    // Reconnect node-b -> Admin UI soft-delete succeeds via 2PC and soft-deletes on BOTH nodes
+    node_a
+        .transport
+        .reload_peers(&node_a.peers_cfg)
+        .await
+        .unwrap();
+    assert!(
+        node_a
+            .transport
+            .wait_connected("node-b", Duration::from_secs(5))
+            .await
+            .is_ok()
+    );
+    assert!(
+        node_b
+            .transport
+            .wait_connected("node-a", Duration::from_secs(5))
+            .await
+            .is_ok()
+    );
+
+    let (st, _, del_b) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/groups/activegrp/repos/r1/delete?format=json")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::from_static(b"confirm=r1")))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "online 2PC soft-delete failed: {}",
+        String::from_utf8_lossy(&del_b)
+    );
+    assert!(!node_a.storage.local().repo_exists_on_disk(&rk_active));
+    assert!(!node_b.storage.local().repo_exists_on_disk(&rk_active));
+
+    // 2. Admin UI trash restore on node-a clears soft-delete tombstone, calls notify_local_write,
+    //    and re-replicates activegrp/r1 back to node-b.
+    let (st, _, trash_j) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/trash?format=json")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let trash_arr: serde_json::Value = serde_json::from_slice(&trash_j).unwrap();
+    let trash_name = trash_arr
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["group"] == "activegrp" && e["repo"] == "r1")
+        .expect("activegrp/r1 trash entry present")["trash_name"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st, _, res_b) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/trash/activegrp/{trash_name}/restore?format=json"))
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "trash restore failed: {}",
+        String::from_utf8_lossy(&res_b)
+    );
+    assert!(node_a.storage.local().repo_exists_on_disk(&rk_active));
+    assert!(
+        node_a
+            .peer_state
+            .get_soft_deleted_repo("activegrp", "r1")
+            .unwrap()
+            .is_none()
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let re_synced = match node_b
+            .storage
+            .local()
+            .open_repo(&rk_active, 1024 * 1024)
+            .await
+        {
+            Ok(g) => g.head_blob(&ObjectId::config()).is_ok(),
+            Err(_) => false,
+        };
+        if re_synced {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for restored activegrp/r1/config to re-replicate to node-b"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 3. Passive & Archive groups reject repo soft-delete, trash restore, and snapshot restore with 403
+    for ro_group in ["passivegrp", "archivegrp"] {
+        let (st, _, _) = send(
+            node_a.ui_addr,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/groups/{ro_group}/repos/pr1/delete?format=json"))
+                .header("cookie", &cookie_a)
+                .body(Full::new(Bytes::from_static(b"confirm=pr1")))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "soft-delete on {ro_group}");
+
+        let (st, _, _) = send(
+            node_a.ui_addr,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/trash/{ro_group}/.trash-pr1-123/restore?format=json"))
+                .header("cookie", &cookie_a)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "trash restore on {ro_group}");
+
+        let (st, _, _) = send(
+            node_a.ui_addr,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/groups/{ro_group}/snapshots/restore?format=json"))
+                .header("cookie", &cookie_a)
+                .body(Full::new(Bytes::from_static(
+                    b"snapshot=s1&source_repo=pr1&target_repo=pr2",
+                )))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "snapshot restore on {ro_group}");
+
+        let (st, _, html_b) = send(
+            node_a.ui_addr,
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/groups/{ro_group}"))
+                .header("cookie", &cookie_a)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "GET /groups/{ro_group}");
+        let html = String::from_utf8(html_b.to_vec()).unwrap();
+        assert!(html.contains("read-only replica"));
+    }
+
+    // 4. Config-follower node (sync_config = "pull" only) rejects config mutations with 403
+    for (uri, body) in [
+        ("/groups/create?format=json", "name=newgrp&backend=local"),
+        ("/groups/activegrp/settings?format=json", "quota=1GiB"),
+        (
+            "/groups/activegrp/users/add?format=json",
+            "username=u2&password=pw2",
+        ),
+        ("/tools/ui-users/add?format=json", "username=op2&password=pw2"),
+        (
+            "/peer/conflicts/clear?format=json",
+            "target=config&confirm=CLEAR+CONFLICT",
+        ),
+    ] {
+        let (st, _, _) = send(
+            node_b.ui_addr,
+            Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header("cookie", &cookie_b)
+                .body(Full::new(Bytes::from_static(body.as_bytes())))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "follower mutation {uri}");
+    }
+
+    for page in ["/groups", "/tools", "/peer"] {
+        let (st, _, html_b) = send(
+            node_b.ui_addr,
+            Request::builder()
+                .method(Method::GET)
+                .uri(page)
+                .header("cookie", &cookie_b)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "GET {page} on follower");
+        let html = String::from_utf8(html_b.to_vec()).unwrap();
+        assert!(html.contains("read-only"), "{page} missing read-only banner");
+        assert!(html.contains("disabled"), "{page} missing disabled controls");
+    }
+
+    node_a.shutdown().await;
+    node_b.shutdown().await;
 }

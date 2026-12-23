@@ -3,7 +3,10 @@
 <div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
   <div>
     <h1 id="main-content" class="h3 mb-0" tabindex="-1">Trash</h1>
-    <div class="small text-body-secondary">Retention policy: {{ retention_human }}</div>
+    <div class="small text-body-secondary">
+      Retention policy: {{ retention_human }}
+      {% if config_read_only %}<span class="badge text-bg-info ms-1">config read-only (pull follower)</span>{% endif %}
+    </div>
   </div>
   <a class="btn btn-sm btn-outline-secondary" href="{{ layout.p("/trash?format=json") }}">JSON</a>
 </div>
@@ -26,17 +29,19 @@
       <tbody>
         {% for t in entries %}
         <tr>
-          <td>{{ t.group }}</td>
+          <td>{{ t.group }}{% if t.group_read_only %} <span class="badge text-bg-warning">read-only replica</span>{% endif %}</td>
           <td><strong>{{ t.repo }}</strong></td>
           <td><code>{{ t.trash_name }}</code></td>
           <td>{{ t.disk_human }}</td>
           <td><code>{{ t.deleted_at_rfc3339 }}</code></td>
           <td><code>{{ t.expires_at_rfc3339 }}</code></td>
           <td>
+            <fieldset{% if t.group_read_only %} disabled{% endif %}>
             <form method="post" action="{{ t.restore_url }}" class="d-flex gap-1">
               <input name="target_name" class="form-control form-control-sm" placeholder="{{ t.repo }}" style="max-width: 140px;"/>
               <button type="submit" class="btn btn-outline-success btn-sm">Restore</button>
             </form>
+            </fieldset>
           </td>
           <td>
             <form method="post" action="{{ t.purge_url }}" class="d-flex gap-1">

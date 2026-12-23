@@ -8,20 +8,23 @@
       This account signed in via <strong>{{ auth_mode }}</strong> and does not have a local portal password.
     </div>
     {% else %}
+    {% if config_read_only %}
+    <div class="alert alert-info py-2 small">Configuration is read-only on this follower node; password changes are managed on the upstream server.</div>
+    {% endif %}
     <form method="post" action="{{ action_url }}">
       <div class="mb-3">
         <label class="form-label" for="pw-cur">Current Password</label>
-        <input id="pw-cur" name="current_password" type="password" class="form-control" autocomplete="current-password" required/>
+        <input id="pw-cur" name="current_password" type="password" class="form-control" autocomplete="current-password" required{% if config_read_only %} disabled{% endif %}/>
       </div>
       <div class="mb-3">
         <label class="form-label" for="pw-new">New Password (min 8 chars)</label>
-        <input id="pw-new" name="new_password" type="password" class="form-control" minlength="8" autocomplete="new-password" required/>
+        <input id="pw-new" name="new_password" type="password" class="form-control" minlength="8" autocomplete="new-password" required{% if config_read_only %} disabled{% endif %}/>
       </div>
       <div class="mb-3">
         <label class="form-label" for="pw-confirm">Confirm New Password</label>
-        <input id="pw-confirm" name="confirm_password" type="password" class="form-control" minlength="8" autocomplete="new-password" required/>
+        <input id="pw-confirm" name="confirm_password" type="password" class="form-control" minlength="8" autocomplete="new-password" required{% if config_read_only %} disabled{% endif %}/>
       </div>
-      <button type="submit" class="btn btn-primary">Update Password</button>
+      <button type="submit" class="btn btn-primary"{% if config_read_only %} disabled{% endif %}>Update Password</button>
     </form>
     {% endif %}
   </div>

@@ -2119,3 +2119,831 @@ async fn self_service_dashboard_sse_credentials_trash_snapshots_and_password_cha
 fn portal_static_time_epoch_sanity() {
     assert!(unix_now_secs() > UNIX_EPOCH.elapsed().unwrap().as_secs() - 60);
 }
+
+struct PeerPortalHarness {
+    root_dir: Option<tempfile::TempDir>,
+    cert_dir: std::path::PathBuf,
+    portal_addr: SocketAddr,
+    _auth: Arc<AuthStore>,
+    config_store: Arc<ConfigStore>,
+    _reloader: Arc<Reloader>,
+    storage: Arc<StorageManager>,
+    peer_state: Arc<crate::storage::peer_state::PeerStateStore>,
+    repl: Arc<crate::peer::PeerReplicationEngine>,
+    transport: Arc<crate::peer::PeerTransport>,
+    shut_tx: watch::Sender<bool>,
+}
+
+fn make_portal_test_peer_cert(cn: &str) -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let cert = crate::peer::generate_self_signed_peer_cert(
+        crate::peer::PeerKeyAlg::MlDsa65,
+        cn,
+        365,
+    )
+    .unwrap();
+    crate::peer::write_peer_cert_files(dir.path(), &cert, true).unwrap();
+    (dir, cert.sha256_hex)
+}
+
+fn bind_portal_test_udp() -> (std::net::UdpSocket, String) {
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp.set_nonblocking(true).unwrap();
+    let addr = udp.local_addr().unwrap().to_string();
+    (udp, addr)
+}
+
+impl PeerPortalHarness {
+    #[allow(clippy::too_many_arguments)]
+    async fn start(
+        node_name: &str,
+        peers_toml: &str,
+        cfg_toml: Option<&str>,
+        portal_cfg: PortalConfig,
+        udp_sock: Option<std::net::UdpSocket>,
+        cert_dir: std::path::PathBuf,
+        existing_root: Option<tempfile::TempDir>,
+        with_snapshots: bool,
+        spawn_repl_bg: bool,
+        pre_seed_cursor: Option<([u8; 16], &str, &str, crate::storage::peer_state::PeerRepoCursor)>,
+    ) -> Self {
+        let root_dir = existing_root.unwrap_or_else(|| tempfile::tempdir().unwrap());
+        let base_path = root_dir.path().join("data");
+        std::fs::create_dir_all(&base_path).unwrap();
+        let cfg_path = root_dir.path().join("config.toml");
+        let ui_users_path = root_dir.path().join("ui-users.toml");
+        if let Some(t) = cfg_toml {
+            std::fs::write(&cfg_path, t).unwrap();
+        }
+        if !ui_users_path.exists() {
+            let ui_hash = bcrypt::hash("admin-ui-pass", 4).unwrap();
+            std::fs::write(
+                &ui_users_path,
+                format!("[[users]]\nusername = \"adminop\"\npassword_hash = \"{ui_hash}\"\n"),
+            )
+            .unwrap();
+        }
+
+        let peer_state = if base_path
+            .join(crate::storage::peer_state::PEER_STATE_FILENAME)
+            .is_file()
+        {
+            Arc::new(crate::storage::peer_state::PeerStateStore::open_existing(&base_path).unwrap())
+        } else {
+            Arc::new(
+                crate::storage::peer_state::PeerStateStore::init_on_base_path(&base_path).unwrap(),
+            )
+        };
+        if let Some((peer_id, grp, repo, cur)) = pre_seed_cursor {
+            peer_state
+                .set_cursor_for_peer(peer_id, grp, repo, &cur)
+                .unwrap();
+        }
+
+        let peers_cfg = crate::peer::PeersConfig::from_toml_str(peers_toml).unwrap();
+        assert_eq!(peers_cfg.node_name, node_name);
+        let peers_handle = Arc::new(arc_swap::ArcSwap::from_pointee(Some(peers_cfg.clone())));
+
+        let validator = ConfigValidator::new(base_path.clone(), 1024 * 1024, None)
+            .with_peers_config(Some(node_name.to_string()), Arc::clone(&peers_handle));
+        let config_store = ConfigStore::local_with_peer(
+            cfg_path.clone(),
+            ui_users_path.clone(),
+            Arc::clone(&peer_state),
+            validator,
+        );
+        let cfg_snap = config_store
+            .load(crate::config_store::ConfigTarget::Config)
+            .await
+            .unwrap();
+        config_store
+            .sync_startup_peer_meta(crate::config_store::ConfigTarget::Config, Some(&cfg_snap))
+            .unwrap();
+
+        let doc = AuthConfigFile::parse(&cfg_snap.raw_toml).unwrap();
+        let compiled = CompiledAuth::from_file_doc_with_local_node(
+            &doc,
+            &base_path,
+            1024 * 1024,
+            crate::auth::AuthCompileDefaults::default(),
+            Some(node_name),
+            Some(&peers_cfg),
+        )
+        .unwrap();
+        let auth = Arc::new(AuthStore::new(compiled, Duration::from_secs(60)));
+
+        let storage = if with_snapshots {
+            let mock = MockBcachefsBackend::new(true, Some(20 * 1024 * 1024 * 1024));
+            Arc::new(
+                StorageManager::open_with_bcachefs_backend(
+                    StorageConfig {
+                        base_path: base_path.clone(),
+                        pack_target_size: 4096,
+                        group_commit_window: Duration::ZERO,
+                        min_free_bytes: 0,
+                        bcachefs_snapshots: BcachefsSnapshotMode::Enabled,
+                        ..StorageConfig::default()
+                    },
+                    CancellationToken::new(),
+                    Arc::clone(&mock) as Arc<dyn crate::storage::bcachefs::BcachefsBackend>,
+                )
+                .unwrap(),
+            )
+        } else {
+            Arc::new(
+                StorageManager::open(
+                    StorageConfig {
+                        base_path: base_path.clone(),
+                        pack_target_size: 4096,
+                        group_commit_window: Duration::ZERO,
+                        min_free_bytes: 0,
+                        ..StorageConfig::default()
+                    },
+                    CancellationToken::new(),
+                )
+                .unwrap(),
+            )
+        };
+        storage.sync_groups(&auth.snapshot(), false).await.unwrap();
+
+        let reloader = Arc::new(Reloader::with_config_store(
+            Arc::clone(&auth),
+            Arc::clone(&storage),
+            Arc::clone(&config_store),
+            None,
+        ));
+        config_store.attach_reloader(&reloader);
+
+        let peer_cfg = crate::config::PeerConfig {
+            enabled: true,
+            peers_file: None,
+            listen_quic: Vec::new(),
+            tls_cert_file: Some(cert_dir.join("peer.crt")),
+            tls_key_file: Some(cert_dir.join("peer.key")),
+            concurrency: 4,
+            max_bandwidth_bytes_per_sec: 0,
+            sync_timeout: Duration::from_secs(5),
+            reconcile_interval: Duration::ZERO,
+            two_pc_lease: Duration::from_secs(10),
+            ..crate::config::PeerConfig::default()
+        };
+
+        let repl = crate::peer::PeerReplicationEngine::new(
+            peer_cfg.clone(),
+            Arc::clone(&peers_handle),
+            Arc::clone(&peer_state),
+            Arc::clone(&storage),
+            Arc::clone(&auth),
+        );
+        repl.attach_config_sync(Arc::clone(&config_store), Arc::clone(&reloader));
+        config_store.attach_peer_replicator(&repl);
+
+        let udp_vec = match udp_sock {
+            Some(u) => {
+                u.set_nonblocking(true).unwrap();
+                vec![u]
+            }
+            None => Vec::new(),
+        };
+        let free_storage = Arc::clone(&storage);
+        let free_fn = Arc::new(move || free_storage.cached_free_bytes());
+        let repl_weak = Arc::downgrade(&repl);
+        let group_hellos_fn = Arc::new(move |peer_name: &str| {
+            repl_weak
+                .upgrade()
+                .map(|r| r.build_group_hellos_for_peer(peer_name))
+                .unwrap_or_default()
+        });
+        let cancel = CancellationToken::new();
+        let transport = crate::peer::PeerTransport::start(
+            peer_cfg,
+            peers_handle,
+            Arc::clone(&peer_state),
+            udp_vec,
+            free_fn,
+            group_hellos_fn,
+            Arc::clone(&repl) as Arc<dyn crate::peer::PeerRpcHandler>,
+            cancel.child_token(),
+        )
+        .await
+        .unwrap();
+        repl.attach_transport(&transport);
+        if spawn_repl_bg {
+            repl.spawn_background_tasks().await;
+        }
+
+        let shared_secret = b"peer-portal-secret-32-bytes-key!".to_vec();
+        let portal_handler = Arc::new(
+            PortalHandler::new(Some(&shared_secret), portal_cfg.session_ttl).with_sse_timings(
+                SseTimings {
+                    poll_interval: Duration::from_millis(20),
+                    min_interval: Duration::from_millis(5),
+                    keepalive_interval: Duration::from_secs(5),
+                },
+            ),
+        );
+
+        let portal_tl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let portal_addr = portal_tl.local_addr().unwrap();
+        let http_telemetry = Arc::new(HttpTelemetry::default());
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let listeners = vec![ListenerDescription {
+            address: portal_addr.to_string(),
+            kind: ListenerKind::PortalHttp,
+            policy: ListenerPolicy::portal_only(ListenerKind::PortalHttp),
+        }];
+        let state = Arc::new(
+            AppState::new(
+                Arc::clone(&storage),
+                Arc::clone(&auth),
+                Arc::clone(&reloader),
+                Arc::clone(&http_telemetry),
+                Arc::new(UiConfig {
+                    users_file: ui_users_path,
+                    ..UiConfig::default()
+                }),
+                listeners,
+                shut_rx.clone(),
+                None,
+            )
+            .with_peer_replicator(Arc::clone(&repl))
+            .with_portal_config(Arc::new(portal_cfg))
+            .with_portal_router(Arc::clone(&portal_handler) as Arc<dyn UiRouter>),
+        );
+        spawn_plain_tcp_listener_with_policy(
+            portal_tl,
+            Arc::clone(&state),
+            shut_rx,
+            ListenerPolicy::portal_only(ListenerKind::PortalHttp),
+        );
+
+        Self {
+            root_dir: Some(root_dir),
+            cert_dir,
+            portal_addr,
+            _auth: auth,
+            config_store,
+            _reloader: reloader,
+            storage,
+            peer_state,
+            repl,
+            transport,
+            shut_tx,
+        }
+    }
+
+    async fn stop_preserve_disk(mut self) -> (tempfile::TempDir, std::path::PathBuf) {
+        let _ = self.shut_tx.send(true);
+        self.repl.cancel();
+        self.transport.shutdown().await;
+        self.repl.shutdown().await;
+        self.storage.shutdown().await;
+        let root_dir = self.root_dir.take().unwrap();
+        (root_dir, self.cert_dir)
+    }
+
+    async fn shutdown(self) {
+        let _ = self.stop_preserve_disk().await;
+    }
+}
+
+async fn login_portal_cookie(addr: SocketAddr, user: &str, pass: &str) -> String {
+    let body = format!("username={user}&password={pass}");
+    let (st, hdr, _) = send(
+        addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/portal/login")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Full::new(Bytes::from(body)))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    extract_cookie_pair(&hdr, PORTAL_SESSION_COOKIE_NAME).unwrap()
+}
+
+fn assert_no_peer_leaks(text: &str, forbidden_literals: &[&str]) {
+    for lit in forbidden_literals {
+        assert!(
+            !lit.is_empty() && !text.contains(lit),
+            "portal response leaked peer detail {lit:?}: {text}"
+        );
+    }
+    let lower = text.to_ascii_lowercase();
+    assert!(
+        !lower.contains("epoch"),
+        "portal response leaked epoch terminology: {text}"
+    );
+    assert!(
+        !lower.contains("fingerprint"),
+        "portal response leaked certificate fingerprint terminology: {text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn not_hosted_groups_hidden_and_return_404() {
+    let (c_home, _) = make_portal_test_peer_cert("home");
+    let (_, colo_sha) = make_portal_test_peer_cert("colo-secret");
+    let p_home = format!(
+        "node_name = \"home\"\n\n[[peers]]\nname = \"colo-secret\"\ncert_sha256 = \"{colo_sha}\"\nsync_config = \"bidirectional\"\n"
+    );
+    let portal_pw = bcrypt::hash("portal-pass-123", 4).unwrap();
+    let cfg_toml = format!(
+        "[[portal_users]]\nusername = \"aliceportal\"\npassword_hash = \"{portal_pw}\"\n\
+         groups = [\"hosted_a\", \"hosted_b\", \"remote_only\"]\n\n\
+         [groups.hosted_a]\nbackend = \"local\"\nactive = [\"home\"]\n\n\
+         [groups.hosted_b]\nbackend = \"local\"\nactive = [\"home\"]\n\n\
+         [groups.remote_only]\nbackend = \"local\"\nactive = [\"colo-secret\"]\n"
+    );
+
+    let h = PeerPortalHarness::start(
+        "home",
+        &p_home,
+        Some(&cfg_toml),
+        PortalConfig {
+            public_url: Some("https://backup.example.org".to_string()),
+            ..PortalConfig::default()
+        },
+        None,
+        c_home.path().to_path_buf(),
+        None,
+        false,
+        false,
+        None,
+    )
+    .await;
+
+    let cookie = login_portal_cookie(h.portal_addr, "aliceportal", "portal-pass-123").await;
+
+    let (st, _, home_json_bytes) = send(
+        h.portal_addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/portal/?format=json")
+            .header(COOKIE, &cookie)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let home_json: serde_json::Value = serde_json::from_slice(&home_json_bytes).unwrap();
+    assert_eq!(
+        home_json["groups"],
+        serde_json::json!(["hosted_a", "hosted_b"])
+    );
+
+    let (st, _, home_html_bytes) = send(
+        h.portal_addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/portal/")
+            .header(COOKIE, &cookie)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let home_html = String::from_utf8(home_html_bytes.to_vec()).unwrap();
+    assert!(home_html.contains("hosted_a"));
+    assert!(home_html.contains("hosted_b"));
+    assert!(!home_html.contains("remote_only"));
+
+    let (st, _, grp_html_bytes) = send(
+        h.portal_addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/portal/groups/hosted_a")
+            .header(COOKIE, &cookie)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let grp_html = String::from_utf8(grp_html_bytes.to_vec()).unwrap();
+    assert!(!grp_html.contains("remote_only"));
+
+    for (m, path, body) in [
+        (Method::GET, "/portal/groups/remote_only", ""),
+        (Method::GET, "/portal/groups/remote_only?format=json", ""),
+        (Method::GET, "/portal/groups/remote_only/events", ""),
+        (Method::GET, "/portal/groups/remote_only/credentials", ""),
+        (Method::GET, "/portal/groups/remote_only/trash", ""),
+        (Method::GET, "/portal/groups/remote_only/snapshots", ""),
+        (
+            Method::POST,
+            "/portal/groups/remote_only/repos/r1/delete",
+            "confirm=r1",
+        ),
+    ] {
+        let (st, _, _) = send(
+            h.portal_addr,
+            Request::builder()
+                .method(m.clone())
+                .uri(path)
+                .header(COOKIE, &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Full::new(Bytes::from(body.as_bytes().to_vec())))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "NotHosted {m} {path} must return 404");
+    }
+
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aggregate_health_badges_and_zero_peer_leakage() {
+    let secret_dir = tempfile::tempdir().unwrap();
+    let s3_secret_file = secret_dir.path().join("s3.secret");
+    std::fs::write(&s3_secret_file, "dummy-s3-secret").unwrap();
+
+    let (c_home, home_sha) = make_portal_test_peer_cert("home");
+    let (c_colo, colo_sha) = make_portal_test_peer_cert("colo-secret");
+    let (_c_nas, nas_sha) = make_portal_test_peer_cert("nas-secret");
+    let (udp_colo, addr_colo) = bind_portal_test_udp();
+    let nas_dummy_addr = "127.0.0.1:1".to_string();
+
+    let p_home = format!(
+        "node_name = \"home\"\n\n\
+         [[peers]]\nname = \"colo-secret\"\ncert_sha256 = \"{colo_sha}\"\nendpoint = \"{addr_colo}\"\nsync_config = \"bidirectional\"\n\n\
+         [[peers]]\nname = \"nas-secret\"\ncert_sha256 = \"{nas_sha}\"\nendpoint = \"{nas_dummy_addr}\"\nsync_config = \"bidirectional\"\n"
+    );
+    let p_colo = format!(
+        "node_name = \"colo-secret\"\n\n\
+         [[peers]]\nname = \"home\"\ncert_sha256 = \"{home_sha}\"\nsync_config = \"bidirectional\"\n"
+    );
+
+    let portal_pw = bcrypt::hash("portal-pass-123", 4).unwrap();
+    let cfg_toml = format!(
+        "[[portal_users]]\nusername = \"aliceportal\"\npassword_hash = \"{portal_pw}\"\n\
+         groups = [\"s3grp\", \"localgrp\", \"passivegrp\", \"archivegrp\", \"pairgrp\", \"triogrp\"]\n\n\
+         [groups.s3grp]\nbackend = \"s3\"\nactive = [\"home\"]\n\
+         s3_endpoint = \"http://127.0.0.1:9000\"\ns3_bucket = \"bkt\"\n\
+         s3_access_key = \"ak\"\ns3_secret_key_file = \"{}\"\n\n\
+         [groups.localgrp]\nbackend = \"local\"\nactive = [\"home\"]\n\n\
+         [groups.passivegrp]\nbackend = \"local\"\nactive = [\"colo-secret\"]\npassive = [\"home\"]\n\n\
+         [groups.archivegrp]\nbackend = \"local\"\nactive = [\"colo-secret\"]\narchive = [\"home\"]\n\n\
+         [groups.pairgrp]\nbackend = \"local\"\nactive = [\"home\", \"colo-secret\"]\n\n\
+         [groups.triogrp]\nbackend = \"local\"\nactive = [\"home\", \"colo-secret\", \"nas-secret\"]\n",
+        s3_secret_file.display()
+    );
+    let portal_cfg = PortalConfig {
+        public_url: Some("https://backup.example.org".to_string()),
+        ..PortalConfig::default()
+    };
+
+    let forbidden = [
+        "colo-secret",
+        "nas-secret",
+        colo_sha.as_str(),
+        nas_sha.as_str(),
+        addr_colo.as_str(),
+        nas_dummy_addr.as_str(),
+        "127.0.0.1",
+    ];
+
+    let fetch_badge = |addr: SocketAddr, cookie: &str, group: &str| {
+        let cookie = cookie.to_string();
+        let group = group.to_string();
+        async move {
+            let (st, _, json_bytes) = send(
+                addr,
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/portal/groups/{group}?format=json"))
+                    .header(COOKIE, &cookie)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "group={group}");
+            let json_txt = String::from_utf8(json_bytes.to_vec()).unwrap();
+            assert_no_peer_leaks(&json_txt, &forbidden);
+            let v: serde_json::Value = serde_json::from_str(&json_txt).unwrap();
+
+            let (st_h, _, html_bytes) = send(
+                addr,
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/portal/groups/{group}"))
+                    .header(COOKIE, &cookie)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st_h, StatusCode::OK, "html group={group}");
+            let html = String::from_utf8(html_bytes.to_vec()).unwrap();
+            assert_no_peer_leaks(&html, &forbidden);
+            let badge = v["replication_badge"].as_str().unwrap().to_string();
+            assert!(html.contains(&badge), "html missing badge {badge:?}");
+            badge
+        }
+    };
+
+    // 1. All peers offline.
+    let home = PeerPortalHarness::start(
+        "home",
+        &p_home,
+        Some(&cfg_toml),
+        portal_cfg.clone(),
+        None,
+        c_home.path().to_path_buf(),
+        None,
+        false,
+        true,
+        None,
+    )
+    .await;
+    let cookie = login_portal_cookie(home.portal_addr, "aliceportal", "portal-pass-123").await;
+    assert_eq!(fetch_badge(home.portal_addr, &cookie, "s3grp").await, "S3");
+    assert_eq!(
+        fetch_badge(home.portal_addr, &cookie, "localgrp").await,
+        "Local only"
+    );
+    assert_eq!(
+        fetch_badge(home.portal_addr, &cookie, "passivegrp").await,
+        "Read-only replica"
+    );
+    assert_eq!(
+        fetch_badge(home.portal_addr, &cookie, "archivegrp").await,
+        "Read-only replica"
+    );
+    assert_eq!(
+        fetch_badge(home.portal_addr, &cookie, "pairgrp").await,
+        "Single-copy (1/2)"
+    );
+    assert_eq!(
+        fetch_badge(home.portal_addr, &cookie, "triogrp").await,
+        "Single-copy (1/3)"
+    );
+
+    // 2. Home overview HTML also hides all peer details.
+    let (st_home, _, home_html_bytes) = send(
+        home.portal_addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/portal/")
+            .header(COOKIE, &cookie)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_home, StatusCode::OK);
+    let home_html = String::from_utf8(home_html_bytes.to_vec()).unwrap();
+    assert_no_peer_leaks(&home_html, &forbidden);
+    assert!(home_html.contains("Single-copy (1/2)"));
+
+    // 3. Connect colo-secret (nas-secret still offline): Synced (2/2) and Degraded (2/3).
+    let colo = PeerPortalHarness::start(
+        "colo-secret",
+        &p_colo,
+        Some(&cfg_toml),
+        portal_cfg.clone(),
+        Some(udp_colo),
+        c_colo.path().to_path_buf(),
+        None,
+        false,
+        true,
+        None,
+    )
+    .await;
+    home.transport
+        .wait_connected("colo-secret", Duration::from_secs(5))
+        .await
+        .unwrap();
+    let colo_id = colo.peer_state.node_meta().node_id;
+
+    assert_eq!(
+        fetch_badge(home.portal_addr, &cookie, "pairgrp").await,
+        "Synced (2/2)"
+    );
+    assert_eq!(
+        fetch_badge(home.portal_addr, &cookie, "triogrp").await,
+        "Degraded (2/3)"
+    );
+
+    // 4. Fencing nas-secret excludes it from M: triogrp becomes Synced (2/2).
+    home.repl
+        .enable_group_break_glass_fence_peer("triogrp", "nas-secret")
+        .await
+        .unwrap();
+    assert_eq!(
+        fetch_badge(home.portal_addr, &cookie, "triogrp").await,
+        "Synced (2/2)"
+    );
+    home.repl.unfence_group_peer("triogrp", "nas-secret").unwrap();
+
+    // 5. Restart home with CatchingUp cursor (background pull off) -> Syncing (1/2).
+    let (disk_home, cert_home_dir) = home.stop_preserve_disk().await;
+    let catching_up = crate::storage::peer_state::PeerRepoCursor {
+        peer_pulled_seq: 1,
+        peer_acked_seq: 1,
+        last_full_reconcile_unix: 0,
+        last_sync_unix: 0,
+        state: crate::storage::peer_state::RepoSyncState::CatchingUp,
+    };
+    let home2 = PeerPortalHarness::start(
+        "home",
+        &p_home,
+        None,
+        portal_cfg,
+        None,
+        cert_home_dir,
+        Some(disk_home),
+        false,
+        false,
+        Some((colo_id, "pairgrp", "r1", catching_up)),
+    )
+    .await;
+    home2
+        .transport
+        .wait_connected("colo-secret", Duration::from_secs(5))
+        .await
+        .unwrap();
+    let cookie2 = login_portal_cookie(home2.portal_addr, "aliceportal", "portal-pass-123").await;
+    assert_eq!(
+        fetch_badge(home2.portal_addr, &cookie2, "pairgrp").await,
+        "Syncing (1/2)"
+    );
+    assert_eq!(
+        fetch_badge(home2.portal_addr, &cookie2, "triogrp").await,
+        "Degraded (2/3)"
+    );
+
+    home2.shutdown().await;
+    colo.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_only_groups_and_config_follower_return_403_and_disable_controls() {
+    let (c_home, _) = make_portal_test_peer_cert("home");
+    let (_, colo_sha) = make_portal_test_peer_cert("colo");
+    // Single `pull`-only peer makes config_store.is_read_only() == true.
+    let p_home = format!(
+        "node_name = \"home\"\n\n[[peers]]\nname = \"colo\"\ncert_sha256 = \"{colo_sha}\"\nsync_config = \"pull\"\n"
+    );
+    let portal_pw = bcrypt::hash("portal-pass-123", 4).unwrap();
+    let backup_pw = bcrypt::hash("backup-pass-123", 4).unwrap();
+    let (_, tok_hash) = generate_capability_token();
+    let cfg_toml = format!(
+        "[[portal_users]]\nusername = \"aliceportal\"\npassword_hash = \"{portal_pw}\"\n\
+         groups = [\"passive_grp\", \"archive_grp\", \"active_grp\"]\n\n\
+         [groups.passive_grp]\nbackend = \"local\"\nactive = [\"colo\"]\npassive = [\"home\"]\n\n\
+         [groups.archive_grp]\nbackend = \"local\"\nactive = [\"colo\"]\narchive = [\"home\"]\n\n\
+         [groups.active_grp]\nbackend = \"local\"\nactive = [\"home\"]\n\
+         [[groups.active_grp.tokens]]\nid = \"t1\"\ntoken_hash = \"{tok_hash}\"\n\
+         [[groups.active_grp.users]]\nname = \"u1\"\npassword_hash = \"{backup_pw}\"\n"
+    );
+
+    let h = PeerPortalHarness::start(
+        "home",
+        &p_home,
+        Some(&cfg_toml),
+        PortalConfig {
+            public_url: Some("https://backup.example.org".to_string()),
+            ..PortalConfig::default()
+        },
+        None,
+        c_home.path().to_path_buf(),
+        None,
+        true,
+        false,
+        None,
+    )
+    .await;
+    assert!(h.config_store.is_read_only());
+
+    for g in ["passive_grp", "archive_grp"] {
+        let r1 = ObjectRepo {
+            group: g.to_string(),
+            repo: "r1".to_string(),
+        };
+        let r2 = ObjectRepo {
+            group: g.to_string(),
+            repo: "r2".to_string(),
+        };
+        h.storage.local().create_repo(&r1, 4096).await.unwrap();
+        h.storage.local().create_repo(&r2, 4096).await.unwrap();
+        h.storage.local().delete_repo(&r2).await.unwrap();
+        h.storage
+            .snapshots()
+            .init_group_subvolume(g, h.storage.local())
+            .await
+            .unwrap();
+        h.storage
+            .snapshots()
+            .take_snapshot(g, Some(h.storage.local()))
+            .await
+            .unwrap();
+    }
+
+    let cookie = login_portal_cookie(h.portal_addr, "aliceportal", "portal-pass-123").await;
+
+    // Rendered HTML pages display read-only notices and disable mutating controls.
+    for g in ["passive_grp", "archive_grp"] {
+        for (suffix, must_contain) in [
+            ("", "read-only replica"),
+            ("/trash", "read-only replica"),
+            ("/snapshots", "read-only replica"),
+        ] {
+            let (st, _, bytes) = send(
+                h.portal_addr,
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/portal/groups/{g}{suffix}"))
+                    .header(COOKIE, &cookie)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{g}{suffix}");
+            let html = String::from_utf8(bytes.to_vec()).unwrap();
+            assert!(
+                html.to_ascii_lowercase().contains(must_contain),
+                "{g}{suffix} missing read-only notice"
+            );
+            assert!(html.contains("disabled"), "{g}{suffix} must disable controls");
+        }
+    }
+
+    for path in [
+        "/portal/groups/active_grp/credentials",
+        "/portal/account/password",
+    ] {
+        let (st, _, bytes) = send(
+            h.portal_addr,
+            Request::builder()
+                .method(Method::GET)
+                .uri(path)
+                .header(COOKIE, &cookie)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{path}");
+        let html = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(
+            html.to_ascii_lowercase().contains("read-only"),
+            "{path} missing read-only notice"
+        );
+        assert!(html.contains("disabled"), "{path} must disable controls");
+    }
+
+    // All mutating POSTs on passive/archive groups and pull-only follower return 403.
+    for (path, body) in [
+        ("/portal/groups/passive_grp/repos/r1/delete", "confirm=r1"),
+        (
+            "/portal/groups/passive_grp/trash/.trash-r2-1/restore",
+            "target_name=r2",
+        ),
+        (
+            "/portal/groups/passive_grp/snapshots/20261210T000000Z/restore",
+            "source_repo=r1&target_repo=r1-copy",
+        ),
+        ("/portal/groups/archive_grp/repos/r1/delete", "confirm=r1"),
+        (
+            "/portal/groups/archive_grp/trash/.trash-r2-1/restore",
+            "target_name=r2",
+        ),
+        (
+            "/portal/groups/archive_grp/snapshots/20261210T000000Z/restore",
+            "source_repo=r1&target_repo=r1-copy",
+        ),
+        ("/portal/groups/active_grp/tokens/create", "id=tnew"),
+        ("/portal/groups/active_grp/tokens/t1/revoke", ""),
+        (
+            "/portal/groups/active_grp/users/create",
+            "username=u2&password=pw2",
+        ),
+        (
+            "/portal/groups/active_grp/users/update",
+            "username=u1&password=pw2",
+        ),
+        (
+            "/portal/groups/active_grp/users/passwd",
+            "username=u1&password=pw2",
+        ),
+        ("/portal/groups/active_grp/users/delete", "username=u1"),
+        (
+            "/portal/account/password",
+            "current_password=portal-pass-123&new_password=newpass123&confirm_password=newpass123",
+        ),
+    ] {
+        let (st, _, _) = send(
+            h.portal_addr,
+            Request::builder()
+                .method(Method::POST)
+                .uri(path)
+                .header(COOKIE, &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Full::new(Bytes::from(body)))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "POST {path} must return 403");
+    }
+
+    h.shutdown().await;
+}

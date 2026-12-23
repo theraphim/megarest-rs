@@ -90,8 +90,17 @@
 </div>
 
 <div class="card mt-4" id="create-group">
-  <div class="card-header fw-semibold">Create Backup Group</div>
+  <div class="card-header fw-semibold d-flex justify-content-between align-items-center">
+    <span>Create Backup Group</span>
+    {% if config_read_only %}<span class="badge text-bg-info">read-only (pull follower)</span>{% endif %}
+  </div>
   <div class="card-body">
+    {% if config_read_only %}
+    <div class="alert alert-info small mb-3" role="alert">
+      Configuration is read-only on this follower node (<code>sync_config = "pull"</code> only). Group creation must be performed on the upstream node.
+    </div>
+    {% endif %}
+    <fieldset{% if config_read_only %} disabled{% endif %}>
     <form method="post" action="{{ layout.p("/groups/create") }}" class="row g-2 align-items-end">
       <div class="col-md-3">
         <label class="form-label small" for="cg-name">Group Name</label>
@@ -157,6 +166,7 @@
         <button type="submit" class="btn btn-sm btn-primary">Create Group</button>
       </div>
     </form>
+    </fieldset>
   </div>
 </div>
 {% endblock %}

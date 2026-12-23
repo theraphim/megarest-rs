@@ -1011,7 +1011,7 @@ fn peer_cli_keygen_init_and_prometheus_metrics() {
         in_commit_us: 20_000,
     };
     telemetry::refresh_peer_pipeline_metrics(&crate::peer::PeerPipelineStageSnapshot {
-        aggregate: pipe_stats.clone(),
+        aggregate: pipe_stats,
         by_peer: std::collections::BTreeMap::from([(peer_name.to_string(), pipe_stats)]),
     });
     telemetry::record_peer_replicated(peer_name, "in", 4, 2048);
@@ -2066,8 +2066,8 @@ async fn peer_cli_status_break_glass_rebootstrap_and_live_admin_url() {
     .await
     .unwrap();
     let live_v: serde_json::Value = serde_json::from_str(&live_s).unwrap();
-    assert_eq!(live_v["replication_enabled"], false);
-    assert_eq!(live_v["connection_state"], "disabled");
+    assert_eq!(live_v["peer_enabled"], false);
+    assert_eq!(live_v["peers"], serde_json::json!([]));
 
     let _ = shut_tx.send(true);
     let _ = srv_h.await;

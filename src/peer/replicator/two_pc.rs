@@ -294,6 +294,21 @@ impl PeerReplicationEngine {
         .map(|_| ())
     }
 
+    /// Retries `delete_repo` briefly on transient `Conflict` (e.g. concurrent `ListRepos`
+    /// holding `active_refs` open right after reconnect) while holding the repo pull lock.
+    async fn delete_repo_retrying_conflict(&self, rk: &ObjectRepo) -> Result<(), StorageError> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match self.storage.local().delete_repo(rk).await {
+                Ok(_) => return Ok(()),
+                Err(StorageError::Conflict(_)) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     pub async fn sync_soft_delete_repo(&self, rk: &ObjectRepo) -> Result<(), SyncOpError> {
         let _pack_target_size = self
             .local_pack_size(&rk.group, &rk.repo)
@@ -641,6 +656,9 @@ impl PeerReplicationEngine {
 
             let mut freed_bytes = 0u64;
             let mut local_not_found = false;
+            // Hold the repo pull lock across local delete and CommitMutation fan-out so
+            // stale background pulls cannot probe a not-yet-deleted peer and recreate rk.
+            let mut _soft_delete_pull_guard: Option<tokio::sync::OwnedMutexGuard<()>> = None;
             match &wire_mutation {
                 WireTxMutation::DeleteBlob { .. } => {
                     let obj_id = check_delete_blob.expect("delete blob id present");
@@ -684,9 +702,9 @@ impl PeerReplicationEngine {
                 }
                 WireTxMutation::SoftDeleteRepo => {
                     let pull_lock = self.repo_pull_lock(rk);
-                    let _pull_g = pull_lock.lock().await;
-                    match self.storage.local().delete_repo(rk).await {
-                        Ok(_) => {
+                    _soft_delete_pull_guard = Some(pull_lock.lock_owned().await);
+                    match self.delete_repo_retrying_conflict(rk).await {
+                        Ok(()) => {
                             let _ = self.peer_state.put_soft_deleted_repo(&SoftDeletedRepo {
                                 group: rk.group.clone(),
                                 repo: rk.repo.clone(),
@@ -721,15 +739,37 @@ impl PeerReplicationEngine {
                         repo: repo_c,
                         commit_unix,
                     };
-                    if let Err(err) =
-                        tokio::time::timeout(Duration::from_secs(5), rpc_commit_mutation(&pt_c, &peer_name, &req)).await
+                    match tokio::time::timeout(
+                        Duration::from_secs(5),
+                        rpc_commit_mutation(&pt_c, &peer_name, &req),
+                    )
+                    .await
                     {
-                        tracing::warn!(
-                            peer = %peer_name,
-                            tx = %hex::encode(tx_id),
-                            error = %err,
-                            "CommitMutation timed out; participant will resolve via QueryTx on reconnect"
-                        );
+                        Ok(Ok(resp)) if !resp.ok => {
+                            tracing::warn!(
+                                peer = %peer_name,
+                                tx = %hex::encode(tx_id),
+                                error = ?resp.error,
+                                "CommitMutation rejected by participant; recovery will reconcile"
+                            );
+                        }
+                        Ok(Ok(_)) => {}
+                        Ok(Err(err)) => {
+                            tracing::warn!(
+                                peer = %peer_name,
+                                tx = %hex::encode(tx_id),
+                                error = %err,
+                                "CommitMutation failed; participant will resolve via QueryTx on reconnect"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                peer = %peer_name,
+                                tx = %hex::encode(tx_id),
+                                error = %err,
+                                "CommitMutation timed out; participant will resolve via QueryTx on reconnect"
+                            );
+                        }
                     }
                 });
             }
@@ -1345,15 +1385,30 @@ impl PeerReplicationEngine {
     }
 
     pub(crate) fn handle_query_tx(&self, req: QueryTxRequest) -> QueryTxResponse {
-        let decision = match self.peer_state.get_tx(req.tx_id) {
+        // Check active tx_locks BEFORE tx_journal: the coordinator persists Committed before
+        // releasing its tx_lock, so checking in this order prevents on_peer_connected recovery
+        // from aborting a live Phase 1 transaction as Unknown.
+        let in_flight = self.tx_locks.lock().values().any(|l| l.tx_id == req.tx_id);
+        match self.peer_state.get_tx(req.tx_id) {
             Ok(Some(e)) => match e.state {
-                TxState::Committed => WireTxDecision::Committed,
-                TxState::Aborted => WireTxDecision::Aborted,
-                TxState::Prepared => WireTxDecision::Unknown,
+                TxState::Committed => QueryTxResponse {
+                    ok: true,
+                    decision: WireTxDecision::Committed,
+                },
+                TxState::Aborted => QueryTxResponse {
+                    ok: true,
+                    decision: WireTxDecision::Aborted,
+                },
+                TxState::Prepared => QueryTxResponse {
+                    ok: !in_flight,
+                    decision: WireTxDecision::Unknown,
+                },
             },
-            Ok(None) | Err(_) => WireTxDecision::Unknown,
-        };
-        QueryTxResponse { ok: true, decision }
+            Ok(None) | Err(_) => QueryTxResponse {
+                ok: !in_flight,
+                decision: WireTxDecision::Unknown,
+            },
+        }
     }
 
     async fn apply_participant_commit(
@@ -1442,8 +1497,8 @@ impl PeerReplicationEngine {
             TxMutation::SoftDeleteRepo => {
                 let pull_lock = self.repo_pull_lock(&rk);
                 let _pull_g = pull_lock.lock().await;
-                match self.storage.local().delete_repo(&rk).await {
-                    Ok(_) | Err(StorageError::NotFound(_)) => {
+                match self.delete_repo_retrying_conflict(&rk).await {
+                    Ok(()) | Err(StorageError::NotFound(_)) => {
                         let _ = self.peer_state.put_soft_deleted_repo(&SoftDeletedRepo {
                             group: rk.group.clone(),
                             repo: rk.repo.clone(),
@@ -1530,24 +1585,35 @@ impl PeerReplicationEngine {
             )
             .await
             {
-                Ok(Ok(resp)) if resp.ok => match resp.decision {
-                    WireTxDecision::Committed => {
-                        if let Err(err) = self
-                            .apply_participant_commit(&tx, unix_now_secs(), Some(peer_name))
-                            .await
-                        {
-                            tracing::error!(
-                                peer = %peer_name,
-                                tx = %hex::encode(tx.tx_id),
-                                error = %err,
-                                "failed to replay committed 2PC tx during recovery"
-                            );
+                Ok(Ok(resp)) if resp.ok => {
+                    // Re-check journal state before acting in case Commit/Abort resolved tx
+                    // concurrently while QueryTx was in flight.
+                    let still_prepared = matches!(
+                        self.peer_state.get_tx(tx.tx_id),
+                        Ok(Some(ref cur)) if cur.state == TxState::Prepared
+                    );
+                    if !still_prepared {
+                        continue;
+                    }
+                    match resp.decision {
+                        WireTxDecision::Committed => {
+                            if let Err(err) = self
+                                .apply_participant_commit(&tx, unix_now_secs(), Some(peer_name))
+                                .await
+                            {
+                                tracing::error!(
+                                    peer = %peer_name,
+                                    tx = %hex::encode(tx.tx_id),
+                                    error = %err,
+                                    "failed to replay committed 2PC tx during recovery"
+                                );
+                            }
+                        }
+                        WireTxDecision::Aborted | WireTxDecision::Unknown => {
+                            self.apply_participant_abort(&tx).await;
                         }
                     }
-                    WireTxDecision::Aborted | WireTxDecision::Unknown => {
-                        self.apply_participant_abort(&tx).await;
-                    }
-                },
+                }
                 _ => {
                     tracing::debug!(
                         peer = %peer_name,

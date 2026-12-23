@@ -1062,7 +1062,7 @@ pub fn refresh_group_replication_metrics(
                                 .iter()
                                 .find(|gh| gh.group == assign.remote_group)
                         }) {
-                        Some(gh) => !gh.fenced && gh.group_epoch == epoch_state.group_epoch,
+                        Some(gh) => !gh.fenced && gh.group_epoch <= epoch_state.group_epoch,
                         None => true,
                     }
                 });

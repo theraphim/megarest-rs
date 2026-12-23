@@ -28,6 +28,10 @@
   </div>
 </div>
 
+{% if body.group_read_only %}
+<div class="alert alert-info py-2 small">This group is a read-only replica on this node; repository changes are disabled.</div>
+{% endif %}
+
 <div class="card">
   <div class="card-header fw-semibold">Repositories</div>
   <div class="table-responsive">
@@ -58,8 +62,8 @@
           {% if !body.is_s3 %}
           <td class="text-end">
             <form method="post" action="{{ body.delete_action_prefix }}/{{ r.repo }}/delete" class="d-inline-flex gap-1">
-              <input name="confirm" class="form-control form-control-sm" style="width:9rem" placeholder="Type {{ r.repo }}" required/>
-              <button type="submit" class="btn btn-sm btn-outline-danger">Move to Trash</button>
+              <input name="confirm" class="form-control form-control-sm" style="width:9rem" placeholder="Type {{ r.repo }}" required{% if body.group_read_only %} disabled{% endif %}/>
+              <button type="submit" class="btn btn-sm btn-outline-danger"{% if body.group_read_only %} disabled{% endif %}>Move to Trash</button>
             </form>
           </td>
           {% endif %}

@@ -16,7 +16,7 @@ use serde::Serialize;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use crate::auth::{BackendKind, EffectiveBackend};
+use crate::auth::{BackendKind, EffectiveBackend, GroupLocalRole};
 use crate::cache::CacheDetailedStats;
 use crate::config::RedactedConfigSummary;
 use crate::http::handlers::{AppState, MegaBody, UiBoxFuture, UiRouter};
@@ -24,6 +24,7 @@ use crate::http::ranges::format_rfc3339_ns;
 use crate::http::telemetry::{
     HttpTelemetrySnapshot, ListenerDescription, ListenerPolicy, PeerInfo, RequestFilter,
 };
+use crate::peer::SyncOpError;
 use crate::reload::{ReloadState, ReloadTrigger};
 use crate::storage::fd_cache::statvfs;
 use crate::storage::redb_index::Watermark;
@@ -393,6 +394,16 @@ impl UiHandlerRef {
         if path == "/peer/rebootstrap" {
             return self
                 .handle_peer_rebootstrap(state, req, method, is_json, proxy, session)
+                .await;
+        }
+        if path == "/peer/unfence" {
+            return self
+                .handle_peer_unfence(state, req, method, is_json, proxy, session)
+                .await;
+        }
+        if path == "/peer/exit-standalone" {
+            return self
+                .handle_peer_exit_standalone(state, req, method, is_json, proxy, session)
                 .await;
         }
         if path == "/peer/conflicts/clear" {
@@ -911,6 +922,7 @@ impl UiHandlerRef {
         }
         let policies = super::manage::build_groups_policy_view(state, proxy);
         let available_profiles = super::manage::load_available_profiles(state).await;
+        let config_read_only = state.config_store().is_read_only();
         let mut layout = build_layout(proxy, session, "Groups", "groups", None, "", false);
         let mut temp_resp = Response::new(MegaBody::empty());
         layout.flash = FlashStore::pop(req_headers, temp_resp.headers_mut(), proxy);
@@ -922,6 +934,7 @@ impl UiHandlerRef {
                 groups,
                 policies,
                 available_profiles,
+                config_read_only,
             },
         );
         resp.headers_mut().extend(temp_resp.headers().clone());
@@ -1428,10 +1441,20 @@ impl UiHandlerRef {
             )
         });
 
+        let (group_read_only, config_read_only) = (
+            matches!(
+                state.auth.snapshot().groups.get(group).map(|g| g.local_role),
+                Some(GroupLocalRole::Passive | GroupLocalRole::Archive)
+            ),
+            state.config_store().is_read_only(),
+        );
+
         Ok(RepoDetailView {
             group: group.to_string(),
             repo: repo.to_string(),
             is_s3,
+            group_read_only,
+            config_read_only,
             group_url: proxy.prefixed(&format!("/groups/{group}")),
             json_url: proxy.prefixed(&format!("/groups/{group}/repos/{repo}?format=json")),
             compact_url: proxy.prefixed(&format!("/groups/{group}/repos/{repo}/compact")),
@@ -2246,8 +2269,33 @@ impl UiHandlerRef {
         if *method != Method::POST {
             return method_not_allowed("POST");
         }
-        let Some((is_s3, _)) = self.resolve_group_kind(state, group).await else {
-            return error_response(method, StatusCode::NOT_FOUND, is_json, "group not found");
+        let (is_s3, has_repl) = {
+            let auth_snap = state.auth.snapshot();
+            match auth_snap.groups.get(group) {
+                Some(g) => match g.local_role {
+                    GroupLocalRole::NotHosted => {
+                        return error_response(method, StatusCode::NOT_FOUND, is_json, "group not found");
+                    }
+                    GroupLocalRole::Passive | GroupLocalRole::Archive => {
+                        return error_response(
+                            method,
+                            StatusCode::FORBIDDEN,
+                            is_json,
+                            "repository soft-delete is disabled on passive/archive read-only replicas",
+                        );
+                    }
+                    GroupLocalRole::Active => (
+                        matches!(g.backend, EffectiveBackend::S3(_)),
+                        g.has_any_replication(),
+                    ),
+                },
+                None => {
+                    let Some((is_s3, _)) = self.resolve_group_kind(state, group).await else {
+                        return error_response(method, StatusCode::NOT_FOUND, is_json, "group not found");
+                    };
+                    (is_s3, false)
+                }
+            }
         };
         if is_s3 {
             return error_response(
@@ -2278,6 +2326,57 @@ impl UiHandlerRef {
             target = %rk,
             "Admin UI triggered repository soft-delete"
         );
+
+        if has_repl
+            && let Some(ref repl) = state.peer_replicator
+        {
+            match repl.sync_soft_delete_repo(&rk).await {
+                Ok(()) => {
+                    state.storage.invalidate_free_bytes_cache();
+                    self.notify_ui();
+                    if is_json {
+                        return json_response(
+                            method,
+                            StatusCode::OK,
+                            &serde_json::json!({
+                                "ok": true,
+                                "group": group,
+                                "repo": repo,
+                                "trash_name": serde_json::Value::Null,
+                            }),
+                        );
+                    }
+                    let mut resp = redirect_see_other(&proxy.prefixed(&format!("/groups/{group}")));
+                    FlashStore::set(
+                        resp.headers_mut(),
+                        proxy,
+                        "warning",
+                        &format!("Soft-deleted {group}/{repo} to trash."),
+                    );
+                    return resp;
+                }
+                Err(SyncOpError::Offline503(m) | SyncOpError::Timeout503(m)) => {
+                    return error_response(method, StatusCode::SERVICE_UNAVAILABLE, is_json, &m);
+                }
+                Err(SyncOpError::Conflict409(m)) => {
+                    return error_response(method, StatusCode::CONFLICT, is_json, &m);
+                }
+                Err(SyncOpError::Storage(StorageError::NotFound(m))) => {
+                    return error_response(method, StatusCode::NOT_FOUND, is_json, &m);
+                }
+                Err(SyncOpError::Storage(StorageError::Conflict(m))) => {
+                    return error_response(method, StatusCode::CONFLICT, is_json, &m);
+                }
+                Err(SyncOpError::Storage(e)) => {
+                    return error_response(
+                        method,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        is_json,
+                        &e.to_string(),
+                    );
+                }
+            }
+        }
 
         match state.storage.local().delete_repo(&rk).await {
             Ok(entry) => {
@@ -2327,6 +2426,8 @@ impl UiHandlerRef {
         } else {
             format!("{}h ({}d)", ret_secs / 3600, ret_secs / 86_400)
         };
+        let auth_snap = state.auth.snapshot();
+        let config_read_only = state.config_store().is_read_only();
         let entries: Vec<TrashEntryView> = entries_raw
             .into_iter()
             .map(|t| {
@@ -2336,6 +2437,10 @@ impl UiHandlerRef {
                     t.deleted_at_unix_ns
                         .saturating_add(i64::try_from(retention.as_nanos()).unwrap_or(i64::MAX))
                 };
+                let group_read_only = matches!(
+                    auth_snap.groups.get(&t.group).map(|g| g.local_role),
+                    Some(GroupLocalRole::Passive | GroupLocalRole::Archive)
+                );
                 TrashEntryView {
                     restore_url: proxy.prefixed(&format!("/trash/{}/{}/restore", t.group, t.trash_name)),
                     purge_url: proxy.prefixed(&format!("/trash/{}/{}/purge", t.group, t.trash_name)),
@@ -2352,6 +2457,7 @@ impl UiHandlerRef {
                     deleted_at_unix_ns: t.deleted_at_unix_ns,
                     expires_at_unix_ns: expires_ns,
                     disk_bytes: t.disk_bytes,
+                    group_read_only,
                 }
             })
             .collect();
@@ -2368,6 +2474,7 @@ impl UiHandlerRef {
             TrashTemplate {
                 layout,
                 retention_human,
+                config_read_only,
                 entries,
             },
         );
@@ -2398,6 +2505,37 @@ impl UiHandlerRef {
 
         match action {
             "restore" => {
+                let (pack_target_size, has_repl) = {
+                    let auth_snap = state.auth.snapshot();
+                    match auth_snap.groups.get(group) {
+                        Some(g) => match g.local_role {
+                            GroupLocalRole::NotHosted => {
+                                return error_response(
+                                    method,
+                                    StatusCode::NOT_FOUND,
+                                    is_json,
+                                    "group not found",
+                                );
+                            }
+                            GroupLocalRole::Passive | GroupLocalRole::Archive => {
+                                return error_response(
+                                    method,
+                                    StatusCode::FORBIDDEN,
+                                    is_json,
+                                    "trash restore is disabled on passive/archive read-only replicas",
+                                );
+                            }
+                            GroupLocalRole::Active => {
+                                let pts = match g.backend {
+                                    EffectiveBackend::Local { pack_target_size } => pack_target_size,
+                                    _ => state.storage.storage_cfg().pack_target_size,
+                                };
+                                (pts, g.has_any_replication())
+                            }
+                        },
+                        None => (state.storage.storage_cfg().pack_target_size, false),
+                    }
+                };
                 let target_name = form_first(&form, "target_name")
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
@@ -2417,6 +2555,27 @@ impl UiHandlerRef {
                     .await
                 {
                     Ok(rk) => {
+                        if has_repl
+                            && let Some(ref repl) = state.peer_replicator
+                        {
+                            let _ = repl
+                                .peer_state()
+                                .remove_soft_deleted_repo(&rk.group, &rk.repo);
+                            let seq = match state.storage.local().open_repo(&rk, pack_target_size).await {
+                                Ok(guard) => {
+                                    let s = guard
+                                        .max_seq()
+                                        .unwrap_or(0)
+                                        .max(guard.max_local_seq().unwrap_or(0));
+                                    drop(guard);
+                                    s
+                                }
+                                Err(_) => 0,
+                            };
+                            if seq > 0 {
+                                repl.notify_local_write(&rk, seq);
+                            }
+                        }
                         self.notify_ui();
                         if is_json {
                             return json_response(method, StatusCode::OK, &serde_json::json!({ "restored": rk.to_string() }));
@@ -2622,6 +2781,7 @@ impl UiHandlerRef {
             let payload = serde_json::json!({
                 "config": state.redacted_config.as_deref(),
                 "config_backend": manage.config_backend,
+                "config_read_only": manage.config_read_only,
                 "reload": reload,
                 "ui_users_count": ui_users_count,
                 "ui_users": ui_users,
@@ -2892,6 +3052,7 @@ struct GroupsTemplate {
     groups: Vec<GroupSummaryView>,
     policies: Vec<super::manage::GroupPolicyRowView>,
     available_profiles: Vec<String>,
+    config_read_only: bool,
 }
 
 #[derive(Serialize)]
@@ -2975,6 +3136,8 @@ struct RepoDetailView {
     group: String,
     repo: String,
     is_s3: bool,
+    group_read_only: bool,
+    config_read_only: bool,
     group_url: String,
     json_url: String,
     compact_url: String,
@@ -3056,6 +3219,7 @@ struct TrashEntryView {
     disk_human: String,
     restore_url: String,
     purge_url: String,
+    group_read_only: bool,
 }
 
 #[derive(Template)]
@@ -3063,6 +3227,7 @@ struct TrashEntryView {
 struct TrashTemplate {
     layout: LayoutData,
     retention_human: String,
+    config_read_only: bool,
     entries: Vec<TrashEntryView>,
 }
 

@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use crate::auth::{
     AuthConfigFile, BackendKind, CapabilityTokenConfig, CompiledGroup, EffectiveBackend,
-    GroupConfig, MAX_PORTAL_INVITE_TTL, PortalInviteConfig, PortalProviderConfig,
+    GroupConfig, GroupLocalRole, MAX_PORTAL_INVITE_TTL, PortalInviteConfig, PortalProviderConfig,
     PortalProviderKind, PortalSecretSource, PortalUserConfig, UserConfig,
     generate_capability_token, generate_portal_invite_secret, normalize_pinned_identity,
     normalize_portal_identity, normalize_portal_username, validate_portal_provider_id,
@@ -184,6 +184,8 @@ pub struct SnapshotRowView {
 pub struct GroupManageView {
     pub configured: bool,
     pub is_hosted: bool,
+    pub config_read_only: bool,
+    pub group_read_only: bool,
     pub backend_label: String,
     pub pack_target_size_raw: String,
     pub local_role: String,
@@ -299,6 +301,7 @@ pub async fn load_available_profiles(state: &AppState) -> Vec<String> {
 #[derive(Debug, Clone)]
 pub struct ToolsManageView {
     pub config_backend: String,
+    pub config_read_only: bool,
     pub global_users: Vec<GroupUserRowView>,
     pub portal_users: Vec<PortalUserRowView>,
     pub portal_invites: Vec<PortalInviteRowView>,
@@ -374,6 +377,11 @@ pub async fn build_group_manage_view(
 
     let configured = compiled_group.is_some();
     let is_hosted = compiled_group.map(|g| g.is_hosted()).unwrap_or(true);
+    let config_read_only = state.config_store().is_read_only();
+    let group_read_only = matches!(
+        compiled_group.map(|g| g.local_role),
+        Some(GroupLocalRole::Passive | GroupLocalRole::Archive)
+    );
     let backend_label = match compiled_group.map(|g| &g.backend) {
         Some(EffectiveBackend::NotHosted { configured }) => not_hosted_backend_label(*configured),
         _ if is_s3 => "s3".to_string(),
@@ -523,6 +531,8 @@ pub async fn build_group_manage_view(
     GroupManageView {
         configured,
         is_hosted,
+        config_read_only,
+        group_read_only,
         backend_label,
         pack_target_size_raw,
         local_role,
@@ -612,6 +622,7 @@ pub fn build_tools_manage_view(state: &AppState) -> ToolsManageView {
 
     ToolsManageView {
         config_backend: state.config_store().backend_kind().as_str().to_string(),
+        config_read_only: state.config_store().is_read_only(),
         global_users,
         portal_users,
         portal_invites,
@@ -1775,6 +1786,30 @@ impl UiHandlerRef {
     ) -> Response<MegaBody> {
         if *method != Method::POST {
             return method_not_allowed("POST");
+        }
+        {
+            let auth_snap = state.auth.snapshot();
+            if let Some(g) = auth_snap.groups.get(group) {
+                match g.local_role {
+                    GroupLocalRole::NotHosted => {
+                        return error_response(
+                            method,
+                            StatusCode::NOT_FOUND,
+                            is_json,
+                            "group not found",
+                        );
+                    }
+                    GroupLocalRole::Passive | GroupLocalRole::Archive => {
+                        return error_response(
+                            method,
+                            StatusCode::FORBIDDEN,
+                            is_json,
+                            "bcachefs snapshot restore is disabled on passive/archive read-only replicas",
+                        );
+                    }
+                    GroupLocalRole::Active => {}
+                }
+            }
         }
         let Some((is_s3, pack_target_size)) = self.resolve_group_kind(state, group).await else {
             return error_response(method, StatusCode::NOT_FOUND, is_json, "group not found");

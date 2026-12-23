@@ -2,150 +2,304 @@
   <div class="col-md-3">
     <div class="card h-100">
       <div class="card-body">
-        <div class="text-body-secondary small">Cluster Role &amp; Epoch</div>
+        <div class="text-body-secondary small">Node &amp; Replication Mode</div>
         <div class="fs-5 fw-semibold">
-          {% if !data.replication_enabled %}
+          {% if !data.peer_enabled %}
           <span class="badge text-bg-secondary">Standalone (Disabled)</span>
-          {% else if data.standalone_mode %}
-          <span class="badge text-bg-warning">Break-Glass Standalone</span>
+          {% else if data.config_read_only %}
+          <span class="badge text-bg-info">Follower (Pull Config)</span>
           {% else %}
-          <span class="badge text-bg-primary">Active-Backup Peer</span>
-          {% endif %}
-        </div>
-        <div class="small text-body-secondary mt-1 tabular-nums">
-          Local Epoch: <strong>{{ data.cluster_epoch }}</strong>
-          {% if let Some(pe) = data.peer_epoch %}
-          | Peer Epoch: <strong>{{ pe }}</strong>
-          {% endif %}
-        </div>
-        <div class="small text-body-secondary">Active Syncs: <span class="tabular-nums">{{ data.active_sync_repos }}</span></div>
-      </div>
-    </div>
-  </div>
-  <div class="col-md-3">
-    <div class="card h-100">
-      <div class="card-body">
-        <div class="text-body-secondary small">QUIC PQC Link</div>
-        <div class="fs-5 fw-semibold">
-          {% if data.connection_state == "connected" %}
-          <span class="badge text-bg-success">Connected</span>
-          {% else if data.connection_state == "needs_rebootstrap" %}
-          <span class="badge text-bg-danger">Needs Rebootstrap</span>
-          {% else if data.connection_state == "disconnected" %}
-          <span class="badge text-bg-warning">Disconnected</span>
-          {% else %}
-          <span class="badge text-bg-secondary">Disabled</span>
+          <span class="badge text-bg-primary">Multi-Peer v2</span>
           {% endif %}
         </div>
         <div class="small text-body-secondary mt-1">
-          Ping: <span class="tabular-nums">{{ data.rtt_human }}</span>
-          {% if data.quic_stats.is_some() %}
-          | Path: <span class="tabular-nums">{{ data.quic_rtt_human }}</span> (min {{ data.quic_min_rtt_human }})
-          {% endif %}
-          {% if data.remote_free_bytes.is_some() %}
-          | Peer Free: <span class="tabular-nums">{{ data.remote_free_human }}</span>
-          {% endif %}
+          Node: <strong>{% if data.node_name.is_empty() %}-{% else %}{{ data.node_name }}{% endif %}</strong>
         </div>
-        {% if data.quic_rates.is_some() %}
-        <div class="small text-body-secondary mt-1 tabular-nums">
-          Live: TX {{ data.quic_tx_mbps_human }} | RX {{ data.quic_rx_mbps_human }}
+        <div class="small text-body-secondary text-truncate" title="{{ data.node_id }}">
+          ID: <code>{{ data.node_id }}</code>
         </div>
-        {% endif %}
-        {% if let Some(qs) = data.quic_stats %}
-        <div class="small text-body-secondary mt-1 tabular-nums">
-          MTU {{ qs.current_mtu }}B | cwnd {{ data.quic_cwnd_human }} | Lost {{ qs.lost_packets }} | Cong {{ qs.congestion_events }}
-        </div>
-        <div class="small text-body-secondary tabular-nums">
-          UDP TX {{ qs.udp_tx_datagrams }} ({{ qs.udp_tx_ios }} IO) | RX {{ qs.udp_rx_datagrams }} dgrams ({{ qs.udp_rx_ios }} pkts)
-        </div>
-        {% endif %}
-        {% if let Some(err) = data.last_error %}
-        <div class="small text-danger mt-1 text-truncate" title="{{ err }}">{{ err }}</div>
-        {% endif %}
       </div>
     </div>
   </div>
   <div class="col-md-3">
     <div class="card h-100">
       <div class="card-body">
-        <div class="text-body-secondary small">Replication Lag</div>
-        <div class="fs-5 fw-semibold tabular-nums">{{ data.total_lag_ops }} ops</div>
+        <div class="text-body-secondary small">Peers &amp; Groups</div>
+        <div class="fs-5 fw-semibold tabular-nums">{{ data.connected_peers_count }} / {{ data.peers.len() }} connected</div>
+        <div class="small text-body-secondary mt-1 tabular-nums">Hosted Local Groups: {{ data.groups.len() }}</div>
+        <div class="small text-body-secondary tabular-nums">Active Syncs: {{ data.active_sync_repos }}</div>
+      </div>
+    </div>
+  </div>
+  <div class="col-md-3">
+    <div class="card h-100">
+      <div class="card-body">
+        <div class="text-body-secondary small">Total Replication Lag</div>
+        <div class="fs-5 fw-semibold tabular-nums">{{ data.total_lag_seqs }} seqs</div>
         <div class="small text-body-secondary mt-1 tabular-nums">Unsynced: {{ data.total_lag_human }}</div>
-        <div class="small text-body-secondary tabular-nums">Tracked Repos: {{ data.repos.len() }}</div>
+        <div class="small text-body-secondary tabular-nums">Tracked (Peer, Repo): {{ data.repos.len() }}</div>
       </div>
     </div>
   </div>
   <div class="col-md-3">
     <div class="card h-100">
       <div class="card-body">
-        <div class="text-body-secondary small">Replicated Config &amp; UI Users</div>
+        <div class="text-body-secondary small">Local Config &amp; Process</div>
         <div class="small mt-1 tabular-nums">
-          <code>config.toml</code> v{{ data.config_epoch }}
-          {% if let Some(pv) = data.peer_config_epoch %}(peer v{{ pv }}){% endif %}
+          <code>config.toml</code> v{{ data.config_version }}
           {% if data.config_conflict %}
           <span class="badge text-bg-danger ms-1">CONFLICT</span>
           {% endif %}
         </div>
-        <div class="small mt-1 tabular-nums">
-          <code>ui-users.toml</code> v{{ data.ui_users_epoch }}
-          {% if let Some(pv) = data.peer_ui_users_epoch %}(peer v{{ pv }}){% endif %}
+        <div class="small tabular-nums">
+          <code>ui-users.toml</code> v{{ data.ui_users_version }}
           {% if data.ui_users_conflict %}
           <span class="badge text-bg-danger ms-1">CONFLICT</span>
           {% endif %}
+        </div>
+        <div class="small text-body-secondary mt-1 tabular-nums">
+          RSS: {{ data.process_rss_human }}
         </div>
       </div>
     </div>
   </div>
 </div>
 
-{% if data.replication_enabled %}
+{% if data.peer_enabled %}
 <div class="card mb-4">
-  <div class="card-header fw-semibold">Transport, Socket &amp; Pipeline Diagnostics</div>
-  <div class="card-body small">
-    <div class="row g-3">
-      <div class="col-lg-4">
-        <div class="fw-semibold mb-1">QUIC Flow Control &amp; Loss</div>
-        {% if let Some(qs) = data.quic_stats %}
-        <div class="tabular-nums"><strong>Rate:</strong> TX {{ data.quic_tx_mbps_human }} | RX {{ data.quic_rx_mbps_human }}</div>
-        <div class="tabular-nums"><strong>Interval:</strong> Loss {{ data.quic_loss_pct_human }} | Cong {{ data.quic_cong_rate_human }} | GSO {{ data.quic_gso_ratio_human }} | ACK {{ data.quic_ack_ratio_human }}</div>
-        <div class="tabular-nums"><strong>Totals:</strong> Sent {{ qs.sent_packets }} pkts | Lost {{ qs.lost_packets }} ({{ data.quic_lost_bytes_human }}) | Blackholes {{ qs.black_holes_detected }}</div>
-        <div class="tabular-nums"><strong>UDP Bytes:</strong> {{ data.quic_udp_bytes_human }}</div>
-        <div class="tabular-nums"><strong>Frames TX/RX:</strong> STREAM {{ qs.tx_stream_frames }}/{{ qs.rx_stream_frames }} | ACK {{ qs.tx_acks }}/{{ qs.rx_acks }}</div>
-        <div class="tabular-nums"><strong>Flow Blocked:</strong> DATA {{ qs.tx_data_blocked }}/{{ qs.rx_data_blocked }} | STREAM {{ qs.tx_stream_data_blocked }}/{{ qs.rx_stream_data_blocked }}</div>
-        <div class="tabular-nums"><strong>Window Updates:</strong> MAX_DATA {{ qs.tx_max_data }}/{{ qs.rx_max_data }} | MAX_STREAM {{ qs.tx_max_stream_data }}/{{ qs.rx_max_stream_data }} | RST {{ qs.tx_reset_stream }}/{{ qs.rx_reset_stream }}</div>
+  <div class="card-header fw-semibold d-flex justify-content-between align-items-center">
+    <span>Configured Peers</span>
+    <span class="small text-body-secondary tabular-nums">{{ data.connected_peers_count }} / {{ data.peers.len() }} online</span>
+  </div>
+  <div class="table-responsive">
+    <table class="table table-sm align-middle mb-0 tabular-nums">
+      <thead>
+        <tr>
+          <th>Peer</th>
+          <th>Endpoint</th>
+          <th>State</th>
+          <th>Sync Config</th>
+          <th class="text-end">RTT</th>
+          <th>QUIC Rates</th>
+          <th>Cert Expiry</th>
+          <th>Config / UI Users</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% if data.peers.is_empty() %}
+        <tr><td colspan="8" class="text-body-secondary text-center py-3">No peers configured.</td></tr>
         {% else %}
-        <div class="text-body-secondary">Waiting for active QUIC connection.</div>
+        {% for p in data.peers %}
+        <tr>
+          <td>
+            <div class="fw-semibold">{{ p.name }}</div>
+            <div class="small text-body-secondary text-truncate" style="max-width: 14rem;" title="{{ p.node_id_display }}"><code>{{ p.node_id_display }}</code></div>
+          </td>
+          <td>
+            <code>{{ p.endpoint_display }}</code>
+            {% if let Some(ra) = p.remote_addr %}
+            <div class="small text-body-secondary">remote <code>{{ ra }}</code></div>
+            {% endif %}
+          </td>
+          <td>
+            {% if p.state == "connected" %}
+            <span class="badge text-bg-success">Connected</span>
+            {% else if p.state == "needs_rebootstrap" %}
+            <span class="badge text-bg-danger">Needs Rebootstrap</span>
+            {% else %}
+            <span class="badge text-bg-warning">Disconnected</span>
+            {% endif %}
+            {% if let Some(err) = p.last_error %}
+            <div class="small text-danger text-truncate" style="max-width: 14rem;" title="{{ err }}">{{ err }}</div>
+            {% endif %}
+          </td>
+          <td><span class="badge text-bg-light text-dark border">{{ p.sync_config }}</span></td>
+          <td class="text-end">{{ p.rtt_human }}</td>
+          <td class="small">
+            {% if p.quic_rates.is_some() %}
+            <div>TX {{ p.quic_tx_mbps_human }} | RX {{ p.quic_rx_mbps_human }}</div>
+            <div class="text-body-secondary">Loss {{ p.quic_loss_pct_human }} | Cong {{ p.quic_cong_rate_human }}</div>
+            {% else %}
+            <span class="text-body-secondary">-</span>
+            {% endif %}
+          </td>
+          <td class="small">
+            {% if let Some(ce) = p.cert_expiry %}
+            <div><code>{{ ce.expires }}</code></div>
+            <div class="text-body-secondary">
+              {{ ce.subject }}
+              {% if ce.days_remaining <= 30 %}
+              <span class="badge text-bg-warning ms-1">{{ ce.days_remaining }}d</span>
+              {% else %}
+              <span class="ms-1">({{ ce.days_remaining }}d)</span>
+              {% endif %}
+            </div>
+            {% else %}
+            <span class="text-body-secondary">-</span>
+            {% endif %}
+          </td>
+          <td class="small">
+            <div>
+              cfg: {% if let Some(cv) = p.config_version %}v{{ cv }}{% else %}-{% endif %}
+              {% if p.config_conflict %}<span class="badge text-bg-danger ms-1">CONFLICT</span>{% endif %}
+            </div>
+            <div>
+              ui: {% if let Some(uv) = p.ui_users_version %}v{{ uv }}{% else %}-{% endif %}
+              {% if p.ui_users_conflict %}<span class="badge text-bg-danger ms-1">CONFLICT</span>{% endif %}
+            </div>
+            <div class="text-body-secondary">push: {{ p.last_push_rfc3339 }}</div>
+          </td>
+        </tr>
+        <tr class="table-light">
+          <td colspan="8" class="py-1 px-3">
+            <details class="small">
+              <summary class="text-body-secondary">QUIC, UDP &amp; Pipeline Telemetry ({{ p.name }})</summary>
+              <div class="row g-3 py-2">
+                <div class="col-lg-4">
+                  <div class="fw-semibold mb-1">QUIC Flow Control &amp; Loss</div>
+                  {% if let Some(qs) = p.quic_stats %}
+                  <div><strong>Path RTT:</strong> {{ p.quic_rtt_human }} (min {{ p.quic_min_rtt_human }}) | <strong>cwnd:</strong> {{ p.quic_cwnd_human }} | <strong>MTU:</strong> {{ qs.current_mtu }}B</div>
+                  <div><strong>Interval:</strong> GSO {{ p.quic_gso_ratio_human }} | ACK {{ p.quic_ack_ratio_human }}</div>
+                  <div><strong>Totals:</strong> Sent {{ qs.sent_packets }} pkts | Lost {{ qs.lost_packets }} ({{ p.quic_lost_bytes_human }}) | Blackholes {{ qs.black_holes_detected }}</div>
+                  <div><strong>UDP Bytes:</strong> {{ p.quic_udp_bytes_human }}</div>
+                  <div><strong>Frames TX/RX:</strong> STREAM {{ qs.tx_stream_frames }}/{{ qs.rx_stream_frames }} | ACK {{ qs.tx_acks }}/{{ qs.rx_acks }}</div>
+                  <div><strong>Flow Blocked:</strong> DATA {{ qs.tx_data_blocked }}/{{ qs.rx_data_blocked }} | STREAM {{ qs.tx_stream_data_blocked }}/{{ qs.rx_stream_data_blocked }}</div>
+                  <div><strong>Window Updates:</strong> MAX_DATA {{ qs.tx_max_data }}/{{ qs.rx_max_data }} | MAX_STREAM {{ qs.tx_max_stream_data }}/{{ qs.rx_max_stream_data }} | RST {{ qs.tx_reset_stream }}/{{ qs.rx_reset_stream }}</div>
+                  {% else %}
+                  <div class="text-body-secondary">No active QUIC connection.</div>
+                  {% endif %}
+                </div>
+                <div class="col-lg-4">
+                  <div class="fw-semibold mb-1">Link &amp; UDP Socket</div>
+                  <div><strong>Connected Since:</strong> {{ p.connected_since_rfc3339 }}</div>
+                  <div><strong>Last Ping:</strong> {{ p.last_ping_rfc3339 }} | <strong>Peer Free:</strong> {{ p.remote_free_human }}</div>
+                  {% if let Some(ss) = p.socket_stats %}
+                  <div><strong>UDP Socket Buf:</strong> {{ p.socket_buf_human }}</div>
+                  <div><strong>Socket Queued:</strong> {{ p.socket_queued_human }}</div>
+                  <div><strong>Kernel Socket Drops:</strong> {{ ss.drops }}</div>
+                  {% else %}
+                  <div class="text-body-secondary">No peer UDP socket probe active.</div>
+                  {% endif %}
+                </div>
+                <div class="col-lg-4">
+                  <div class="fw-semibold mb-1">FetchBlob Pipeline</div>
+                  <div><strong>Sender (Out):</strong> {{ p.pipeline_out_summary }}</div>
+                  <div class="mt-1"><strong>Receiver (In):</strong> {{ p.pipeline_in_summary }}</div>
+                </div>
+              </div>
+            </details>
+          </td>
+        </tr>
+        {% endfor %}
         {% endif %}
-      </div>
-      <div class="col-lg-4">
-        <div class="fw-semibold mb-1">Process &amp; Peer UDP Socket</div>
-        <div class="tabular-nums"><strong>CPU:</strong> {{ data.process_cpu_human }}</div>
-        <div class="tabular-nums"><strong>RSS Memory:</strong> {{ data.process_rss_human }}</div>
-        <div class="tabular-nums"><strong>Ctx Switches:</strong> {{ data.process_stats.voluntary_ctx_switches }} vol / {{ data.process_stats.involuntary_ctx_switches }} invol</div>
-        {% if let Some(ss) = data.socket_stats %}
-        <div class="tabular-nums"><strong>UDP Socket Buf:</strong> {{ data.socket_buf_human }}</div>
-        <div class="tabular-nums"><strong>Socket Queued:</strong> {{ data.socket_queued_human }}</div>
-        <div class="tabular-nums"><strong>Kernel Socket Drops:</strong> {{ ss.drops }}</div>
-        {% else %}
-        <div class="text-body-secondary">No peer UDP socket probe active.</div>
-        {% endif %}
-      </div>
-      <div class="col-lg-4">
-        <div class="fw-semibold mb-1">FetchBlob Pipeline</div>
-        <div class="tabular-nums"><strong>Sender (Out):</strong> {{ data.pipeline_out_summary }}</div>
-        <div class="tabular-nums mt-1"><strong>Receiver (In):</strong> {{ data.pipeline_in_summary }}</div>
-      </div>
-    </div>
+      </tbody>
+    </table>
   </div>
 </div>
-{% endif %}
 
 <div class="card mb-4">
-  <div class="card-header fw-semibold">Node &amp; Peer PQC mTLS Identity</div>
+  <div class="card-header fw-semibold d-flex justify-content-between align-items-center">
+    <span>Group &times; Peer Matrix</span>
+    <span class="small text-body-secondary tabular-nums">{{ data.groups.len() }} hosted local groups</span>
+  </div>
+  <div class="table-responsive">
+    <table class="table table-sm table-striped align-middle mb-0 tabular-nums">
+      <thead>
+        <tr>
+          <th>Group</th>
+          <th>Local Role</th>
+          <th class="text-end">Epoch</th>
+          <th>Status</th>
+          <th>Fenced Peers</th>
+          <th>Peer Assignments</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% if data.groups.is_empty() %}
+        <tr><td colspan="6" class="text-body-secondary text-center py-3">No local hosted groups declared.</td></tr>
+        {% else %}
+        {% for g in data.groups %}
+        <tr>
+          <td><a href="{{ g.detail_url }}"><code>{{ g.group }}</code></a></td>
+          <td>
+            {% if g.local_role == "active" %}
+            <span class="badge text-bg-success">Active</span>
+            {% else if g.local_role == "passive" %}
+            <span class="badge text-bg-info">Passive</span>
+            {% else if g.local_role == "archive" %}
+            <span class="badge text-bg-secondary">Archive</span>
+            {% else %}
+            <span class="badge text-bg-warning">{{ g.local_role }}</span>
+            {% endif %}
+          </td>
+          <td class="text-end">{{ g.group_epoch }}</td>
+          <td>
+            {% if g.needs_rebootstrap %}
+            <span class="badge text-bg-danger">Needs Rebootstrap</span>
+            {% endif %}
+            {% if g.standalone_mode %}
+            <span class="badge text-bg-warning">Standalone</span>
+            <form method="post" action="{{ data.exit_standalone_action }}" class="d-inline ms-1">
+              <input type="hidden" name="group" value="{{ g.group }}">
+              <button type="submit" class="btn btn-sm btn-outline-secondary py-0">Exit Standalone</button>
+            </form>
+            {% endif %}
+            {% if !g.needs_rebootstrap && !g.standalone_mode %}
+            <span class="badge text-bg-success">OK</span>
+            {% endif %}
+          </td>
+          <td>
+            {% if g.fenced_peers.is_empty() %}
+            <span class="text-body-secondary">-</span>
+            {% else %}
+            {% for fp in g.fenced_peers %}
+            <span class="badge text-bg-danger">{{ fp }}</span>
+            <form method="post" action="{{ data.unfence_action }}" class="d-inline me-1">
+              <input type="hidden" name="group" value="{{ g.group }}">
+              <input type="hidden" name="peer" value="{{ fp }}">
+              <button type="submit" class="btn btn-sm btn-outline-warning py-0">Unfence</button>
+            </form>
+            {% endfor %}
+            {% endif %}
+          </td>
+          <td class="small">
+            {% if g.assignments.is_empty() %}
+            <span class="text-body-secondary">local-only</span>
+            {% else %}
+            {% for a in g.assignments %}
+            <div class="d-flex flex-wrap align-items-center gap-1 mb-1">
+              <strong>{{ a.peer_name }}</strong>
+              <span class="badge text-bg-light text-dark border">{{ a.role }}</span>
+              {% if a.remote_group != g.group %}
+              <span class="text-body-secondary">&rarr; <code>{{ a.remote_group }}</code></span>
+              {% endif %}
+              {% if a.ignore_deletes %}
+              <span class="badge text-bg-info">ignore_deletes</span>
+              {% endif %}
+              {% if a.fenced %}
+              <span class="badge text-bg-danger">fenced</span>
+              {% else if a.connected %}
+              <span class="badge text-bg-success">online</span>
+              {% else %}
+              <span class="badge text-bg-warning">offline</span>
+              {% endif %}
+            </div>
+            {% endfor %}
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card mb-4">
+  <div class="card-header fw-semibold">Local PQC mTLS Identity &amp; Process</div>
   <div class="card-body small">
     <div class="row g-2">
       <div class="col-lg-6">
-        <div><strong>Local Node ID:</strong> <code>{{ data.node_id_hex }}</code></div>
         <div><strong>QUIC Listeners:</strong>
           {% if data.local_addrs.is_empty() %}
           <span class="text-body-secondary">-</span>
@@ -155,36 +309,32 @@
         </div>
         <div><strong>Local Cert:</strong> <code>{{ data.local_cert_subject }}</code> (expires <code>{{ data.local_cert_expires }}</code>)</div>
       </div>
-      <div class="col-lg-6">
-        <div><strong>Peer URL:</strong> <code>{% if let Some(u) = data.peer_url %}{{ u }}{% else %}-{% endif %}</code>
-          {% if let Some(ra) = data.remote_addr %}(remote <code>{{ ra }}</code>){% endif %}
-        </div>
-        <div><strong>Peer Node ID:</strong> <code>{% if let Some(id) = data.peer_node_id_hex %}{{ id }}{% else %}-{% endif %}</code></div>
-        <div><strong>Connected Since:</strong> <span class="tabular-nums">{{ data.connected_since_rfc3339 }}</span> | <strong>Last Ping:</strong> <span class="tabular-nums">{{ data.last_ping_rfc3339 }}</span></div>
-        {% if let Some(ps) = data.peer_cert_subject %}
-        <div><strong>Peer Cert:</strong> <code>{{ ps }}</code> (expires <code>{% if let Some(pe) = data.peer_cert_expires %}{{ pe }}{% else %}-{% endif %}</code>)</div>
-        {% endif %}
+      <div class="col-lg-6 tabular-nums">
+        <div><strong>CPU:</strong> {{ data.process_cpu_human }}</div>
+        <div><strong>RSS:</strong> {{ data.process_rss_human }} | <strong>Ctx Switches:</strong> {{ data.process_resources.voluntary_ctx_switches }} vol / {{ data.process_resources.involuntary_ctx_switches }} invol</div>
       </div>
     </div>
   </div>
 </div>
+{% endif %}
 
 <div class="card mb-4">
   <div class="card-header fw-semibold d-flex justify-content-between align-items-center">
-    <span>Per-Repository Replication Cursors &amp; Lag</span>
+    <span>Per-(Peer, Group, Repo) Replication Cursors &amp; Lag</span>
     <span class="small text-body-secondary tabular-nums">{{ data.repos.len() }} tracked</span>
   </div>
   <div class="table-responsive">
     <table class="table table-sm table-striped align-middle mb-0 tabular-nums">
       <thead>
         <tr>
+          <th>Peer</th>
           <th>Repository</th>
           <th>State</th>
           <th class="text-end">Pulled Seq</th>
           <th class="text-end">Acked Seq</th>
           <th class="text-end">Peer Known Seq</th>
-          <th class="text-end">Lag Ops</th>
-          <th class="text-end">Lag Bytes</th>
+          <th class="text-end">Lag Seqs</th>
+          <th class="text-end">Unsynced Bytes</th>
           <th>Last Sync</th>
           <th>Last Reconcile</th>
           <th class="text-end">Action</th>
@@ -192,10 +342,11 @@
       </thead>
       <tbody>
         {% if data.repos.is_empty() %}
-        <tr><td colspan="10" class="text-body-secondary text-center py-3">No replicated repository cursors recorded yet.</td></tr>
+        <tr><td colspan="11" class="text-body-secondary text-center py-3">No replicated repository cursors recorded yet.</td></tr>
         {% else %}
         {% for r in data.repos %}
         <tr>
+          <td><strong>{{ r.peer_name }}</strong></td>
           <td><a href="{{ r.detail_url }}"><code>{{ r.group }}/{{ r.repo }}</code></a></td>
           <td>
             {% if r.state == "synced" %}
@@ -211,12 +362,14 @@
           <td class="text-end">{{ r.peer_pulled_seq }}</td>
           <td class="text-end">{{ r.peer_acked_seq }}</td>
           <td class="text-end">{{ r.peer_known_max_local_seq }}</td>
-          <td class="text-end">{{ r.replication_lag_ops }}</td>
+          <td class="text-end">{{ r.lag_seqs }}</td>
           <td class="text-end">{{ r.replication_lag_human }}</td>
           <td>{{ r.last_sync_rfc3339 }}</td>
           <td>{{ r.last_full_reconcile_rfc3339 }}</td>
           <td class="text-end">
             <form method="post" action="{{ data.resync_action }}" class="d-inline">
+              <input type="hidden" name="peer" value="{{ r.peer_name }}">
+              <input type="hidden" name="group" value="{{ r.group }}">
               <input type="hidden" name="repo" value="{{ r.group }}/{{ r.repo }}">
               <button type="submit" class="btn btn-sm btn-outline-primary">Resync</button>
             </form>

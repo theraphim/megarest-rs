@@ -33,9 +33,18 @@
     <div class="card h-100">
       <div class="card-header fw-semibold d-flex justify-content-between align-items-center">
         <span>Group Configuration</span>
-        <span class="badge text-bg-secondary">{{ manage.backend_label }}</span>
+        <div class="d-flex gap-1">
+          {% if manage.config_read_only %}<span class="badge text-bg-info">config read-only</span>{% endif %}
+          {% if manage.group_read_only %}<span class="badge text-bg-warning">read-only replica</span>{% endif %}
+          <span class="badge text-bg-secondary">{{ manage.backend_label }}</span>
+        </div>
       </div>
       <div class="card-body">
+        {% if manage.config_read_only %}
+        <div class="alert alert-info small mb-2" role="alert">
+          Configuration is read-only on this follower node (<code>sync_config = "pull"</code> only). Edits must be made on the upstream node.
+        </div>
+        {% endif %}
         {% if !manage.configured %}
         <div class="alert alert-warning small">
           This local directory is not currently configured under <code>[groups.{{ group }}]</code> in <code>config.toml</code>.
@@ -58,6 +67,7 @@
           Available profiles: {% for prof in manage.available_profiles %}<code>{{ prof }}</code>{% if !loop.last %}, {% endif %}{% endfor %}
         </div>
         {% endif %}
+        <fieldset{% if manage.config_read_only %} disabled{% endif %}>
         <form method="post" action="{{ layout.p("/groups") }}/{{ group }}/settings" class="row g-2">
           <div class="col-sm-4">
             <label class="form-label small" for="gs-profile">Replication Profile</label>
@@ -111,6 +121,7 @@
             <button type="submit" class="btn btn-sm btn-outline-danger">Remove Group</button>
           </div>
         </form>
+        </fieldset>
         {% endif %}
       </div>
     </div>
@@ -120,6 +131,7 @@
     <div class="card h-100">
       <div class="card-header fw-semibold">Group Users ({{ manage.users.len() }})</div>
       <div class="card-body">
+        <fieldset{% if manage.config_read_only %} disabled{% endif %}>
         <div class="table-responsive mb-3">
           <table class="table table-sm table-striped align-middle mb-0">
             <thead><tr><th>User</th><th>Perms</th><th class="text-end">Remove</th></tr></thead>
@@ -169,6 +181,7 @@
             <button type="submit" class="btn btn-sm btn-outline-primary">Add</button>
           </div>
         </form>
+        </fieldset>
       </div>
     </div>
   </div>
@@ -177,6 +190,7 @@
 <div class="card mt-3" id="capability-tokens">
   <div class="card-header fw-semibold">Capability URL Tokens (<code>/t/&lt;secret&gt;/&lt;repo&gt;/</code>)</div>
   <div class="card-body">
+    <fieldset{% if manage.config_read_only %} disabled{% endif %}>
     <div class="table-responsive mb-3">
       <table class="table table-sm table-striped align-middle mb-0 tabular-nums">
         <thead><tr><th>ID</th><th>Repos</th><th>Perms</th><th>Expires</th><th class="text-end">Revoke</th></tr></thead>
@@ -234,6 +248,7 @@
         <button type="submit" class="btn btn-sm btn-primary">Generate Token</button>
       </div>
     </form>
+    </fieldset>
   </div>
 </div>
 
@@ -299,6 +314,12 @@
         </tbody>
       </table>
     </div>
+    {% if manage.group_read_only %}
+    <div class="alert alert-warning small mb-2" role="alert">
+      This group is a read-only {{ manage.local_role }} replica on this node. Restoring snapshots into this group is disabled.
+    </div>
+    {% endif %}
+    <fieldset{% if manage.group_read_only %} disabled{% endif %}>
     <form method="post" action="{{ layout.p("/groups") }}/{{ group }}/snapshots/restore" class="row g-2 align-items-end">
       <div class="col-md-3">
         <label class="form-label small" for="sr-snap">Restore From Snapshot</label>
@@ -322,6 +343,7 @@
         <button type="submit" class="btn btn-sm btn-warning">Restore Clone</button>
       </div>
     </form>
+    </fieldset>
     {% endif %}
   </div>
 </div>

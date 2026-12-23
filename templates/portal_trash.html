@@ -10,6 +10,9 @@
 {% if is_s3 %}
 <div class="alert alert-info">Soft-delete trash is only used for local-backed storage groups.</div>
 {% else %}
+{% if group_read_only %}
+<div class="alert alert-info py-2 small">This group is a read-only replica on this node; restoring from trash is disabled.</div>
+{% endif %}
 <div class="card">
   <div class="table-responsive">
     <table class="table table-sm table-striped align-middle mb-0 tabular-nums">
@@ -36,8 +39,8 @@
           <td>{{ e.disk_human }}</td>
           <td class="text-end">
             <form method="post" action="{{ e.restore_url }}" class="d-inline-flex gap-1">
-              <input name="target_name" class="form-control form-control-sm" style="width:10rem" placeholder="{{ e.repo }} (or rename)"/>
-              <button type="submit" class="btn btn-sm btn-success">Restore</button>
+              <input name="target_name" class="form-control form-control-sm" style="width:10rem" placeholder="{{ e.repo }} (or rename)"{% if group_read_only %} disabled{% endif %}/>
+              <button type="submit" class="btn btn-sm btn-success"{% if group_read_only %} disabled{% endif %}>Restore</button>
             </form>
           </td>
         </tr>

@@ -1808,10 +1808,8 @@ impl PeerTransport {
             peer_node_id,
             accept_task,
         });
-        slot.conn_gen.store(event_gen, Ordering::Release);
-        slot.conn_connected.store(true, Ordering::Release);
-        drop(guard);
-
+        // Publish peer_node_id and status before flipping conn_connected=true so waiters
+        // waking from wait_connected/is_connected never observe None node_id or empty hellos.
         *slot.peer_node_id.write() = Some(peer_node_id);
         {
             let mut st = slot.status.write();
@@ -1830,6 +1828,9 @@ impl PeerTransport {
             st.connected_since_unix = Some(unix_now_secs());
             st.last_error = None;
         }
+        slot.conn_gen.store(event_gen, Ordering::Release);
+        slot.conn_connected.store(true, Ordering::Release);
+        drop(guard);
         let _ = self.events_tx.send(PeerConnEvent {
             peer_name: slot.peer_name.clone(),
             peer_node_id,

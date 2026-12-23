@@ -83,6 +83,12 @@
             <button type="submit" class="btn btn-outline-warning btn-sm w-100">Reindex Repo</button>
           </div>
         </form>
+        {% if data.group_read_only %}
+        <div class="alert alert-warning small mb-0" role="alert">
+          This group is a read-only passive/archive replica on this node. Repository soft-delete is disabled.
+        </div>
+        {% endif %}
+        <fieldset{% if data.group_read_only %} disabled{% endif %}>
         <form method="post" action="{{ data.delete_url }}" class="row g-2 align-items-end">
           <div class="col-sm-8">
             <label class="form-label small mb-1" for="confirm-delete">Soft-delete repository to Trash (type <code>{{ data.repo }}</code>)</label>
@@ -92,6 +98,7 @@
             <button type="submit" class="btn btn-danger btn-sm w-100">Soft-Delete Repo</button>
           </div>
         </form>
+        </fieldset>
         {% else %}
         <div class="small text-body-secondary">Local index rebuild and trash soft-delete are disabled on S3-backed groups.</div>
         {% endif %}

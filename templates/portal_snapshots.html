@@ -12,6 +12,9 @@
 {% else if !snapshots_enabled %}
 <div class="alert alert-secondary">Automated read-only filesystem snapshots are not enabled on this server.</div>
 {% else %}
+{% if group_read_only %}
+<div class="alert alert-info py-2 small">This group is a read-only replica on this node; restoring from snapshots is disabled.</div>
+{% endif %}
 <div class="card">
   <div class="table-responsive">
     <table class="table table-sm table-striped align-middle mb-0 tabular-nums">
@@ -34,9 +37,9 @@
           <td><code>{{ s.repos_joined }}</code></td>
           <td class="text-end">
             <form method="post" action="{{ s.restore_url }}" class="d-inline-flex gap-1 align-items-center">
-              <input name="source_repo" class="form-control form-control-sm" style="width:9rem" placeholder="source repo" required/>
-              <input name="target_repo" class="form-control form-control-sm" style="width:9rem" placeholder="target repo" required/>
-              <button type="submit" class="btn btn-sm btn-primary">Restore Copy</button>
+              <input name="source_repo" class="form-control form-control-sm" style="width:9rem" placeholder="source repo" required{% if group_read_only %} disabled{% endif %}/>
+              <input name="target_repo" class="form-control form-control-sm" style="width:9rem" placeholder="target repo" required{% if group_read_only %} disabled{% endif %}/>
+              <button type="submit" class="btn btn-sm btn-primary"{% if group_read_only %} disabled{% endif %}>Restore Copy</button>
             </form>
           </td>
         </tr>

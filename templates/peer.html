@@ -1,9 +1,17 @@
 {% extends "layout.html" %}
 {% block content %}
 <div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
-  <h1 id="main-content" class="h3 mb-0" tabindex="-1">Peer Replication</h1>
+  <div class="d-flex align-items-center gap-2 flex-wrap">
+    <h1 id="main-content" class="h3 mb-0" tabindex="-1">Peer Replication</h1>
+    {% if !data.node_name.is_empty() %}
+    <span class="badge text-bg-dark">{{ data.node_name }}</span>
+    {% endif %}
+    {% if data.config_read_only %}
+    <span class="badge text-bg-info">config read-only (pull follower)</span>
+    {% endif %}
+  </div>
   <div class="d-flex gap-2">
-    {% if data.replication_enabled %}
+    {% if data.peer_enabled %}
     <form method="post" action="{{ layout.p("/peer/resync") }}" class="d-inline">
       <button type="submit" class="btn btn-sm btn-primary">Force Full Resync</button>
     </form>
@@ -21,62 +29,110 @@
   {% include "peer_body.html" %}
 </div>
 
-{% if !data.replication_enabled %}
+{% if !data.peer_enabled %}
 <div class="alert alert-secondary" role="alert">
   Peer replication is disabled on this node (<code>MEGAREST_PEER_ENABLED=false</code>). Operator recovery actions are unavailable in single-node mode.
 </div>
 {% else %}
+{% if data.config_read_only %}
+<div class="alert alert-info small" role="alert">
+  This node is configured as a read-only config follower (<code>sync_config = "pull"</code> only). Config edits and conflict-flag clearing are disabled locally; update the upstream node instead.
+</div>
+{% endif %}
+
 <div class="row g-3 mt-1">
   <div class="col-lg-6">
     <div class="card h-100">
       <div class="card-header fw-semibold">Manual Reconciliation &amp; Conflict Resolution</div>
       <div class="card-body">
         <form method="post" action="{{ layout.p("/peer/resync") }}" class="mb-4">
-          <label class="form-label small fw-semibold" for="resync-repo">Resync Specific Repository (optional)</label>
-          <div class="input-group input-group-sm">
-            <input id="resync-repo" name="repo" class="form-control" placeholder="group/repo (leave blank to reconcile all)">
-            <button type="submit" class="btn btn-outline-primary">Run Resync</button>
+          <div class="small fw-semibold mb-2">Targeted Resync</div>
+          <div class="row g-2 align-items-end">
+            <div class="col-sm-4">
+              <label class="form-label small" for="resync-peer">Peer (opt)</label>
+              <select id="resync-peer" name="peer" class="form-select form-select-sm">
+                <option value="">All connected</option>
+                {% for p in data.peers %}
+                <option value="{{ p.name }}">{{ p.name }}</option>
+                {% endfor %}
+              </select>
+            </div>
+            <div class="col-sm-4">
+              <label class="form-label small" for="resync-group">Group (opt)</label>
+              <select id="resync-group" name="group" class="form-select form-select-sm">
+                <option value="">All groups</option>
+                {% for g in data.groups %}
+                <option value="{{ g.group }}">{{ g.group }}</option>
+                {% endfor %}
+              </select>
+            </div>
+            <div class="col-sm-4">
+              <label class="form-label small" for="resync-repo">Repo (opt)</label>
+              <input id="resync-repo" name="repo" class="form-control form-control-sm" placeholder="group/repo or repo">
+            </div>
+            <div class="col-12 d-grid">
+              <button type="submit" class="btn btn-sm btn-outline-primary">Run Resync</button>
+            </div>
           </div>
         </form>
 
         <hr>
 
-        <form method="post" action="{{ layout.p("/peer/conflicts/clear") }}">
-          <div class="small fw-semibold mb-2">Clear Config / UI-Users Conflict Banner</div>
-          <p class="small text-body-secondary mb-2">
-            Use after reviewing differing edits on <code>config.toml</code> or <code>ui-users.toml</code>.
-          </p>
-          <div class="row g-2 align-items-end">
-            <div class="col-sm-4">
-              <label class="form-label small" for="conflict-target">Target</label>
-              <select id="conflict-target" name="target" class="form-select form-select-sm">
-                <option value="config">config.toml</option>
-                <option value="ui_users">ui-users.toml</option>
-              </select>
+        <fieldset{% if data.config_read_only %} disabled{% endif %}>
+          <form method="post" action="{{ layout.p("/peer/conflicts/clear") }}">
+            <div class="small fw-semibold mb-2">Clear Config / UI-Users Conflict Banner</div>
+            <p class="small text-body-secondary mb-2">
+              Use after reviewing differing edits on <code>config.toml</code> or <code>ui-users.toml</code>.
+            </p>
+            <div class="row g-2 align-items-end">
+              <div class="col-sm-4">
+                <label class="form-label small" for="conflict-target">Target</label>
+                <select id="conflict-target" name="target" class="form-select form-select-sm">
+                  <option value="config">config.toml</option>
+                  <option value="ui_users">ui-users.toml</option>
+                </select>
+              </div>
+              <div class="col-sm-5">
+                <label class="form-label small" for="conflict-confirm">Type <code>CLEAR CONFLICT</code></label>
+                <input id="conflict-confirm" name="confirm" class="form-control form-control-sm" required placeholder="CLEAR CONFLICT">
+              </div>
+              <div class="col-sm-3 d-grid">
+                <button type="submit" class="btn btn-sm btn-outline-warning">Clear Flag</button>
+              </div>
             </div>
-            <div class="col-sm-5">
-              <label class="form-label small" for="conflict-confirm">Type <code>CLEAR CONFLICT</code></label>
-              <input id="conflict-confirm" name="confirm" class="form-control form-control-sm" required placeholder="CLEAR CONFLICT">
-            </div>
-            <div class="col-sm-3 d-grid">
-              <button type="submit" class="btn btn-sm btn-outline-warning">Clear Flag</button>
-            </div>
-          </div>
-        </form>
+          </form>
+        </fieldset>
       </div>
     </div>
   </div>
 
   <div class="col-lg-6">
     <div class="card border-danger h-100">
-      <div class="card-header text-bg-danger fw-semibold">Cluster Fencing &amp; Rebootstrap Recovery</div>
+      <div class="card-header text-bg-danger fw-semibold">Per-Group Fencing &amp; Rebootstrap Recovery</div>
       <div class="card-body">
         <form method="post" action="{{ layout.p("/peer/break-glass") }}" class="mb-4">
-          <div class="small fw-semibold mb-1">Break-Glass Standalone Mode</div>
+          <div class="small fw-semibold mb-1">Break-Glass Fencing (Single Group)</div>
           <p class="small text-body-secondary mb-2">
-            Fences the peer by incrementing <code>cluster_epoch</code> and sets <code>standalone_mode=true</code> so uploads proceed during an extended peer outage.
+            Increments <code>group_epoch</code> for the selected group. Choose a peer to evict only that peer, or leave blank to enable standalone mode for that group.
           </p>
           <div class="row g-2 align-items-end">
+            <div class="col-sm-6">
+              <label class="form-label small" for="bg-group">Group</label>
+              <select id="bg-group" name="group" class="form-select form-select-sm" required>
+                {% for g in data.groups %}
+                <option value="{{ g.group }}">{{ g.group }}</option>
+                {% endfor %}
+              </select>
+            </div>
+            <div class="col-sm-6">
+              <label class="form-label small" for="bg-peer">Fence Peer (opt)</label>
+              <select id="bg-peer" name="peer" class="form-select form-select-sm">
+                <option value="">All peers (standalone mode)</option>
+                {% for p in data.peers %}
+                <option value="{{ p.name }}">{{ p.name }}</option>
+                {% endfor %}
+              </select>
+            </div>
             <div class="col-sm-8">
               <label class="form-label small" for="bg-confirm">Type <code>ENABLE STANDALONE MODE</code></label>
               <input id="bg-confirm" name="confirm" class="form-control form-control-sm" required placeholder="ENABLE STANDALONE MODE">
@@ -90,16 +146,32 @@
         <hr>
 
         <form method="post" action="{{ layout.p("/peer/rebootstrap") }}">
-          <div class="small fw-semibold mb-1">Rebootstrap This Node From Surviving Peer</div>
+          <div class="small fw-semibold mb-1">Rebootstrap Group From Surviving Peer</div>
           <p class="small text-body-secondary mb-2">
-            Resets replication cursors and pulls missing objects and snapshots from the peer (optionally adopting a higher <code>cluster_epoch</code>).
+            Resets replication cursors for the selected group and pulls authoritative state from the surviving peer (optionally adopting a higher <code>group_epoch</code>).
           </p>
           <div class="row g-2 align-items-end">
-            <div class="col-sm-3">
+            <div class="col-sm-4">
+              <label class="form-label small" for="rb-group">Group</label>
+              <select id="rb-group" name="group" class="form-select form-select-sm" required>
+                {% for g in data.groups %}
+                <option value="{{ g.group }}">{{ g.group }}</option>
+                {% endfor %}
+              </select>
+            </div>
+            <div class="col-sm-4">
+              <label class="form-label small" for="rb-peer">Source Peer</label>
+              <select id="rb-peer" name="peer" class="form-select form-select-sm" required>
+                {% for p in data.peers %}
+                <option value="{{ p.name }}">{{ p.name }}</option>
+                {% endfor %}
+              </select>
+            </div>
+            <div class="col-sm-4">
               <label class="form-label small" for="rb-epoch">Epoch (opt)</label>
               <input id="rb-epoch" name="epoch" type="number" min="1" class="form-control form-control-sm" placeholder="auto">
             </div>
-            <div class="col-sm-5">
+            <div class="col-sm-8">
               <label class="form-label small" for="rb-confirm">Type <code>REBOOTSTRAP FROM PEER</code></label>
               <input id="rb-confirm" name="confirm" class="form-control form-control-sm" required placeholder="REBOOTSTRAP FROM PEER">
             </div>
@@ -112,5 +184,71 @@
     </div>
   </div>
 </div>
+
+{% if let Some(rcfg) = data.peers_config_redacted %}
+<div class="card mt-4">
+  <div class="card-header fw-semibold d-flex justify-content-between align-items-center">
+    <span>Node-Local <code>peers.toml</code> Policy (Read-Only)</span>
+    <span class="small text-body-secondary">Edit on disk and reload via SIGHUP or Tools</span>
+  </div>
+  <div class="table-responsive">
+    <table class="table table-sm table-striped align-middle mb-0 small">
+      <thead>
+        <tr>
+          <th>Peer</th>
+          <th>Cert SHA-256 Pin</th>
+          <th>Endpoint</th>
+          <th>Sync Config</th>
+          <th>Overrides</th>
+          <th>Allowed Groups</th>
+          <th>Explicit Group Mappings</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% if rcfg.peers.is_empty() %}
+        <tr><td colspan="7" class="text-body-secondary text-center py-3">No peers configured in peers.toml.</td></tr>
+        {% else %}
+        {% for rp in rcfg.peers %}
+        <tr>
+          <td><strong>{{ rp.name }}</strong></td>
+          <td><code class="text-break">{{ rp.cert_sha256_hex }}</code></td>
+          <td>{% if let Some(ep) = rp.endpoint %}<code>{{ ep }}</code>{% else %}<span class="text-body-secondary">inbound-only</span>{% endif %}</td>
+          <td><span class="badge text-bg-light text-dark border">{{ rp.sync_config }}</span></td>
+          <td class="tabular-nums">
+            <div>BW: {% if let Some(bw) = rp.max_bandwidth_bytes_per_sec %}{{ bw }} B/s{% else %}default{% endif %}</div>
+            <div>Conc: {% if let Some(c) = rp.concurrency %}{{ c }}{% else %}default{% endif %} | CC: {% if let Some(cc) = rp.congestion_control %}{{ cc }}{% else %}default{% endif %}</div>
+          </td>
+          <td>
+            {% if let Some(ag) = rp.allowed_groups %}
+              {% if ag.is_empty() %}
+              <span class="text-body-secondary">none</span>
+              {% else %}
+              {% for g in ag %}<code>{{ g }}</code>{% if !loop.last %}, {% endif %}{% endfor %}
+              {% endif %}
+            {% else %}
+            <span class="text-body-secondary">all shared</span>
+            {% endif %}
+          </td>
+          <td>
+            {% if rp.groups.is_empty() %}
+            <span class="text-body-secondary">-</span>
+            {% else %}
+            {% for gm in rp.groups %}
+            <div>
+              <code>{{ gm.local }}</code> &rarr; <code>{{ gm.remote }}</code>
+              <span class="badge text-bg-light text-dark border">{{ gm.role }}</span>
+              {% if gm.ignore_deletes %}<span class="badge text-bg-info">ignore_deletes</span>{% endif %}
+            </div>
+            {% endfor %}
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}
 {% endif %}
 {% endblock %}

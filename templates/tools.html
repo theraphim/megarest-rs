@@ -84,11 +84,20 @@
 
 <div class="small text-body-secondary mb-3">
   Active ConfigStore backend: <span class="badge text-bg-info">{{ manage.config_backend }}</span>
+  {% if manage.config_read_only %}
+  <span class="badge text-bg-warning ms-1">read-only (pull follower)</span>
+  {% endif %}
 </div>
+{% if manage.config_read_only %}
+<div class="alert alert-info small mb-3" role="alert">
+  This node is a read-only config follower (<code>sync_config = "pull"</code> only). Mutations to <code>config.toml</code> and <code>ui-users.toml</code> are disabled locally and must be made on the upstream node.
+</div>
+{% endif %}
 
 <div class="card mb-4" id="global-users">
   <div class="card-header fw-semibold">Global Backup Users ({{ manage.global_users.len() }})</div>
   <div class="card-body">
+    <fieldset{% if manage.config_read_only %} disabled{% endif %}>
     <div class="table-responsive mb-3">
       <table class="table table-sm table-striped align-middle mb-0">
         <thead><tr><th>Username</th><th>Permissions</th><th class="text-end">Remove</th></tr></thead>
@@ -137,12 +146,14 @@
         <button type="submit" class="btn btn-sm btn-primary">Add Global User</button>
       </div>
     </form>
+    </fieldset>
   </div>
 </div>
 
 <div class="card mb-4" id="portal">
   <div class="card-header fw-semibold">Self-Service Portal Users, Invites &amp; Providers</div>
   <div class="card-body">
+    <fieldset{% if manage.config_read_only %} disabled{% endif %}>
     <h6 class="fw-semibold">Portal Users ({{ manage.portal_users.len() }})</h6>
     <div class="table-responsive mb-3">
       <table class="table table-sm table-striped align-middle mb-0">
@@ -317,12 +328,14 @@
         <input id="pp-file" name="client_secret_file" class="form-control form-control-sm" placeholder="/etc/megarest/oidc.secret">
       </div>
     </form>
+    </fieldset>
   </div>
 </div>
 
 <div class="card mb-4" id="ui-users">
   <div class="card-header fw-semibold">Manage UI Operators (<code>ui-users.toml</code>)</div>
   <div class="card-body">
+    <fieldset{% if manage.config_read_only %} disabled{% endif %}>
     <div class="table-responsive mb-3">
       <table class="table table-sm table-striped align-middle mb-0">
         <thead><tr><th>Operator</th><th class="text-end">Remove</th></tr></thead>
@@ -374,6 +387,7 @@
         </form>
       </div>
     </div>
+    </fieldset>
   </div>
 </div>
 {% endblock %}

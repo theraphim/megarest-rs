@@ -533,7 +533,7 @@ impl PortalHandlerRef {
                     quota_human: quota.map(human_bytes).unwrap_or_else(|| "Unlimited".to_string()),
                     quota_percent: pct,
                     repo_count: repos.len(),
-                    replication_badge: repl_badge.to_string(),
+                    replication_badge: repl_badge,
                 });
             }
         }
@@ -541,6 +541,7 @@ impl PortalHandlerRef {
         let mut layout = build_portal_layout(
             proxy,
             session,
+            auth_snap,
             "My Backup Groups",
             "",
             "",
@@ -573,6 +574,7 @@ impl PortalHandlerRef {
         proxy: &ProxyMeta,
         session: &PortalSession,
     ) -> Response<MegaBody> {
+        let config_read_only = state.config_store().is_read_only();
         if *method == Method::GET || *method == Method::HEAD {
             if is_json {
                 return json_response(
@@ -582,13 +584,18 @@ impl PortalHandlerRef {
                         "username": session.username,
                         "auth_mode": session.auth_mode,
                         "can_change_password": session.can_change_password,
+                        "config_read_only": config_read_only,
                     }),
                 );
             }
-            let current_group = session.groups.first().cloned().unwrap_or_default();
+            let current_group = hosted_group_names(session, auth_snap)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
             let mut layout = build_portal_layout(
                 proxy,
                 session,
+                auth_snap,
                 "Account Password",
                 "account",
                 &current_group,
@@ -604,6 +611,7 @@ impl PortalHandlerRef {
                 PortalAccountTemplate {
                     layout,
                     can_change_password: session.can_change_password,
+                    config_read_only,
                     auth_mode: session.auth_mode.clone(),
                     action_url: proxy.prefixed("/portal/account/password"),
                 },
@@ -614,6 +622,14 @@ impl PortalHandlerRef {
 
         if *method != Method::POST {
             return method_not_allowed("GET, HEAD, POST");
+        }
+        if config_read_only {
+            return error_response(
+                method,
+                StatusCode::FORBIDDEN,
+                is_json,
+                "configuration is read-only on this follower node",
+            );
         }
 
         if !session.can_change_password {
@@ -808,6 +824,7 @@ impl PortalHandlerRef {
             return self
                 .handle_group_dashboard(
                     state,
+                    auth_snap,
                     method,
                     req.headers(),
                     group,
@@ -898,7 +915,18 @@ impl PortalHandlerRef {
                 let third = segs.next();
                 if third.is_none() || third == Some("") {
                     return self
-                        .handle_trash_list(state, method, req.headers(), group, is_s3, is_json, proxy, session)
+                        .handle_trash_list(
+                            state,
+                            auth_snap,
+                            method,
+                            req.headers(),
+                            group,
+                            is_s3,
+                            local_role,
+                            is_json,
+                            proxy,
+                            session,
+                        )
                         .await;
                 }
                 match (third, segs.next(), segs.next()) {
@@ -928,7 +956,18 @@ impl PortalHandlerRef {
                 let third = segs.next();
                 if third.is_none() || third == Some("") {
                     return self
-                        .handle_snapshots_list(state, method, req.headers(), group, is_s3, is_json, proxy, session)
+                        .handle_snapshots_list(
+                            state,
+                            auth_snap,
+                            method,
+                            req.headers(),
+                            group,
+                            is_s3,
+                            local_role,
+                            is_json,
+                            proxy,
+                            session,
+                        )
                         .await;
                 }
                 match (third, segs.next(), segs.next()) {
@@ -1022,16 +1061,28 @@ impl PortalHandlerRef {
         has_replication: bool,
         proxy: &ProxyMeta,
     ) -> PortalGroupBodyData {
+        let (eff_local_role, eff_has_repl) = state
+            .auth
+            .snapshot()
+            .groups
+            .get(group)
+            .map(|cg| (cg.local_role, cg.has_any_replication()))
+            .unwrap_or((local_role, has_replication));
+        let group_read_only = matches!(
+            eff_local_role,
+            GroupLocalRole::Passive | GroupLocalRole::Archive
+        );
         let repos = self.collect_group_repos(state, group, is_s3).await;
         let used_bytes = state.storage.group_logical_bytes(group);
         let pct = quota_percent(used_bytes, quota_bytes);
         let repl_badge =
-            simplified_replication_badge(state, group, is_s3, local_role, has_replication);
+            simplified_replication_badge(state, group, is_s3, eff_local_role, eff_has_repl);
         let g_enc = encode_query_value(group);
 
         PortalGroupBodyData {
             group: group.to_string(),
             is_s3,
+            group_read_only,
             used_bytes,
             used_human: human_bytes(used_bytes),
             quota_bytes,
@@ -1039,7 +1090,7 @@ impl PortalHandlerRef {
                 .map(human_bytes)
                 .unwrap_or_else(|| "Unlimited".to_string()),
             quota_percent: pct,
-            replication_badge: repl_badge.to_string(),
+            replication_badge: repl_badge,
             delete_action_prefix: proxy.prefixed(&format!("/portal/groups/{g_enc}/repos")),
             repos,
         }
@@ -1049,6 +1100,7 @@ impl PortalHandlerRef {
     async fn handle_group_dashboard(
         &self,
         state: &Arc<AppState>,
+        auth_snap: &CompiledAuth,
         method: &Method,
         req_headers: &HeaderMap,
         group: &str,
@@ -1109,6 +1161,7 @@ impl PortalHandlerRef {
         let mut layout = build_portal_layout(
             proxy,
             session,
+            auth_snap,
             &format!("Group: {group}"),
             "dashboard",
             group,
@@ -1252,12 +1305,14 @@ impl PortalHandlerRef {
             .collect();
         users.sort_by(|a, b| a.name.cmp(&b.name));
 
+        let config_read_only = state.config_store().is_read_only();
         if is_json {
             return json_response(
                 method,
                 StatusCode::OK,
                 &serde_json::json!({
                     "group": group,
+                    "config_read_only": config_read_only,
                     "tokens": tokens,
                     "users": users,
                     "public_url": effective_public_url(state, req_headers, proxy),
@@ -1268,6 +1323,7 @@ impl PortalHandlerRef {
         let mut layout = build_portal_layout(
             proxy,
             session,
+            auth_snap,
             &format!("Credentials — {group}"),
             "credentials",
             group,
@@ -1284,6 +1340,7 @@ impl PortalHandlerRef {
             PortalCredentialsTemplate {
                 layout,
                 group: group.to_string(),
+                config_read_only,
                 tokens,
                 users,
                 token_create_url: proxy.prefixed(&format!("/portal/groups/{g_enc}/tokens/create")),
@@ -1309,6 +1366,14 @@ impl PortalHandlerRef {
     ) -> Response<MegaBody> {
         if *method != Method::POST {
             return method_not_allowed("POST");
+        }
+        if state.config_store().is_read_only() {
+            return error_response(
+                method,
+                StatusCode::FORBIDDEN,
+                is_json,
+                "configuration is read-only on this follower node",
+            );
         }
         let body_str = std::str::from_utf8(req.body()).unwrap_or("");
         let form = parse_kv_query_or_form(body_str, true);
@@ -1434,6 +1499,14 @@ impl PortalHandlerRef {
         if *method != Method::POST {
             return method_not_allowed("POST");
         }
+        if state.config_store().is_read_only() {
+            return error_response(
+                method,
+                StatusCode::FORBIDDEN,
+                is_json,
+                "configuration is read-only on this follower node",
+            );
+        }
         let body_str = std::str::from_utf8(req.body()).unwrap_or("");
         let form = parse_kv_query_or_form(body_str, true);
         if let Some(conf) = form_first(&form, "confirm")
@@ -1514,6 +1587,14 @@ impl PortalHandlerRef {
     ) -> Response<MegaBody> {
         if *method != Method::POST {
             return method_not_allowed("POST");
+        }
+        if state.config_store().is_read_only() {
+            return error_response(
+                method,
+                StatusCode::FORBIDDEN,
+                is_json,
+                "configuration is read-only on this follower node",
+            );
         }
         let body_str = std::str::from_utf8(req.body()).unwrap_or("");
         let form = parse_kv_query_or_form(body_str, true);
@@ -1622,6 +1703,14 @@ impl PortalHandlerRef {
     ) -> Response<MegaBody> {
         if *method != Method::POST {
             return method_not_allowed("POST");
+        }
+        if state.config_store().is_read_only() {
+            return error_response(
+                method,
+                StatusCode::FORBIDDEN,
+                is_json,
+                "configuration is read-only on this follower node",
+            );
         }
         let body_str = std::str::from_utf8(req.body()).unwrap_or("");
         let form = parse_kv_query_or_form(body_str, true);
@@ -1734,6 +1823,14 @@ impl PortalHandlerRef {
     ) -> Response<MegaBody> {
         if *method != Method::POST {
             return method_not_allowed("POST");
+        }
+        if state.config_store().is_read_only() {
+            return error_response(
+                method,
+                StatusCode::FORBIDDEN,
+                is_json,
+                "configuration is read-only on this follower node",
+            );
         }
         let body_str = std::str::from_utf8(req.body()).unwrap_or("");
         let form = parse_kv_query_or_form(body_str, true);
@@ -1926,10 +2023,12 @@ impl PortalHandlerRef {
     async fn handle_trash_list(
         &self,
         state: &Arc<AppState>,
+        auth_snap: &CompiledAuth,
         method: &Method,
         req_headers: &HeaderMap,
         group: &str,
         is_s3: bool,
+        local_role: GroupLocalRole,
         is_json: bool,
         proxy: &ProxyMeta,
         session: &PortalSession,
@@ -1937,6 +2036,7 @@ impl PortalHandlerRef {
         if *method != Method::GET && *method != Method::HEAD {
             return method_not_allowed("GET, HEAD");
         }
+        let group_read_only = matches!(local_role, GroupLocalRole::Passive | GroupLocalRole::Archive);
         let g_enc = encode_query_value(group);
         let retention = state.storage.storage_cfg().trash_retention;
         let retention_human = if retention.is_zero() {
@@ -2000,6 +2100,7 @@ impl PortalHandlerRef {
         let mut layout = build_portal_layout(
             proxy,
             session,
+            auth_snap,
             &format!("Trash — {group}"),
             "trash",
             group,
@@ -2017,6 +2118,7 @@ impl PortalHandlerRef {
                 layout,
                 group: group.to_string(),
                 is_s3,
+                group_read_only,
                 retention_human,
                 entries,
             },
@@ -2087,7 +2189,10 @@ impl PortalHandlerRef {
                     && let Some(ref repl) = state.peer_replicator
                     && let Ok(guard) = state.storage.local().open_repo(&rk, pack_target_size).await
                 {
-                    let seq = guard.max_local_seq().unwrap_or(0);
+                    let seq = guard
+                        .max_seq()
+                        .unwrap_or(0)
+                        .max(guard.max_local_seq().unwrap_or(0));
                     drop(guard);
                     if seq > 0 {
                         repl.notify_local_write(&rk, seq);
@@ -2122,10 +2227,12 @@ impl PortalHandlerRef {
     async fn handle_snapshots_list(
         &self,
         state: &Arc<AppState>,
+        auth_snap: &CompiledAuth,
         method: &Method,
         req_headers: &HeaderMap,
         group: &str,
         is_s3: bool,
+        local_role: GroupLocalRole,
         is_json: bool,
         proxy: &ProxyMeta,
         session: &PortalSession,
@@ -2133,6 +2240,7 @@ impl PortalHandlerRef {
         if *method != Method::GET && *method != Method::HEAD {
             return method_not_allowed("GET, HEAD");
         }
+        let group_read_only = matches!(local_role, GroupLocalRole::Passive | GroupLocalRole::Archive);
         let mgr = state.storage.snapshots();
         let snapshots_enabled = !is_s3 && mgr.is_enabled();
         let g_enc = encode_query_value(group);
@@ -2180,6 +2288,7 @@ impl PortalHandlerRef {
         let mut layout = build_portal_layout(
             proxy,
             session,
+            auth_snap,
             &format!("Snapshots — {group}"),
             "snapshots",
             group,
@@ -2197,6 +2306,7 @@ impl PortalHandlerRef {
                 layout,
                 group: group.to_string(),
                 is_s3,
+                group_read_only,
                 snapshots_enabled,
                 snapshots,
             },
@@ -2338,46 +2448,100 @@ fn simplified_replication_badge(
     is_s3: bool,
     local_role: GroupLocalRole,
     has_replication: bool,
-) -> &'static str {
+) -> String {
     if is_s3 {
-        return "S3";
+        return "S3".to_string();
     }
     if matches!(local_role, GroupLocalRole::Passive | GroupLocalRole::Archive) {
-        return "Read-only replica";
+        return "Read-only replica".to_string();
     }
     if !has_replication {
-        return "Local only";
+        return "Local only".to_string();
     }
     let Some(ref repl) = state.peer_replicator else {
-        return "Local only";
+        return "Local only".to_string();
     };
     let epoch_state = repl.group_epoch_state(group);
-    let connected = !epoch_state.standalone_mode
-        && repl.transport().is_some_and(|t| {
-            let peers_guard = repl.peers_config().load();
-            let peers_ref = (**peers_guard).as_ref();
-            t.all_statuses().into_iter().any(|s| {
-                if s.state != PeerConnectionState::Connected {
-                    return false;
-                }
-                let remote_group = peers_ref
-                    .and_then(|c| c.translate_local_to_remote(&s.peer_name, group))
-                    .unwrap_or(group);
-                s.peer_group_hellos
-                    .iter()
-                    .any(|gh| (gh.group == remote_group || gh.group == group) && !gh.fenced)
-            })
-        });
-    if !connected {
-        return "Single-copy (replica offline)";
-    }
-    let syncing = repl
-        .metrics_snapshot()
-        .repos
+    let auth_snap = state.auth.snapshot();
+    let Some(cg) = auth_snap.groups.get(group) else {
+        return "Local only".to_string();
+    };
+    let non_fenced_peers: Vec<_> = cg
+        .peer_assignments
         .iter()
-        .filter(|m| m.group == group)
-        .any(|m| m.state != RepoSyncState::Synced || m.lag_seqs > 0);
-    if syncing { "Syncing" } else { "Synced" }
+        .filter(|a| !epoch_state.fenced_peers.contains(&a.peer_name))
+        .collect();
+    if non_fenced_peers.is_empty() {
+        return "Local only".to_string();
+    }
+
+    let total_replicas = 1 + non_fenced_peers.len();
+    let local_healthy = usize::from(!epoch_state.needs_rebootstrap);
+    let mut online_peers = 0usize;
+    let mut healthy_peers = 0usize;
+
+    if !epoch_state.standalone_mode
+        && let Some(t) = repl.transport()
+    {
+        let statuses = t.all_statuses();
+        let status_by_peer: HashMap<&str, _> = statuses
+            .iter()
+            .map(|s| (s.peer_name.as_str(), s))
+            .collect();
+        let peers_guard = repl.peers_config().load();
+        let peers_ref = (**peers_guard).as_ref();
+        let metrics = repl.metrics_snapshot();
+
+        for assign in non_fenced_peers {
+            let Some(st) = status_by_peer.get(assign.peer_name.as_str()) else {
+                continue;
+            };
+            if st.state == PeerConnectionState::Disconnected {
+                continue;
+            }
+            let remote_group = peers_ref
+                .and_then(|c| c.translate_local_to_remote(&assign.peer_name, group))
+                .unwrap_or(&assign.remote_group);
+            let hello_ok = match st
+                .peer_group_hellos
+                .iter()
+                .find(|gh| gh.group == remote_group)
+                .or_else(|| st.peer_group_hellos.iter().find(|gh| gh.group == group))
+            {
+                Some(gh) => !gh.fenced && gh.group_epoch <= epoch_state.group_epoch,
+                None => st.state == PeerConnectionState::Connected,
+            };
+            if !hello_ok {
+                continue;
+            }
+            online_peers += 1;
+            let peer_node_id = t.peer_node_id(&assign.peer_name);
+            let lagging = metrics.repos.iter().any(|m| {
+                m.group == group
+                    && (m.peer_name == assign.peer_name
+                        || peer_node_id.is_some_and(|id| m.peer_node_id == id))
+                    && (m.state != RepoSyncState::Synced || m.lag_seqs > 0)
+            });
+            if !lagging {
+                healthy_peers += 1;
+            }
+        }
+    }
+
+    let online_replicas = local_healthy + online_peers;
+    let healthy_replicas = local_healthy + healthy_peers;
+
+    if healthy_replicas == total_replicas {
+        format!("Synced ({healthy_replicas}/{total_replicas})")
+    } else if online_replicas == total_replicas {
+        format!("Syncing ({healthy_replicas}/{total_replicas})")
+    } else if healthy_replicas >= 2 {
+        format!("Degraded ({healthy_replicas}/{total_replicas})")
+    } else if healthy_replicas == 1 && local_healthy == 1 {
+        format!("Single-copy (1/{total_replicas})")
+    } else {
+        format!("Degraded ({healthy_replicas}/{total_replicas})")
+    }
 }
 
 fn quota_percent(used: u64, quota: Option<u64>) -> u64 {
@@ -2661,10 +2825,20 @@ impl PortalLayoutData {
     }
 }
 
+fn hosted_group_names(session: &PortalSession, auth_snap: &CompiledAuth) -> Vec<String> {
+    session
+        .groups
+        .iter()
+        .filter(|g| auth_snap.groups.get(*g).is_some_and(|cg| cg.is_hosted()))
+        .cloned()
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_portal_layout(
     proxy: &ProxyMeta,
     session: &PortalSession,
+    auth_snap: &CompiledAuth,
     title: &str,
     active_nav: &'static str,
     current_group: &str,
@@ -2678,7 +2852,7 @@ fn build_portal_layout(
         active_nav,
         current_group: current_group.to_string(),
         username: session.username.clone(),
-        groups: session.groups.clone(),
+        groups: hosted_group_names(session, auth_snap),
         can_change_password: session.can_change_password,
         is_proxy_auth: session.is_proxy_auth,
         bootstrap_css_url: static_url(&proxy.base_path, "vendor/bootstrap.min.css"),
@@ -2749,6 +2923,7 @@ struct PortalRepoRowView {
 struct PortalGroupBodyData {
     group: String,
     is_s3: bool,
+    group_read_only: bool,
     used_bytes: u64,
     used_human: String,
     quota_bytes: Option<u64>,
@@ -2819,6 +2994,7 @@ struct PortalBackupUserRowView {
 struct PortalCredentialsTemplate {
     layout: PortalLayoutData,
     group: String,
+    config_read_only: bool,
     tokens: Vec<PortalTokenRowView>,
     users: Vec<PortalBackupUserRowView>,
     token_create_url: String,
@@ -2846,6 +3022,7 @@ struct PortalTrashTemplate {
     layout: PortalLayoutData,
     group: String,
     is_s3: bool,
+    group_read_only: bool,
     retention_human: String,
     entries: Vec<PortalTrashRowView>,
 }
@@ -2866,6 +3043,7 @@ struct PortalSnapshotsTemplate {
     layout: PortalLayoutData,
     group: String,
     is_s3: bool,
+    group_read_only: bool,
     snapshots_enabled: bool,
     snapshots: Vec<PortalSnapshotRowView>,
 }
@@ -2875,6 +3053,7 @@ struct PortalSnapshotsTemplate {
 struct PortalAccountTemplate {
     layout: PortalLayoutData,
     can_change_password: bool,
+    config_read_only: bool,
     auth_mode: String,
     action_url: String,
 }
