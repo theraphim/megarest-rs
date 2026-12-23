@@ -433,6 +433,7 @@ pub fn build_peer_view(state: &AppState, proxy: &ProxyMeta) -> PeerView {
                 })
                 .unwrap_or_else(|| "-".to_string());
 
+            let sync_enabled = link.sync_config != "none";
             peers.push(PeerSummaryView {
                 name: peer_name,
                 node_id,
@@ -511,9 +512,20 @@ pub fn build_peer_view(state: &AppState, proxy: &ProxyMeta) -> PeerView {
                 socket_queued_human,
                 cert_expiry,
                 config_version: link.peer_config_meta.map(|m| m.version),
-                config_conflict: link.config_conflict,
+                // Show per-peer SHA divergence instead of copying the local node's conflict flag.
+                config_conflict: sync_enabled
+                    && link.peer_config_meta.is_some_and(|pm| {
+                        pm.sha256 != [0u8; 32]
+                            && node_meta.config_sha256 != [0u8; 32]
+                            && pm.sha256 != node_meta.config_sha256
+                    }),
                 ui_users_version: link.peer_ui_users_meta.map(|m| m.version),
-                ui_users_conflict: link.ui_users_conflict,
+                ui_users_conflict: sync_enabled
+                    && link.peer_ui_users_meta.is_some_and(|pm| {
+                        pm.sha256 != [0u8; 32]
+                            && node_meta.ui_users_sha256 != [0u8; 32]
+                            && pm.sha256 != node_meta.ui_users_sha256
+                    }),
                 last_error: link.last_error,
                 last_push_unix,
                 last_push_rfc3339: fmt_unix_or_dash(last_push_unix.unwrap_or(0)),
@@ -1383,14 +1395,6 @@ impl UiHandlerRef {
     ) -> Response<MegaBody> {
         if *method != Method::POST {
             return method_not_allowed("POST");
-        }
-        if state.config_store().is_read_only() {
-            return error_response(
-                method,
-                StatusCode::FORBIDDEN,
-                is_json,
-                "configuration is read-only on this follower node (sync_config = \"pull\")",
-            );
         }
         let form = parse_form_urlencoded(req.body());
         let target = form_first(&form, "target").unwrap_or("").trim();

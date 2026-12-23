@@ -141,11 +141,11 @@
           <td class="small">
             <div>
               cfg: {% if let Some(cv) = p.config_version %}v{{ cv }}{% else %}-{% endif %}
-              {% if p.config_conflict %}<span class="badge text-bg-danger ms-1">CONFLICT</span>{% endif %}
+              {% if p.config_conflict %}<span class="badge text-bg-warning ms-1">OUT OF SYNC</span>{% endif %}
             </div>
             <div>
               ui: {% if let Some(uv) = p.ui_users_version %}v{{ uv }}{% else %}-{% endif %}
-              {% if p.ui_users_conflict %}<span class="badge text-bg-danger ms-1">CONFLICT</span>{% endif %}
+              {% if p.ui_users_conflict %}<span class="badge text-bg-warning ms-1">OUT OF SYNC</span>{% endif %}
             </div>
             <div class="text-body-secondary">push: {{ p.last_push_rfc3339 }}</div>
           </td>

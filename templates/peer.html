@@ -36,7 +36,7 @@
 {% else %}
 {% if data.config_read_only %}
 <div class="alert alert-info small" role="alert">
-  This node is configured as a read-only config follower (<code>sync_config = "pull"</code> only). Config edits and conflict-flag clearing are disabled locally; update the upstream node instead.
+  This node is configured as a read-only config follower (<code>sync_config = "pull"</code> only). Config edits are disabled locally; update the upstream node instead.
 </div>
 {% endif %}
 
@@ -78,30 +78,28 @@
 
         <hr>
 
-        <fieldset{% if data.config_read_only %} disabled{% endif %}>
-          <form method="post" action="{{ layout.p("/peer/conflicts/clear") }}">
-            <div class="small fw-semibold mb-2">Clear Config / UI-Users Conflict Banner</div>
-            <p class="small text-body-secondary mb-2">
-              Use after reviewing differing edits on <code>config.toml</code> or <code>ui-users.toml</code>.
-            </p>
-            <div class="row g-2 align-items-end">
-              <div class="col-sm-4">
-                <label class="form-label small" for="conflict-target">Target</label>
-                <select id="conflict-target" name="target" class="form-select form-select-sm">
-                  <option value="config">config.toml</option>
-                  <option value="ui_users">ui-users.toml</option>
-                </select>
-              </div>
-              <div class="col-sm-5">
-                <label class="form-label small" for="conflict-confirm">Type <code>CLEAR CONFLICT</code></label>
-                <input id="conflict-confirm" name="confirm" class="form-control form-control-sm" required placeholder="CLEAR CONFLICT">
-              </div>
-              <div class="col-sm-3 d-grid">
-                <button type="submit" class="btn btn-sm btn-outline-warning">Clear Flag</button>
-              </div>
+        <form method="post" action="{{ layout.p("/peer/conflicts/clear") }}">
+          <div class="small fw-semibold mb-2">Clear Config / UI-Users Conflict Banner</div>
+          <p class="small text-body-secondary mb-2">
+            Use after reviewing differing edits on <code>config.toml</code> or <code>ui-users.toml</code>.
+          </p>
+          <div class="row g-2 align-items-end">
+            <div class="col-sm-4">
+              <label class="form-label small" for="conflict-target">Target</label>
+              <select id="conflict-target" name="target" class="form-select form-select-sm">
+                <option value="config">config.toml</option>
+                <option value="ui_users">ui-users.toml</option>
+              </select>
             </div>
-          </form>
-        </fieldset>
+            <div class="col-sm-5">
+              <label class="form-label small" for="conflict-confirm">Type <code>CLEAR CONFLICT</code></label>
+              <input id="conflict-confirm" name="confirm" class="form-control form-control-sm" required placeholder="CLEAR CONFLICT">
+            </div>
+            <div class="col-sm-3 d-grid">
+              <button type="submit" class="btn btn-sm btn-outline-warning">Clear Flag</button>
+            </div>
+          </div>
+        </form>
       </div>
     </div>
   </div>

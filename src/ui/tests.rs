@@ -2434,10 +2434,6 @@ async fn ui_admin_soft_delete_2pc_trash_restore_and_readonly_guards() {
             "username=u2&password=pw2",
         ),
         ("/tools/ui-users/add?format=json", "username=op2&password=pw2"),
-        (
-            "/peer/conflicts/clear?format=json",
-            "target=config&confirm=CLEAR+CONFLICT",
-        ),
     ] {
         let (st, _, _) = send(
             node_b.ui_addr,
@@ -2451,6 +2447,29 @@ async fn ui_admin_soft_delete_2pc_trash_restore_and_readonly_guards() {
         .await;
         assert_eq!(st, StatusCode::FORBIDDEN, "follower mutation {uri}");
     }
+
+    // Clearing a local conflict banner stays allowed on pull-only followers.
+    node_b
+        .peer_state
+        .update_node_meta(|m| {
+            m.config_conflict = true;
+            Ok(())
+        })
+        .unwrap();
+    let (st, _, _) = send(
+        node_b.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/peer/conflicts/clear?format=json")
+            .header("cookie", &cookie_b)
+            .body(Full::new(Bytes::from_static(
+                b"target=config&confirm=CLEAR+CONFLICT",
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!node_b.peer_state.node_meta().config_conflict);
 
     for page in ["/groups", "/tools", "/peer"] {
         let (st, _, html_b) = send(

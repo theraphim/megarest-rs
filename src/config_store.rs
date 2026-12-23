@@ -1436,7 +1436,10 @@ impl ConfigStore {
                             sha: local_sha,
                         })
                     } else {
-                        let is_clean_fast_forward = local_sha == prev_sha
+                        // A pull-only follower cannot diverge locally, so adopting an authorized
+                        // upstream push is always a clean fast-forward even on initial bootstrap.
+                        let is_clean_fast_forward = self.is_read_only()
+                            || local_sha == prev_sha
                             || (base_sha != [0u8; 32] && local_sha == base_sha)
                             || (peer_synced_sha != [0u8; 32] && local_sha == peer_synced_sha)
                             || req.recent_sha256s.contains(&local_sha);
@@ -2708,13 +2711,53 @@ mod tests {
         );
         assert!(!cs_local.is_read_only());
 
-        // Switch peers.toml to include a `push` peer (`node-p`) so we can test trust rejection too.
-        peers_swap.store(Arc::new(Some(peers_pull_only)));
-        assert!(!cs.is_read_only());
-
+        // While pull-only (read-only), adopting an unrelated upstream config on bootstrap
+        // succeeds as a clean fast-forward with zero conflict flag.
         let node_a_id = [0xAAu8; 16];
         let node_b_id = [0xBBu8; 16];
         let node_p_id = [0xCCu8; 16];
+        let h_boot = bcrypt::hash("pw-boot", 4).unwrap();
+        let boot_toml = format!(
+            "[meta]\nversion = 2\nupdated_unix = 150\norigin_node = \"{}\"\n\n[[users]]\nname = \"alice\"\npassword_hash = \"{h_boot}\"\n\n[groups.hosts]\n",
+            hex::encode(node_a_id)
+        );
+        let boot_sha = sha256_bytes(boot_toml.as_bytes());
+        let req_boot = ConfigPushRequest {
+            target: "config".to_string(),
+            version: 2,
+            updated_unix: 150,
+            origin_node: node_a_id,
+            sender_node_id: node_a_id,
+            prev_sha256: [0x77; 32],
+            base_sha256: [0u8; 32],
+            recent_sha256s: vec![boot_sha],
+            payload_sha256: boot_sha,
+            payload_toml: boot_toml.clone(),
+        };
+        let (resp_boot, _) = cs
+            .apply_remote_push("node-a", node_a_id, &req_boot, boot_toml.as_bytes())
+            .await;
+        assert!(resp_boot.ok);
+        assert!(resp_boot.applied);
+        assert!(!resp_boot.conflict);
+        assert!(!ps.node_meta().config_conflict);
+        // Restore v1 on disk/meta so the subsequent multi-hop tests start cleanly from v1.
+        std::fs::write(&cfg_path, &v1_toml).unwrap();
+        ps.update_node_meta(|m| {
+            m.config_version = 1;
+            m.config_updated_unix = 100;
+            m.config_origin_node = [0u8; 16];
+            m.config_sha256 = v1_sha;
+            m.config_conflict = false;
+            m.recent_config_sha256s = vec![v1_sha];
+            Ok(())
+        })
+        .unwrap();
+        update_peer_config_sync(&ps, node_a_id, ConfigTarget::Config, [0u8; 32], 0).unwrap();
+
+        // Switch peers.toml to include a `push` peer (`node-p`) so we can test trust rejection too.
+        peers_swap.store(Arc::new(Some(peers_pull_only)));
+        assert!(!cs.is_read_only());
 
         let h2 = bcrypt::hash("pw-v2", 4).unwrap();
         let v2_toml = format!(
