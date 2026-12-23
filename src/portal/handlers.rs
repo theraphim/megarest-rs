@@ -2090,7 +2090,7 @@ impl PortalHandlerRef {
                     let seq = guard.max_local_seq().unwrap_or(0);
                     drop(guard);
                     if seq > 0 {
-                        repl.notify_local_write(rk.clone(), seq);
+                        repl.notify_local_write(&rk, seq);
                     }
                 }
                 telemetry::record_portal_action("trash_restore", "ok");
@@ -2351,10 +2351,23 @@ fn simplified_replication_badge(
     let Some(ref repl) = state.peer_replicator else {
         return "Local only";
     };
-    let connected = repl
-        .transport()
-        .is_some_and(|t| t.status().state == PeerConnectionState::Connected)
-        && !repl.peer_state().meta().standalone_mode;
+    let epoch_state = repl.group_epoch_state(group);
+    let connected = !epoch_state.standalone_mode
+        && repl.transport().is_some_and(|t| {
+            let peers_guard = repl.peers_config().load();
+            let peers_ref = (**peers_guard).as_ref();
+            t.all_statuses().into_iter().any(|s| {
+                if s.state != PeerConnectionState::Connected {
+                    return false;
+                }
+                let remote_group = peers_ref
+                    .and_then(|c| c.translate_local_to_remote(&s.peer_name, group))
+                    .unwrap_or(group);
+                s.peer_group_hellos
+                    .iter()
+                    .any(|gh| (gh.group == remote_group || gh.group == group) && !gh.fenced)
+            })
+        });
     if !connected {
         return "Single-copy (replica offline)";
     }
@@ -2564,6 +2577,7 @@ fn map_config_store_error(
         ConfigStoreError::Validation(_) | ConfigStoreError::NotSupported(_) => StatusCode::BAD_REQUEST,
         ConfigStoreError::NotFound(_) => StatusCode::NOT_FOUND,
         ConfigStoreError::PreconditionFailed(_) => StatusCode::CONFLICT,
+        ConfigStoreError::ReadOnly(_) => StatusCode::FORBIDDEN,
         ConfigStoreError::Io(_) | ConfigStoreError::S3(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     error_response(method, status, is_json, &err.to_string())

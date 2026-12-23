@@ -400,10 +400,8 @@ pub struct PeerConfig {
     pub enabled: bool,
     pub peers_file: Option<PathBuf>,
     pub listen_quic: Vec<String>,
-    pub endpoint: Option<String>,
     pub tls_cert_file: Option<PathBuf>,
     pub tls_key_file: Option<PathBuf>,
-    pub cert_sha256: Option<[u8; 32]>,
     pub concurrency: usize,
     pub max_bandwidth_bytes_per_sec: u64,
     pub sync_timeout: Duration,
@@ -418,10 +416,8 @@ impl Default for PeerConfig {
             enabled: false,
             peers_file: None,
             listen_quic: Vec::new(),
-            endpoint: None,
             tls_cert_file: None,
             tls_key_file: None,
-            cert_sha256: None,
             concurrency: 16,
             max_bandwidth_bytes_per_sec: 0,
             sync_timeout: Duration::from_secs(5),
@@ -549,10 +545,8 @@ pub struct RedactedPeerConfig {
     pub enabled: bool,
     pub peers_file: Option<String>,
     pub listen_quic: Vec<String>,
-    pub endpoint: Option<String>,
     pub tls_cert_file: Option<String>,
     pub tls_key_file: Option<String>,
-    pub cert_sha256_hex: Option<String>,
     pub concurrency: usize,
     pub max_bandwidth_bytes_per_sec: u64,
     pub sync_timeout_secs: u64,
@@ -810,20 +804,8 @@ impl Config {
         if let Some(v) = get("MEGAREST_LISTEN_PEER_QUIC") {
             cfg.peer.listen_quic = split_csv(v);
         }
-        if let Some(v) = get("MEGAREST_PEER_ENDPOINT") {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                cfg.peer.endpoint = Some(trimmed.to_string());
-            }
-        }
         cfg.peer.tls_cert_file = get("MEGAREST_PEER_TLS_CERT_FILE").map(PathBuf::from);
         cfg.peer.tls_key_file = get("MEGAREST_PEER_TLS_KEY_FILE").map(PathBuf::from);
-        if let Some(v) = get("MEGAREST_PEER_CERT_SHA256") {
-            let normalized = v.trim().to_ascii_lowercase();
-            let digest = crate::storage::parse_hex_sha256(&normalized)
-                .map_err(|e| format!("invalid MEGAREST_PEER_CERT_SHA256: {e}"))?;
-            cfg.peer.cert_sha256 = Some(digest);
-        }
         if let Some(v) = get("MEGAREST_PEER_CONCURRENCY") {
             let c: usize = v
                 .parse()
@@ -879,9 +861,17 @@ impl Config {
                         .to_string(),
                 );
             }
-            if cfg.peer.cert_sha256.is_none() {
+            if cfg.peer.peers_file.is_none() {
+                if get("MEGAREST_PEER_ENDPOINT").is_some()
+                    || get("MEGAREST_PEER_CERT_SHA256").is_some()
+                {
+                    return Err(
+                        "MEGAREST_PEER_ENDPOINT and MEGAREST_PEER_CERT_SHA256 were removed in megarest-peer-v2; run `megarest peer migrate` to generate peers.toml and set MEGAREST_PEERS_FILE"
+                            .to_string(),
+                    );
+                }
                 return Err(
-                    "MEGAREST_PEER_ENABLED=true requires MEGAREST_PEER_CERT_SHA256 to be set"
+                    "MEGAREST_PEER_ENABLED=true requires MEGAREST_PEERS_FILE to be set"
                         .to_string(),
                 );
             }
@@ -1223,7 +1213,6 @@ impl Config {
                     .as_ref()
                     .map(|p| p.display().to_string()),
                 listen_quic: self.peer.listen_quic.clone(),
-                endpoint: self.peer.endpoint.clone(),
                 tls_cert_file: self
                     .peer
                     .tls_cert_file
@@ -1234,7 +1223,6 @@ impl Config {
                     .tls_key_file
                     .as_ref()
                     .map(|p| p.display().to_string()),
-                cert_sha256_hex: self.peer.cert_sha256.map(hex::encode),
                 concurrency: self.peer.concurrency,
                 max_bandwidth_bytes_per_sec: self.peer.max_bandwidth_bytes_per_sec,
                 sync_timeout_secs: self.peer.sync_timeout.as_secs(),
@@ -1501,18 +1489,17 @@ mod tests {
         m.insert("MEGAREST_MIN_FREE_BYTES".into(), "20GiB".into());
         m.insert("MEGAREST_S3_STATS_REFRESH_INTERVAL".into(), "2m".into());
         m.insert("MEGAREST_PEER_ENABLED".into(), "true".into());
+        m.insert("MEGAREST_PEERS_FILE".into(), "/etc/megarest/peers.toml".into());
         m.insert("MEGAREST_LISTEN_PEER_QUIC".into(), "0.0.0.0:18443".into());
-        m.insert("MEGAREST_PEER_ENDPOINT".into(), "colo.example.org:18443".into());
         m.insert("MEGAREST_PEER_TLS_CERT_FILE".into(), "/etc/megarest/peer.crt".into());
         m.insert("MEGAREST_PEER_TLS_KEY_FILE".into(), "/etc/megarest/peer.key".into());
-        m.insert(
-            "MEGAREST_PEER_CERT_SHA256".into(),
-            "AABBCCDD00112233445566778899AABBCCDDEEFF00112233445566778899AABB".into(),
-        );
         m.insert("MEGAREST_PEER_CONCURRENCY".into(), "8".into());
         m.insert("MEGAREST_PEER_MAX_BANDWIDTH".into(), "20MiB/s".into());
         m.insert("MEGAREST_PEER_SYNC_TIMEOUT".into(), "7s".into());
         m.insert("MEGAREST_PEER_RECONCILE_INTERVAL".into(), "12h".into());
+        m.insert("MEGAREST_PEER_2PC_LEASE".into(), "15s".into());
+        m.insert("MEGAREST_PEER_TOMBSTONE_MAX_AGE".into(), "14d".into());
+        m.insert("MEGAREST_PEER_TOMBSTONE_MAX_ENTRIES".into(), "50000".into());
         m.insert("MEGAREST_AUTH_CACHE_TTL".into(), "30s".into());
         m.insert("MEGAREST_UI_ENABLED".into(), "true".into());
         m.insert("MEGAREST_UI_ON_MAIN".into(), "false".into());
@@ -1542,12 +1529,21 @@ mod tests {
         assert_eq!(cfg.storage.min_free_bytes, 20 * 1024 * 1024 * 1024);
         assert_eq!(cfg.storage.s3_stats_refresh_interval, Duration::from_secs(120));
         assert!(cfg.peer.enabled);
+        assert_eq!(
+            cfg.peer.peers_file.as_deref(),
+            Some(Path::new("/etc/megarest/peers.toml"))
+        );
         assert_eq!(cfg.peer.listen_quic, vec!["0.0.0.0:18443"]);
-        assert_eq!(cfg.peer.endpoint.as_deref(), Some("colo.example.org:18443"));
         assert_eq!(cfg.peer.concurrency, 8);
         assert_eq!(cfg.peer.max_bandwidth_bytes_per_sec, 20 * 1024 * 1024);
         assert_eq!(cfg.peer.sync_timeout, Duration::from_secs(7));
         assert_eq!(cfg.peer.reconcile_interval, Duration::from_secs(12 * 3600));
+        assert_eq!(cfg.peer.two_pc_lease, Duration::from_secs(15));
+        assert_eq!(
+            cfg.storage.tombstone_max_age,
+            Duration::from_secs(14 * 86_400)
+        );
+        assert_eq!(cfg.storage.tombstone_max_entries, 50_000);
         assert_eq!(cfg.peer.congestion_control, PeerCongestionControl::Bbr);
         assert_eq!(cfg.auth_cache_ttl, Duration::from_secs(30));
 
@@ -1565,9 +1561,12 @@ mod tests {
         assert!(summary.ui.has_session_secret);
         assert!(summary.peer.enabled);
         assert_eq!(
-            summary.peer.cert_sha256_hex.as_deref(),
-            Some("aabbccdd00112233445566778899aabbccddeeff00112233445566778899aabb")
+            summary.peer.peers_file.as_deref(),
+            Some("/etc/megarest/peers.toml")
         );
+        assert_eq!(summary.peer.two_pc_lease_secs, 15);
+        assert_eq!(summary.storage.tombstone_max_age_secs, 14 * 86_400);
+        assert_eq!(summary.storage.tombstone_max_entries, 50_000);
         assert_eq!(summary.storage.min_free_bytes, 20 * 1024 * 1024 * 1024);
         assert_eq!(summary.storage.s3_stats_refresh_interval_secs, 120);
         let json = serde_json::to_string(&summary).unwrap();
@@ -1606,9 +1605,50 @@ mod tests {
         bad_peer_missing.insert("MEGAREST_PEER_ENABLED".into(), "true".into());
         assert!(Config::from_map(&bad_peer_missing).is_err());
 
-        let mut bad_pin = HashMap::new();
-        bad_pin.insert("MEGAREST_PEER_CERT_SHA256".into(), "not-hex".into());
-        assert!(Config::from_map(&bad_pin).is_err());
+        let mut bad_peer_no_file = HashMap::new();
+        bad_peer_no_file.insert("MEGAREST_PEER_ENABLED".into(), "true".into());
+        bad_peer_no_file.insert("MEGAREST_PEER_TLS_CERT_FILE".into(), "/etc/megarest/peer.crt".into());
+        bad_peer_no_file.insert("MEGAREST_PEER_TLS_KEY_FILE".into(), "/etc/megarest/peer.key".into());
+        let err = Config::from_map(&bad_peer_no_file).unwrap_err();
+        assert!(
+            err.contains("MEGAREST_PEERS_FILE"),
+            "unexpected error for missing MEGAREST_PEERS_FILE: {err}"
+        );
+
+        let mut legacy_endpoint = bad_peer_no_file.clone();
+        legacy_endpoint.insert("MEGAREST_PEER_ENDPOINT".into(), "peer.example:18443".into());
+        let err_ep = Config::from_map(&legacy_endpoint).unwrap_err();
+        assert!(
+            err_ep.contains("megarest peer migrate"),
+            "expected migration hint for legacy endpoint: {err_ep}"
+        );
+
+        let mut legacy_pin = bad_peer_no_file.clone();
+        legacy_pin.insert(
+            "MEGAREST_PEER_CERT_SHA256".into(),
+            "AABBCCDD00112233445566778899AABBCCDDEEFF00112233445566778899AABB".into(),
+        );
+        let err_pin = Config::from_map(&legacy_pin).unwrap_err();
+        assert!(
+            err_pin.contains("megarest peer migrate"),
+            "expected migration hint for legacy cert pin: {err_pin}"
+        );
+
+        let mut zero_lease = HashMap::new();
+        zero_lease.insert("MEGAREST_PEER_2PC_LEASE".into(), "0s".into());
+        assert!(Config::from_map(&zero_lease).is_err());
+
+        let mut bad_tomb_entries = HashMap::new();
+        bad_tomb_entries.insert("MEGAREST_PEER_TOMBSTONE_MAX_ENTRIES".into(), "nope".into());
+        assert!(Config::from_map(&bad_tomb_entries).is_err());
+
+        let def_peer = Config::from_map(&HashMap::new()).unwrap();
+        assert_eq!(def_peer.peer.two_pc_lease, DEFAULT_PEER_2PC_LEASE);
+        assert_eq!(def_peer.storage.tombstone_max_age, DEFAULT_TOMBSTONE_MAX_AGE);
+        assert_eq!(
+            def_peer.storage.tombstone_max_entries,
+            DEFAULT_TOMBSTONE_MAX_ENTRIES
+        );
 
         let mut bw = HashMap::new();
         bw.insert("MEGAREST_PEER_MAX_BANDWIDTH".into(), "50MiB/SEC".into());
@@ -1681,12 +1721,9 @@ mod tests {
         // Disallowed alongside PEER_ENABLED=true
         let mut peer_combo = base.clone();
         peer_combo.insert("MEGAREST_PEER_ENABLED".into(), "true".into());
+        peer_combo.insert("MEGAREST_PEERS_FILE".into(), "/etc/megarest/peers.toml".into());
         peer_combo.insert("MEGAREST_PEER_TLS_CERT_FILE".into(), "/tmp/p.crt".into());
         peer_combo.insert("MEGAREST_PEER_TLS_KEY_FILE".into(), "/tmp/p.key".into());
-        peer_combo.insert(
-            "MEGAREST_PEER_CERT_SHA256".into(),
-            "AABBCCDD00112233445566778899AABBCCDDEEFF00112233445566778899AABB".into(),
-        );
         assert!(Config::from_map(&peer_combo).is_err());
     }
 

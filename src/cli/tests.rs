@@ -839,7 +839,7 @@ fn peer_cli_keygen_init_and_prometheus_metrics() {
     .unwrap();
     let txt1 = String::from_utf8(out1).unwrap();
     assert!(txt1.contains("ML-DSA-65"));
-    assert!(txt1.contains("MEGAREST_PEER_CERT_SHA256="));
+    assert!(txt1.contains("cert_sha256 = \""));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -918,18 +918,18 @@ fn peer_cli_keygen_init_and_prometheus_metrics() {
     .unwrap();
     let cert_info = crate::x509::from_certified_key(&ck).unwrap();
     telemetry::refresh_peer_metrics(&PeerLinkStatus {
+        peer_name: "peer-b".to_string(),
+        peer_node_name: "peer-b".to_string(),
         state: PeerConnectionState::Connected,
-        node_id_hex: "00112233".to_string(),
-        cluster_epoch: 3,
-        standalone_mode: true,
+        local_node_id_hex: "00112233".to_string(),
         local_addrs: vec![],
         configured_endpoint: None,
         remote_addr: None,
         peer_node_id_hex: None,
-        peer_cluster_epoch: Some(3),
-        peer_standalone_mode: Some(false),
         local_cert: cert_info,
         peer_cert: None,
+        peer_group_hellos: vec![],
+        sync_config: "bidirectional".to_string(),
         connected_since_unix: Some(1_700_000_000),
         last_ping_unix: Some(1_700_000_005),
         rtt_ms: Some(12.5),
@@ -1013,8 +1013,8 @@ fn peer_cli_keygen_init_and_prometheus_metrics() {
     for line in [
         "megarest_peer_connected 1",
         "megarest_peer_rtt_seconds 0.0125",
-        "megarest_peer_cluster_epoch 3",
-        "megarest_peer_standalone_mode 1",
+        "megarest_peer_cluster_epoch 0",
+        "megarest_peer_standalone_mode 0",
         "megarest_peer_needs_rebootstrap 0",
         "megarest_peer_config_version 7",
         "megarest_peer_config_conflict 1",

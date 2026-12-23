@@ -499,7 +499,11 @@ pub async fn run_peer_async_with_io<R: BufRead, W: Write>(
             writeln!(out, "  certificate: {}", cert_p.display())?;
             writeln!(out, "  private_key: {}", key_p.display())?;
             writeln!(out, "  expires:     {}", cert.info.not_after_rfc3339)?;
-            writeln!(out, "MEGAREST_PEER_CERT_SHA256={}", cert.sha256_hex)?;
+            writeln!(out, "  cert_sha256: {}", cert.sha256_hex)?;
+            writeln!(out, "\nAdd to peers.toml on remote peers:")?;
+            writeln!(out, "  [[peers]]")?;
+            writeln!(out, "  name = \"{cn}\"")?;
+            writeln!(out, "  cert_sha256 = \"{}\"", cert.sha256_hex)?;
         }
         PeerCommand::Init { base_path } => {
             let store = PeerStateStore::init_on_base_path(&base_path).map_err(|e| {
@@ -685,6 +689,15 @@ pub async fn run_peer_async_with_io<R: BufRead, W: Write>(
                 if conn.json {
                     serde_json::to_writer_pretty(&mut *out, &val)?;
                     writeln!(out)?;
+                } else if let Some(groups) = val.get("groups").and_then(|v| v.as_array()) {
+                    writeln!(
+                        out,
+                        "Rebootstrap complete: groups={}, cluster_epoch={}",
+                        groups.len(),
+                        val.get("cluster_epoch")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0),
+                    )?;
                 } else {
                     writeln!(
                         out,

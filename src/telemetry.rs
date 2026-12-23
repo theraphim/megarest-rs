@@ -840,11 +840,17 @@ pub fn refresh_peer_metrics(status: &crate::peer::PeerLinkStatus) {
     } else {
         0.0
     };
+    let max_group_epoch = status
+        .peer_group_hellos
+        .iter()
+        .map(|g| g.group_epoch)
+        .max()
+        .unwrap_or(0);
     metrics::gauge!("megarest_peer_connected").set(connected);
     metrics::gauge!("megarest_peer_rtt_seconds").set(status.rtt_ms.unwrap_or(0.0) / 1000.0);
-    metrics::gauge!("megarest_peer_cluster_epoch").set(status.cluster_epoch as f64);
-    metrics::gauge!("megarest_peer_standalone_mode")
-        .set(if status.standalone_mode { 1.0 } else { 0.0 });
+    // Milestone 2 compat; Phase 19 replaces these node-global gauges with per-group/per-peer metrics.
+    metrics::gauge!("megarest_peer_cluster_epoch").set(max_group_epoch as f64);
+    metrics::gauge!("megarest_peer_standalone_mode").set(0.0);
     metrics::gauge!("megarest_peer_needs_rebootstrap").set(needs_rebootstrap);
     metrics::gauge!("megarest_peer_config_version").set(status.config_version as f64);
     metrics::gauge!("megarest_peer_config_conflict").set(
@@ -904,6 +910,36 @@ pub fn refresh_peer_metrics(status: &crate::peer::PeerLinkStatus) {
     metrics::gauge!("megarest_peer_udp_socket_rmem_alloc_bytes").set(ss.rmem_alloc_bytes as f64);
     metrics::gauge!("megarest_peer_udp_socket_wmem_alloc_bytes").set(ss.wmem_alloc_bytes as f64);
     metrics::gauge!("megarest_peer_udp_socket_drops").set(ss.drops as f64);
+}
+
+/// Synchronizes memory-only peer gauges from all configured peer slots (Milestone 2 compat;
+/// Phase 19 replaces these node-global gauges with per-`peer` labels).
+pub fn refresh_all_peer_metrics(statuses: &[crate::peer::PeerLinkStatus]) {
+    use crate::peer::PeerConnectionState;
+    if let Some(primary) = statuses
+        .iter()
+        .find(|s| s.state == PeerConnectionState::Connected)
+        .or_else(|| statuses.first())
+    {
+        refresh_peer_metrics(primary);
+        let any_connected = statuses
+            .iter()
+            .any(|s| s.state == PeerConnectionState::Connected);
+        let any_rebootstrap = statuses
+            .iter()
+            .any(|s| s.state == PeerConnectionState::NeedsRebootstrap);
+        let any_conflict = statuses
+            .iter()
+            .any(|s| s.config_conflict || s.ui_users_conflict);
+        metrics::gauge!("megarest_peer_connected").set(if any_connected { 1.0 } else { 0.0 });
+        metrics::gauge!("megarest_peer_needs_rebootstrap")
+            .set(if any_rebootstrap { 1.0 } else { 0.0 });
+        metrics::gauge!("megarest_peer_config_conflict").set(if any_conflict { 1.0 } else { 0.0 });
+    } else {
+        let _ = init_prometheus();
+        metrics::gauge!("megarest_peer_connected").set(0.0);
+        metrics::gauge!("megarest_peer_needs_rebootstrap").set(0.0);
+    }
 }
 
 /// Synchronizes `FetchBlob` pipeline in-flight, chunk, and stage duration metrics.

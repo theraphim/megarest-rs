@@ -28,7 +28,9 @@ use crate::http::{
     spawn_plain_tcp_listener_with_policy, spawn_tls_tcp_listener_with_policy,
     spawn_unix_listener_with_policy,
 };
-use crate::peer::{PeerReplicationEngine, PeerRpcHandler, PeerTransport, PeersConfig};
+use crate::peer::{
+    GroupHellosFn, PeerReplicationEngine, PeerRpcHandler, PeerTransport, PeersConfig,
+};
 use crate::reload::{AsyncReloadHookFn, ReloadTrigger, Reloader};
 use crate::storage::fd_cache::statvfs;
 use crate::storage::multi_repo::StorageManager;
@@ -429,6 +431,27 @@ pub async fn serve(
     ]);
 
     let peer_state = open_peer_state_if_enabled(&cfg)?;
+    let (peers_handle, local_node_name): (Arc<ArcSwap<Option<PeersConfig>>>, Option<String>) =
+        if cfg.peer.enabled {
+            let peers_path = cfg
+                .peer
+                .peers_file
+                .as_deref()
+                .ok_or("MEGAREST_PEER_ENABLED=true requires MEGAREST_PEERS_FILE")?;
+            let peers_cfg = PeersConfig::load_from_file(peers_path).map_err(|e| {
+                format!(
+                    "failed to load MEGAREST_PEERS_FILE {}: {e}",
+                    peers_path.display()
+                )
+            })?;
+            let node_name = peers_cfg.node_name.clone();
+            (
+                Arc::new(ArcSwap::from_pointee(Some(peers_cfg))),
+                Some(node_name),
+            )
+        } else {
+            (Arc::new(ArcSwap::from_pointee(None)), None)
+        };
     let mut validator = ConfigValidator::new(
         cfg.storage.base_path.clone(),
         cfg.storage.pack_target_size,
@@ -438,20 +461,8 @@ pub async fn serve(
         cfg.storage.bcachefs_default_schedule,
         cfg.storage.bcachefs_default_retention.clone(),
     );
-    if cfg.peer.enabled
-        && let Some(ref peers_path) = cfg.peer.peers_file
-    {
-        let peers_cfg = PeersConfig::load_from_file(peers_path).map_err(|e| {
-            format!(
-                "failed to load MEGAREST_PEERS_FILE {}: {e}",
-                peers_path.display()
-            )
-        })?;
-        let local_node_name = peers_cfg.node_name.clone();
-        validator = validator.with_peers_config(
-            Some(local_node_name),
-            Arc::new(ArcSwap::from_pointee(Some(peers_cfg))),
-        );
+    if local_node_name.is_some() {
+        validator = validator.with_peers_config(local_node_name, Arc::clone(&peers_handle));
     }
     let config_store = if let Some(ref s3_cfg) = cfg.config_s3 {
         ConfigStore::s3_from_config(s3_cfg, validator)?
@@ -579,41 +590,66 @@ pub async fn serve(
     let (peer_transport, peer_replicator) = if let Some(ref ps) = peer_state {
         let free_storage = Arc::clone(&storage);
         let free_fn = Arc::new(move || free_storage.cached_free_bytes());
-        let groups_auth = Arc::clone(&auth);
-        let groups_fn = Arc::new(move || {
-            groups_auth
-                .snapshot()
-                .groups
-                .values()
-                .filter(|g| g.is_hosted() && g.has_any_replication())
-                .map(|g| g.name.clone())
-                .collect()
-        });
         let repl = PeerReplicationEngine::new(
+            cfg.peer.clone(),
+            Arc::clone(&peers_handle),
+            Arc::clone(ps),
             Arc::clone(&storage),
             Arc::clone(&auth),
-            Arc::clone(ps),
-            cfg.peer.clone(),
-            root_cancel.child_token(),
         );
-        repl.attach_config_sync(&config_store, &reloader);
+        repl.attach_config_sync(Arc::clone(&config_store), Arc::clone(&reloader));
         config_store.attach_peer_replicator(&repl);
+        let repl_for_hello = Arc::downgrade(&repl);
+        let group_hellos_fn: GroupHellosFn = Arc::new(move |peer_name: &str| {
+            repl_for_hello
+                .upgrade()
+                .map(|r| r.build_group_hellos_for_peer(peer_name))
+                .unwrap_or_default()
+        });
         let pt = PeerTransport::start(
             cfg.peer.clone(),
+            Arc::clone(&peers_handle),
             Arc::clone(ps),
             std::mem::take(&mut listeners.peer_udp),
             free_fn,
-            groups_fn,
+            group_hellos_fn,
             Arc::clone(&repl) as Arc<dyn PeerRpcHandler>,
             root_cancel.child_token(),
-        )?;
+        )
+        .await?;
         repl.attach_transport(&pt);
         repl.spawn_background_tasks().await;
+        if let Some(peers_path) = cfg.peer.peers_file.clone() {
+            let hook_pt = Arc::clone(&pt);
+            let hook_repl = Arc::clone(&repl);
+            reloader.register_pre_config_hook(
+                "peers",
+                Arc::new(move || {
+                    let path = peers_path.clone();
+                    let pt = Arc::clone(&hook_pt);
+                    let repl = Arc::clone(&hook_repl);
+                    Box::pin(async move {
+                        let new_peers = PeersConfig::load_from_file(&path)
+                            .map_err(|e| format!("load peers file {}: {e}", path.display()))?;
+                        let diff = pt.reload_peers(&new_peers).await?;
+                        repl.on_peers_reloaded();
+                        Ok(format!(
+                            "reloaded {} peers (added={}, removed={}, repinned={}, endpoint_changed={}, policy_updated={})",
+                            new_peers.peers.len(),
+                            diff.added.len(),
+                            diff.removed.len(),
+                            diff.repinned.len(),
+                            diff.endpoint_changed.len(),
+                            diff.policy_updated.len()
+                        ))
+                    })
+                }),
+            );
+        }
         tracing::info!(
-            node_id = %pt.status().node_id_hex,
-            cluster_epoch = pt.status().cluster_epoch,
+            node_id = %hex::encode(ps.node_meta().node_id),
+            configured_peers = pt.peer_names().len(),
             local_addrs = ?pt.local_addrs(),
-            endpoint = ?cfg.peer.endpoint,
             "started PQC QUIC peer transport and replication engine"
         );
         (Some(pt), Some(repl))
@@ -628,7 +664,7 @@ pub async fn serve(
     let upkeep_hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         telemetry::refresh_storage_metrics(&upkeep_storage, &upkeep_auth);
         if let Some(ref pt) = upkeep_peer {
-            telemetry::refresh_peer_metrics(&pt.status());
+            telemetry::refresh_all_peer_metrics(&pt.all_statuses());
         }
         if let Some(ref repl) = upkeep_repl {
             telemetry::refresh_replication_metrics(&repl.metrics_snapshot());

@@ -12,7 +12,9 @@ use parking_lot::RwLock;
 use serde::Serialize;
 
 use crate::auth::AuthStore;
-use crate::config_store::{ConfigBackendKind, ConfigStore, ConfigTarget, ConfigValidator};
+use crate::config_store::{
+    ConfigBackendKind, ConfigDocSnapshot, ConfigStore, ConfigTarget, ConfigValidator,
+};
 use crate::http::DynamicCertResolver;
 use crate::http::ranges::format_rfc3339_ns;
 use crate::storage::multi_repo::StorageManager;
@@ -100,6 +102,7 @@ pub struct Reloader {
     storage: Arc<StorageManager>,
     config_store: Arc<ConfigStore>,
     tls: Option<(Arc<DynamicCertResolver>, PathBuf, PathBuf)>,
+    pre_config_hooks: parking_lot::Mutex<Vec<NamedHook>>,
     extra_hooks: parking_lot::Mutex<Vec<NamedHook>>,
     reload_lock: tokio::sync::Mutex<()>,
     state: RwLock<ReloadState>,
@@ -197,6 +200,7 @@ impl Reloader {
             storage,
             config_store,
             tls,
+            pre_config_hooks: parking_lot::Mutex::new(Vec::new()),
             extra_hooks: parking_lot::Mutex::new(Vec::new()),
             reload_lock: tokio::sync::Mutex::new(()),
             state: RwLock::new(ReloadState {
@@ -224,6 +228,15 @@ impl Reloader {
         &self.config_store
     }
 
+    /// Registers an additional asynchronous reload callback run BEFORE `config.toml` reload
+    /// on `Startup`, `SIGHUP`, and UI triggers (e.g. `peers.toml`).
+    pub fn register_pre_config_hook(&self, name: impl Into<String>, hook: AsyncReloadHookFn) {
+        self.pre_config_hooks.lock().push(NamedHook {
+            name: name.into(),
+            hook: HookKind::Async(hook),
+        });
+    }
+
     /// Registers an additional synchronous reload callback.
     pub fn register_hook(&self, name: impl Into<String>, hook: ReloadHookFn) {
         self.extra_hooks.lock().push(NamedHook {
@@ -244,18 +257,69 @@ impl Reloader {
         self.state.read().clone()
     }
 
-    /// Runs a serialized reload across `config.toml`, S3/local group backends, extra hooks,
-    /// and TLS PEM files. Failing components leave previous valid state intact.
+    /// Runs a serialized reload across pre-config hooks, `config.toml`, S3/local group backends,
+    /// extra hooks, and TLS PEM files. Failing components leave previous valid state intact.
+    ///
+    /// Outbound peer config pushes execute strictly after releasing `reload_lock` to avoid
+    /// lock-order inversion with `PeerReplicationEngine::config_sync_lock`.
     pub async fn reload(&self, trigger: ReloadTrigger) -> ReloadRecord {
-        let _guard = self.reload_lock.lock().await;
+        let reload_guard = self.reload_lock.lock().await;
         let t0 = Instant::now();
         let timestamp_ns = now_unix_ns();
         let timestamp_rfc3339 = format_rfc3339_ns(timestamp_ns as i64);
         let mut errors = Vec::new();
+        let mut extra_hooks_results = Vec::new();
 
-        let (groups_count, global_users_count, config_result) =
+        if matches!(
+            trigger,
+            ReloadTrigger::Sighup | ReloadTrigger::Ui | ReloadTrigger::Startup
+        ) {
+            let pre_hooks: Vec<(String, HookKind)> = self
+                .pre_config_hooks
+                .lock()
+                .iter()
+                .map(|h| (h.name.clone(), h.hook.clone()))
+                .collect();
+            for (name, hook) in pre_hooks {
+                let hook_res = match hook {
+                    HookKind::Sync(cb) => cb(),
+                    HookKind::Async(cb) => cb().await,
+                };
+                match hook_res {
+                    Ok(detail) => {
+                        tracing::info!(
+                            hook = %name,
+                            trigger = trigger.as_str(),
+                            detail = %detail,
+                            "pre-config reload hook complete"
+                        );
+                        extra_hooks_results.push(ReloadItemResult {
+                            name,
+                            ok: true,
+                            detail,
+                        });
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            hook = %name,
+                            error = %err,
+                            trigger = trigger.as_str(),
+                            "pre-config reload hook failed; keeping previous state"
+                        );
+                        errors.push(format!("{name}: {err}"));
+                        extra_hooks_results.push(ReloadItemResult {
+                            name,
+                            ok: false,
+                            detail: err,
+                        });
+                    }
+                }
+            }
+        }
+
+        let (groups_count, global_users_count, config_result, config_snap_to_push) =
             match self.reload_auth_and_groups(trigger).await {
-                Ok((g_cnt, u_cnt)) => {
+                Ok((g_cnt, u_cnt, cfg_snap_opt)) => {
                     tracing::info!(
                         groups = g_cnt,
                         global_users = u_cnt,
@@ -270,6 +334,7 @@ impl Reloader {
                             ok: true,
                             detail: format!("loaded {g_cnt} groups, {u_cnt} global users"),
                         },
+                        cfg_snap_opt,
                     )
                 }
                 Err(err) => {
@@ -288,6 +353,7 @@ impl Reloader {
                             ok: false,
                             detail: err,
                         },
+                        None,
                     )
                 }
             };
@@ -298,7 +364,7 @@ impl Reloader {
             .iter()
             .map(|h| (h.name.clone(), h.hook.clone()))
             .collect();
-        let mut extra_hooks_results = Vec::with_capacity(hooks.len());
+        extra_hooks_results.reserve(hooks.len());
         let mut ui_users_hook_ok = false;
         for (name, hook) in hooks {
             let hook_res = match hook {
@@ -339,15 +405,15 @@ impl Reloader {
             }
         }
 
-        if ui_users_hook_ok
+        let ui_users_snap_to_push = if ui_users_hook_ok
             && matches!(trigger, ReloadTrigger::Sighup | ReloadTrigger::Ui)
             && self.config_store.backend_kind() == ConfigBackendKind::Quic
-            && let Ok(ui_snap) = self.config_store.load(ConfigTarget::UiUsers).await
+            && !self.config_store.is_read_only()
         {
-            self.config_store
-                .record_manual_reload_and_push(ConfigTarget::UiUsers, &ui_snap)
-                .await;
-        }
+            self.config_store.load(ConfigTarget::UiUsers).await.ok()
+        } else {
+            None
+        };
 
         let mut new_tls_cert: Option<Option<TlsCertInfo>> = None;
         let mut new_tls_cert_err: Option<Option<String>> = None;
@@ -414,28 +480,49 @@ impl Reloader {
             ok,
         };
 
-        let mut st = self.state.write();
-        st.last_reload_at_ns = timestamp_ns;
-        st.last_reload_at_rfc3339 = timestamp_rfc3339;
-        st.last_trigger = trigger;
-        st.last_reload_ok = ok;
-        st.last_reload_error = last_reload_error;
-        st.groups_count = groups_count;
-        st.global_users_count = global_users_count;
-        if let Some(c) = new_tls_cert {
-            st.tls_cert = c;
+        {
+            let mut st = self.state.write();
+            st.last_reload_at_ns = timestamp_ns;
+            st.last_reload_at_rfc3339 = timestamp_rfc3339;
+            st.last_trigger = trigger;
+            st.last_reload_ok = ok;
+            st.last_reload_error = last_reload_error;
+            st.groups_count = groups_count;
+            st.global_users_count = global_users_count;
+            if let Some(c) = new_tls_cert {
+                st.tls_cert = c;
+            }
+            if let Some(e) = new_tls_cert_err {
+                st.tls_cert_error = e;
+            }
+            if st.history.len() >= MAX_RELOAD_HISTORY {
+                st.history.pop_front();
+            }
+            st.history.push_back(record.clone());
         }
-        if let Some(e) = new_tls_cert_err {
-            st.tls_cert_error = e;
+
+        // Release reload_lock BEFORE outbound peer config pushes so inbound Peer reloads
+        // cannot deadlock with PeerReplicationEngine::config_sync_lock.
+        drop(reload_guard);
+
+        if let Some(cfg_snap) = config_snap_to_push {
+            self.config_store
+                .record_manual_reload_and_push(ConfigTarget::Config, &cfg_snap)
+                .await;
         }
-        if st.history.len() >= MAX_RELOAD_HISTORY {
-            st.history.pop_front();
+        if let Some(ui_snap) = ui_users_snap_to_push {
+            self.config_store
+                .record_manual_reload_and_push(ConfigTarget::UiUsers, &ui_snap)
+                .await;
         }
-        st.history.push_back(record.clone());
+
         record
     }
 
-    async fn reload_auth_and_groups(&self, trigger: ReloadTrigger) -> Result<(usize, usize), String> {
+    async fn reload_auth_and_groups(
+        &self,
+        trigger: ReloadTrigger,
+    ) -> Result<(usize, usize, Option<ConfigDocSnapshot>), String> {
         let snap = self
             .config_store
             .load(ConfigTarget::Config)
@@ -458,14 +545,15 @@ impl Reloader {
             .map_err(|e| format!("sync storage groups failed: {e}"))?;
         let _new_gen = self.auth.reload(compiled);
 
-        if matches!(trigger, ReloadTrigger::Sighup | ReloadTrigger::Ui)
+        let snap_to_push = if matches!(trigger, ReloadTrigger::Sighup | ReloadTrigger::Ui)
             && self.config_store.backend_kind() == ConfigBackendKind::Quic
+            && !self.config_store.is_read_only()
         {
-            self.config_store
-                .record_manual_reload_and_push(ConfigTarget::Config, &snap)
-                .await;
-        }
-        Ok((g_cnt, u_cnt))
+            Some(snap)
+        } else {
+            None
+        };
+        Ok((g_cnt, u_cnt, snap_to_push))
     }
 }
 
@@ -569,6 +657,110 @@ mod tests {
             .verify_request("hosts", "alice", "pass-v2", RequiredPerm::ReadWrite)
             .await
             .is_ok());
+
+        storage.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pre_config_hook_ordering_trigger_gating_and_failure_resilience() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_path = dir.path().join("data");
+        std::fs::create_dir_all(&base_path).unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let hash_v1 = bcrypt::hash("pass-v1", 4).unwrap();
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "[[users]]\nname = \"alice\"\npassword_hash = \"{hash_v1}\"\n\n[groups.hosts]\n"
+            ),
+        )
+        .unwrap();
+
+        let doc = AuthConfigFile::load(&cfg_path).unwrap();
+        let compiled = CompiledAuth::from_file_doc(&doc, &base_path, 1024 * 1024).unwrap();
+        let auth = Arc::new(AuthStore::new(compiled, Duration::from_secs(60)));
+        let storage_cfg = StorageConfig {
+            base_path: base_path.clone(),
+            min_free_bytes: 0,
+            ..StorageConfig::default()
+        };
+        let storage = Arc::new(StorageManager::open(storage_cfg, CancellationToken::new()).unwrap());
+        storage.sync_groups(&auth.snapshot(), false).await.unwrap();
+
+        let reloader = Reloader::new(
+            Arc::clone(&auth),
+            Arc::clone(&storage),
+            cfg_path.clone(),
+            1024 * 1024,
+            None,
+        );
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::<&'static str>::new()));
+        let fail_pre = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+        let ev_pre = Arc::clone(&events);
+        let fp = Arc::clone(&fail_pre);
+        reloader.register_pre_config_hook(
+            "peers",
+            Arc::new(move || {
+                let ev_pre = Arc::clone(&ev_pre);
+                let fp = Arc::clone(&fp);
+                Box::pin(async move {
+                    ev_pre.lock().push("pre");
+                    if fp.swap(false, Ordering::AcqRel) {
+                        Err("simulated invalid peers.toml".to_string())
+                    } else {
+                        Ok("peers ok".to_string())
+                    }
+                })
+            }),
+        );
+
+        let ev_post = Arc::clone(&events);
+        reloader.register_hook(
+            "post_check",
+            Arc::new(move || {
+                ev_post.lock().push("post");
+                Ok("post ok".to_string())
+            }),
+        );
+
+        // Failing pre-config hook records ok=false, keeps config reload succeeding.
+        let rec_fail = reloader.reload(ReloadTrigger::Sighup).await;
+        assert!(!rec_fail.ok);
+        assert!(rec_fail.config_result.ok);
+        assert_eq!(rec_fail.extra_hooks_results.len(), 2);
+        assert_eq!(rec_fail.extra_hooks_results[0].name, "peers");
+        assert!(!rec_fail.extra_hooks_results[0].ok);
+        assert_eq!(rec_fail.extra_hooks_results[1].name, "post_check");
+        assert!(rec_fail.extra_hooks_results[1].ok);
+        assert_eq!(*events.lock(), vec!["pre", "post"]);
+
+        // Ui and Startup triggers also run pre-config hooks before post hooks.
+        events.lock().clear();
+        let rec_ui = reloader.reload(ReloadTrigger::Ui).await;
+        assert!(rec_ui.ok);
+        assert_eq!(*events.lock(), vec!["pre", "post"]);
+
+        events.lock().clear();
+        let rec_startup = reloader.reload(ReloadTrigger::Startup).await;
+        assert!(rec_startup.ok);
+        assert_eq!(*events.lock(), vec!["pre", "post"]);
+
+        // Peer and S3Poll triggers skip pre-config hooks.
+        events.lock().clear();
+        let rec_peer = reloader.reload(ReloadTrigger::Peer).await;
+        assert!(rec_peer.ok);
+        assert_eq!(*events.lock(), vec!["post"]);
+
+        events.lock().clear();
+        let rec_s3 = reloader.reload(ReloadTrigger::S3Poll).await;
+        assert!(rec_s3.ok);
+        assert_eq!(*events.lock(), vec!["post"]);
+
+        // reload_lock is released after reload completes.
+        assert!(reloader.reload_lock.try_lock().is_ok());
 
         storage.shutdown().await;
     }

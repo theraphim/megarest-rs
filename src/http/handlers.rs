@@ -1157,7 +1157,7 @@ async fn dispatch_local(
         BackupTarget::RepoRoot => match *method {
             Method::POST => {
                 let res = if let Some(r) = write_repl {
-                    r.sync_create_repo(repo_key, pack_target_size).await
+                    r.sync_create_repo(repo_key).await
                 } else {
                     local
                         .create_repo(repo_key, pack_target_size)
@@ -1326,7 +1326,6 @@ async fn dispatch_local(
 
                     serve_local_blob_get(
                         repo_key,
-                        pack_target_size,
                         heal_repl,
                         guard,
                         obj_id,
@@ -1388,7 +1387,7 @@ async fn dispatch_local(
 
                         if obj_id.kind == ObjectKind::Config {
                             let t_store = Instant::now();
-                            let sync_res = r.sync_put_config(repo_key, pack_target_size, &data).await;
+                            let sync_res = r.sync_put_config(repo_key, Bytes::from(data)).await;
                             timings.storage = Some(t_store.elapsed());
                             match sync_res {
                                 Ok(()) => {
@@ -1463,7 +1462,7 @@ async fn dispatch_local(
                                 && let Some(r) = notify_repl
                             {
                                 let max_local = guard.max_local_seq().unwrap_or(0);
-                                r.notify_local_write(repo_key.clone(), max_local);
+                                r.notify_local_write(repo_key, max_local);
                             }
                             (
                                 Response::builder()
@@ -1526,7 +1525,7 @@ async fn dispatch_local(
                         } else {
                             drop(guard);
                             let t_store = Instant::now();
-                            let del_res = r.sync_delete_blob(repo_key, pack_target_size, &obj_id).await;
+                            let del_res = r.sync_delete_blob(repo_key, obj_id).await;
                             timings.storage = Some(t_store.elapsed());
                             return match del_res {
                                 Ok(_) => (
@@ -1616,7 +1615,6 @@ fn serve_full_or_partial_bytes(
 #[allow(clippy::too_many_arguments)]
 async fn serve_local_blob_get(
     repo_key: &ObjectRepo,
-    pack_target_size: u64,
     repl: Option<&PeerReplicationEngine>,
     guard: RepoGuard,
     obj_id: ObjectId,
@@ -1639,7 +1637,7 @@ async fn serve_local_blob_get(
             e @ (StorageError::Io(_) | StorageError::Corrupt(_) | StorageError::Format(_)),
         ) if obj_id.kind != ObjectKind::Locks => {
             if let Some(r) = repl
-                && r.heal_blob_from_peer(repo_key, pack_target_size, &obj_id)
+                && r.heal_blob_from_peer(repo_key, &obj_id, true)
                     .await
                     .is_ok()
             {

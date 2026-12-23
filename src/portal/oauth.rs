@@ -599,6 +599,12 @@ impl OAuthClient {
                     resp.headers_mut().extend(clear_state_hdrs);
                     return resp;
                 }
+                Err(invite::InviteRedeemError::ReadOnly(msg)) => {
+                    telemetry::record_portal_login(provider.kind.as_str(), "denied");
+                    let mut resp = error_response(method, StatusCode::FORBIDDEN, false, &msg);
+                    resp.headers_mut().extend(clear_state_hdrs);
+                    return resp;
+                }
                 Err(invite::InviteRedeemError::ConflictOrError(msg)) => {
                     tracing::warn!(provider = %provider.id, error = %msg, "SSO invite redemption conflict");
                     telemetry::record_portal_login(provider.kind.as_str(), "denied");
@@ -638,7 +644,13 @@ impl OAuthClient {
                     Some(clear_state_hdrs),
                 )
             }
-            Err(e) => {
+            Err(SsoResolveError::ReadOnly(msg)) => {
+                telemetry::record_portal_login(provider.kind.as_str(), "denied");
+                let mut resp = error_response(method, StatusCode::FORBIDDEN, false, &msg);
+                resp.headers_mut().extend(clear_state_hdrs);
+                resp
+            }
+            Err(SsoResolveError::Internal(e)) => {
                 tracing::error!(provider = %provider.id, error = %e, "failed persisting SSO pin");
                 telemetry::record_portal_login(provider.kind.as_str(), "error");
                 render_sso_error_redirect(
@@ -1035,12 +1047,17 @@ struct VerifiedExternalIdentity {
     display_hint: String,
 }
 
+enum SsoResolveError {
+    ReadOnly(String),
+    Internal(String),
+}
+
 async fn resolve_and_pin_sso_session(
     state: &AppState,
     auth_snap: &CompiledAuth,
     provider: &CompiledPortalProvider,
     identity: &VerifiedExternalIdentity,
-) -> Result<Option<(PortalSession, Vec<String>)>, String> {
+) -> Result<Option<(PortalSession, Vec<String>)>, SsoResolveError> {
     // 1. Exact immutable pinned identity lookup first.
     for pu in auth_snap.portal_users.values() {
         if pu.pinned_identities.iter().any(|p| p == &identity.pinned_id) {
@@ -1146,7 +1163,10 @@ async fn resolve_and_pin_sso_session(
             Err(ConfigStoreError::NotFound(_) | ConfigStoreError::Validation(_)) => {
                 return Ok(None);
             }
-            Err(e) => return Err(e.to_string()),
+            Err(err @ ConfigStoreError::ReadOnly(_)) => {
+                return Err(SsoResolveError::ReadOnly(err.to_string()));
+            }
+            Err(e) => return Err(SsoResolveError::Internal(e.to_string())),
         }
     }
 

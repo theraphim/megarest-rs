@@ -1,36 +1,45 @@
-//! Symmetric NAT-friendly QUIC peer transport (`megarest-peer-v1`) with dual-dial tie-breaking,
-//! epoch verification, keepalive health probes, and backoff reconnection.
+//! Multi-slot symmetric NAT-friendly QUIC peer transport (`megarest-peer-v2`) with
+//! hot-reloadable ML-DSA pin maps, dual-dial tie-breaking, per-group epoch verification,
+//! keepalive health probes, and backoff reconnection.
 
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use arc_swap::ArcSwap;
 use parking_lot::RwLock;
 use rand::Rng;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{Mutex, Notify, watch};
+use tokio::sync::{Mutex, Notify, broadcast};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::PeerConfig;
-use crate::storage::peer_state::PeerStateStore;
+use crate::storage::peer_state::{NodeMeta, PeerStateStore};
 use crate::storage::unix_now_secs;
-use crate::x509::{TlsCertInfo, parse_x509_leaf};
+use crate::x509::TlsCertInfo;
 
+use super::config::{PeerEntryConfig, PeersConfig};
 use super::tls::{
-    PEER_SNI, PEER_STREAM_PRIORITY_BULK, PEER_STREAM_PRIORITY_CONTROL, build_peer_quic_configs,
+    PEER_SNI, PEER_STREAM_PRIORITY_BULK, PEER_STREAM_PRIORITY_CONTROL, build_peer_client_config,
+    build_peer_server_config, extract_verified_peer_cert, load_local_peer_identity,
 };
 use super::wire::{
     BasicErrorResponse, HelloAck, HelloRequest, PROTOCOL_VERSION, PeerOp, PingRequest,
-    PingResponse, WireError, read_frame_header, read_typed_frame, write_frame_header,
+    PingResponse, WireError, WireGroupHello, read_frame_header, read_typed_frame,
+    write_frame_header,
 };
 
 const PEER_UDP_SOCKET_BUF_BYTES: usize = 8 * 1024 * 1024;
 const PEER_UDP_SOCKET_BUF_WARN_MIN: usize = 4 * 1024 * 1024;
+const PEER_EVENT_CHANNEL_CAPACITY: usize = 256;
+const PEER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) fn tune_peer_udp_socket(udp: &UdpSocket) {
     let sock = socket2::SockRef::from(udp);
@@ -61,7 +70,7 @@ pub(crate) fn tune_peer_udp_socket(udp: &UdpSocket) {
 }
 
 pub type FreeBytesFn = Arc<dyn Fn() -> u64 + Send + Sync>;
-pub type ReplicatedGroupsFn = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+pub type GroupHellosFn = Arc<dyn Fn(&str) -> Vec<WireGroupHello> + Send + Sync>;
 pub type RpcBoxFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -70,6 +79,23 @@ pub enum PeerConnectionState {
     Disconnected,
     Connected,
     NeedsRebootstrap,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerConnEvent {
+    pub peer_name: String,
+    pub peer_node_id: [u8; 16],
+    pub r#gen: u64,
+    pub state: PeerConnectionState,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PeersReloadDiff {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub repinned: Vec<String>,
+    pub endpoint_changed: Vec<String>,
+    pub policy_updated: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
@@ -301,18 +327,18 @@ fn aggregate_socket_stats(sockets: &[UdpSocket]) -> Option<PeerSocketStats> {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PeerLinkStatus {
+    pub peer_name: String,
+    pub peer_node_name: String,
     pub state: PeerConnectionState,
-    pub node_id_hex: String,
-    pub cluster_epoch: u64,
-    pub standalone_mode: bool,
+    pub local_node_id_hex: String,
     pub local_addrs: Vec<String>,
     pub configured_endpoint: Option<String>,
     pub remote_addr: Option<String>,
     pub peer_node_id_hex: Option<String>,
-    pub peer_cluster_epoch: Option<u64>,
-    pub peer_standalone_mode: Option<bool>,
     pub local_cert: TlsCertInfo,
     pub peer_cert: Option<TlsCertInfo>,
+    pub peer_group_hellos: Vec<WireGroupHello>,
+    pub sync_config: String,
     pub connected_since_unix: Option<u64>,
     pub last_ping_unix: Option<u64>,
     pub rtt_ms: Option<f64>,
@@ -334,9 +360,11 @@ pub struct PeerLinkStatus {
 
 #[derive(Debug, Error)]
 pub enum PeerError {
+    #[error("unknown peer {0:?}")]
+    UnknownPeer(String),
     #[error("peer is not connected")]
     NotConnected,
-    #[error("peer cluster epoch mismatch (rebootstrap required)")]
+    #[error("peer group epoch mismatch (rebootstrap required)")]
     NeedsRebootstrap,
     #[error("peer handshake rejected: {0}")]
     Handshake(String),
@@ -346,9 +374,11 @@ pub enum PeerError {
     Wire(#[from] WireError),
 }
 
-pub trait PeerRpcHandler: Send + Sync {
+pub trait PeerRpcHandler: Send + Sync + 'static {
     fn handle_stream<'a>(
         &'a self,
+        peer_name: &'a str,
+        peer_node_id: [u8; 16],
         op: PeerOp,
         header_json: Vec<u8>,
         send: quinn::SendStream,
@@ -362,6 +392,8 @@ pub struct DefaultPeerRpcHandler;
 impl PeerRpcHandler for DefaultPeerRpcHandler {
     fn handle_stream<'a>(
         &'a self,
+        _peer_name: &'a str,
+        _peer_node_id: [u8; 16],
         op: PeerOp,
         _header_json: Vec<u8>,
         mut send: quinn::SendStream,
@@ -389,7 +421,6 @@ struct ActiveConn {
     id: u64,
     conn: quinn::Connection,
     dir: ConnDirection,
-    #[cfg_attr(not(test), allow(dead_code))]
     peer_node_id: [u8; 16],
     accept_task: JoinHandle<()>,
 }
@@ -401,207 +432,23 @@ struct QuicRateTracker {
     last_rates: Option<PeerQuicRates>,
 }
 
-pub struct PeerTransport {
-    peer_cfg: PeerConfig,
-    peer_state: Arc<PeerStateStore>,
-    primary_endpoint: quinn::Endpoint,
-    client_cfg: quinn::ClientConfig,
-    all_endpoints: RwLock<Vec<quinn::Endpoint>>,
-    socket_probes: RwLock<Vec<UdpSocket>>,
-    local_addrs: Vec<SocketAddr>,
-    status: RwLock<PeerLinkStatus>,
+struct PeerSlot {
+    peer_name: String,
+    entry: RwLock<PeerEntryConfig>,
+    slot_cancel: CancellationToken,
     active_conn: Mutex<Option<ActiveConn>>,
-    quic_rate_tracker: parking_lot::Mutex<Option<QuicRateTracker>>,
-    next_conn_id: AtomicU64,
-    next_nonce: AtomicU64,
-    conn_event_gen: AtomicU64,
-    conn_events_tx: watch::Sender<(u64, PeerConnectionState)>,
-    conn_notify: Notify,
+    conn_connected: AtomicBool,
+    peer_node_id: RwLock<Option<[u8; 16]>>,
+    status: RwLock<PeerLinkStatus>,
+    conn_gen: AtomicU64,
     active_sync_repos: Arc<AtomicUsize>,
-    free_bytes_fn: FreeBytesFn,
-    replicated_groups_fn: ReplicatedGroupsFn,
-    rpc_handler: Arc<dyn PeerRpcHandler>,
-    cancel: CancellationToken,
-    tasks: Mutex<Vec<JoinHandle<()>>>,
+    quic_rate_tracker: parking_lot::Mutex<Option<QuicRateTracker>>,
+    dial_task: Mutex<Option<JoinHandle<()>>>,
+    ping_task: Mutex<Option<JoinHandle<()>>>,
+    conn_notify: Arc<Notify>,
 }
 
-impl PeerTransport {
-    /// Starts the PQC mTLS QUIC peer transport from optional systemd/configured UDP sockets
-    /// and/or an outbound `MEGAREST_PEER_ENDPOINT`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn start(
-        peer_cfg: PeerConfig,
-        peer_state: Arc<PeerStateStore>,
-        peer_udp_sockets: Vec<UdpSocket>,
-        free_bytes_fn: FreeBytesFn,
-        replicated_groups_fn: ReplicatedGroupsFn,
-        rpc_handler: Arc<dyn PeerRpcHandler>,
-        cancel: CancellationToken,
-    ) -> Result<Arc<Self>, String> {
-        let cert_path = peer_cfg
-            .tls_cert_file
-            .as_deref()
-            .ok_or("MEGAREST_PEER_TLS_CERT_FILE is required when peer transport starts")?;
-        let key_path = peer_cfg
-            .tls_key_file
-            .as_deref()
-            .ok_or("MEGAREST_PEER_TLS_KEY_FILE is required when peer transport starts")?;
-        let peer_sha256 = peer_cfg
-            .cert_sha256
-            .ok_or("MEGAREST_PEER_CERT_SHA256 is required when peer transport starts")?;
-
-        let (server_cfg, client_cfg, local_cert) = build_peer_quic_configs(
-            cert_path,
-            key_path,
-            peer_sha256,
-            peer_cfg.congestion_control,
-        )?;
-
-        let mut server_endpoints = Vec::new();
-        let mut local_addrs = Vec::new();
-
-        let mut sockets_for_probe = Vec::new();
-        for udp in peer_udp_sockets {
-            udp.set_nonblocking(true)
-                .map_err(|e| format!("peer UDP nonblocking: {e}"))?;
-            tune_peer_udp_socket(&udp);
-            if let Ok(cloned) = udp.try_clone() {
-                sockets_for_probe.push(cloned);
-            }
-            let ep = quinn::Endpoint::new(
-                quinn::EndpointConfig::default(),
-                Some(server_cfg.clone()),
-                udp,
-                Arc::new(quinn::TokioRuntime),
-            )
-            .map_err(|e| format!("quinn peer server endpoint: {e}"))?;
-            if let Ok(addr) = ep.local_addr() {
-                local_addrs.push(addr);
-            }
-            server_endpoints.push(ep);
-        }
-
-        let primary_endpoint = if let Some(first) = server_endpoints.first() {
-            let mut ep = first.clone();
-            ep.set_default_client_config(client_cfg.clone());
-            ep
-        } else {
-            let bind_addr = if peer_cfg
-                .endpoint
-                .as_deref()
-                .is_some_and(|e| e.trim_start().starts_with('['))
-            {
-                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-            } else {
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-            };
-            let udp = UdpSocket::bind(bind_addr)
-                .map_err(|e| format!("bind dial-only peer UDP socket {bind_addr}: {e}"))?;
-            udp.set_nonblocking(true)
-                .map_err(|e| format!("nonblocking dial-only peer UDP: {e}"))?;
-            tune_peer_udp_socket(&udp);
-            if let Ok(cloned) = udp.try_clone() {
-                sockets_for_probe.push(cloned);
-            }
-            let mut ep = quinn::Endpoint::new(
-                quinn::EndpointConfig::default(),
-                None,
-                udp,
-                Arc::new(quinn::TokioRuntime),
-            )
-            .map_err(|e| format!("quinn dial-only endpoint: {e}"))?;
-            ep.set_default_client_config(client_cfg.clone());
-            if let Ok(addr) = ep.local_addr() {
-                local_addrs.push(addr);
-            }
-            ep
-        };
-
-        let mut all_endpoints = if server_endpoints.is_empty() {
-            vec![primary_endpoint.clone()]
-        } else {
-            server_endpoints.clone()
-        };
-        if !all_endpoints.iter().any(|e| {
-            e.local_addr().ok() == primary_endpoint.local_addr().ok()
-        }) {
-            all_endpoints.push(primary_endpoint.clone());
-        }
-
-        let meta = peer_state.meta();
-        let initial_status = PeerLinkStatus {
-            state: PeerConnectionState::Disconnected,
-            node_id_hex: hex::encode(meta.node_id),
-            cluster_epoch: meta.cluster_epoch,
-            standalone_mode: meta.standalone_mode,
-            local_addrs: local_addrs.iter().map(ToString::to_string).collect(),
-            configured_endpoint: peer_cfg.endpoint.clone(),
-            remote_addr: None,
-            peer_node_id_hex: None,
-            peer_cluster_epoch: None,
-            peer_standalone_mode: None,
-            local_cert,
-            peer_cert: None,
-            connected_since_unix: None,
-            last_ping_unix: None,
-            rtt_ms: None,
-            remote_free_bytes: None,
-            quic_stats: None,
-            quic_rates: None,
-            socket_stats: aggregate_socket_stats(&sockets_for_probe),
-            last_error: None,
-            config_version: meta.config_version,
-            config_conflict: meta.config_conflict,
-            ui_users_version: meta.ui_users_version,
-            ui_users_conflict: meta.ui_users_conflict,
-            peer_config_meta: None,
-            peer_ui_users_meta: None,
-        };
-
-        let (conn_events_tx, _) = watch::channel((0u64, PeerConnectionState::Disconnected));
-        let transport = Arc::new(Self {
-            peer_cfg,
-            peer_state,
-            primary_endpoint,
-            client_cfg,
-            all_endpoints: RwLock::new(all_endpoints),
-            socket_probes: RwLock::new(sockets_for_probe),
-            local_addrs,
-            status: RwLock::new(initial_status),
-            active_conn: Mutex::new(None),
-            quic_rate_tracker: parking_lot::Mutex::new(None),
-            next_conn_id: AtomicU64::new(1),
-            next_nonce: AtomicU64::new(1),
-            conn_event_gen: AtomicU64::new(0),
-            conn_events_tx,
-            conn_notify: Notify::new(),
-            active_sync_repos: Arc::new(AtomicUsize::new(0)),
-            free_bytes_fn,
-            replicated_groups_fn,
-            rpc_handler,
-            cancel,
-            tasks: Mutex::new(Vec::new()),
-        });
-
-        let mut handles = Vec::new();
-        for ep in server_endpoints {
-            handles.push(tokio::spawn(Arc::clone(&transport).accept_loop(ep)));
-        }
-        if transport.peer_cfg.endpoint.is_some() {
-            handles.push(tokio::spawn(Arc::clone(&transport).dial_loop()));
-        }
-        handles.push(tokio::spawn(Arc::clone(&transport).ping_loop()));
-
-        if let Ok(mut guard) = transport.tasks.try_lock() {
-            *guard = handles;
-        }
-        Ok(transport)
-    }
-
-    pub fn local_addrs(&self) -> &[SocketAddr] {
-        &self.local_addrs
-    }
-
+impl PeerSlot {
     fn sample_quic_stats(&self, conn_id: u64, cur: PeerQuicStats) -> Option<PeerQuicRates> {
         const MIN_SAMPLE_WINDOW: Duration = Duration::from_secs(2);
         let now = Instant::now();
@@ -629,168 +476,336 @@ impl PeerTransport {
         }
     }
 
-    pub fn status(&self) -> PeerLinkStatus {
-        let meta = self.peer_state.meta();
-        let mut st = self.status.read().clone();
-        st.cluster_epoch = meta.cluster_epoch;
-        st.standalone_mode = meta.standalone_mode;
-        st.config_version = meta.config_version;
-        st.config_conflict = meta.config_conflict;
-        st.ui_users_version = meta.ui_users_version;
-        st.ui_users_conflict = meta.ui_users_conflict;
-        st.socket_stats = aggregate_socket_stats(&self.socket_probes.read());
-        if st.state == PeerConnectionState::Connected
-            && let Ok(guard) = self.active_conn.try_lock()
-            && let Some(active) = guard.as_ref()
-        {
-            let qs = PeerQuicStats::from_quinn(&active.conn.stats());
-            st.quic_rates = self.sample_quic_stats(active.id, qs);
-            st.quic_stats = Some(qs);
-        }
-        st
-    }
-
-    pub fn peer_target_meta(&self, is_ui_users: bool) -> Option<PeerTargetMeta> {
-        let st = self.status.read();
-        if is_ui_users {
-            st.peer_ui_users_meta
-        } else {
-            st.peer_config_meta
-        }
-    }
-
-    pub fn peer_node_id(&self) -> Option<[u8; 16]> {
-        let st = self.status.read();
-        let hex_str = st.peer_node_id_hex.as_deref()?;
-        let bytes = hex::decode(hex_str).ok()?;
-        bytes.try_into().ok()
-    }
-
-    pub fn update_peer_target_meta(&self, is_ui_users: bool, meta: PeerTargetMeta) {
+    fn mark_disconnected(&self, last_error: Option<String>) {
         let mut st = self.status.write();
-        if st.state == PeerConnectionState::Connected {
-            if is_ui_users {
-                st.peer_ui_users_meta = Some(meta);
+        st.state = PeerConnectionState::Disconnected;
+        st.remote_addr = None;
+        st.connected_since_unix = None;
+        st.rtt_ms = None;
+        st.peer_group_hellos.clear();
+        st.peer_config_meta = None;
+        st.peer_ui_users_meta = None;
+        st.quic_stats = None;
+        st.quic_rates = None;
+        if let Some(err) = last_error {
+            st.last_error = Some(err);
+        }
+    }
+}
+
+pub struct PeerTransport {
+    peers_config: Arc<ArcSwap<Option<PeersConfig>>>,
+    pin_map: Arc<ArcSwap<HashMap<[u8; 32], String>>>,
+    slots: RwLock<HashMap<String, Arc<PeerSlot>>>,
+    local_certs: Vec<CertificateDer<'static>>,
+    local_key: PrivateKeyDer<'static>,
+    local_cert_info: TlsCertInfo,
+    peer_cfg: PeerConfig,
+    peer_state: Arc<PeerStateStore>,
+    rpc_handler: Arc<dyn PeerRpcHandler>,
+    group_hellos_fn: GroupHellosFn,
+    free_bytes_fn: FreeBytesFn,
+    outbound_endpoint: quinn::Endpoint,
+    alt_dial_v4: parking_lot::Mutex<Option<quinn::Endpoint>>,
+    alt_dial_v6: parking_lot::Mutex<Option<quinn::Endpoint>>,
+    server_endpoints: RwLock<Vec<quinn::Endpoint>>,
+    socket_probes: RwLock<Vec<UdpSocket>>,
+    local_addrs: Vec<SocketAddr>,
+    accept_tasks: Mutex<Vec<JoinHandle<()>>>,
+    next_conn_id: AtomicU64,
+    next_nonce: AtomicU64,
+    next_event_gen: AtomicU64,
+    events_tx: broadcast::Sender<PeerConnEvent>,
+    cancel: CancellationToken,
+}
+
+impl PeerTransport {
+    /// Starts the multi-slot PQC mTLS QUIC peer transport (`megarest-peer-v2`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start(
+        peer_cfg: PeerConfig,
+        peers_config: Arc<ArcSwap<Option<PeersConfig>>>,
+        peer_state: Arc<PeerStateStore>,
+        peer_udp_sockets: Vec<UdpSocket>,
+        free_bytes_fn: FreeBytesFn,
+        group_hellos_fn: GroupHellosFn,
+        rpc_handler: Arc<dyn PeerRpcHandler>,
+        cancel: CancellationToken,
+    ) -> Result<Arc<Self>, String> {
+        let cert_path = peer_cfg
+            .tls_cert_file
+            .as_deref()
+            .ok_or("MEGAREST_PEER_TLS_CERT_FILE is required when peer transport starts")?;
+        let key_path = peer_cfg
+            .tls_key_file
+            .as_deref()
+            .ok_or("MEGAREST_PEER_TLS_KEY_FILE is required when peer transport starts")?;
+
+        let (local_certs, local_key, local_cert_info) =
+            load_local_peer_identity(cert_path, key_path)?;
+
+        let initial_peers_cfg = peers_config.load();
+        let initial_pin_map = (**initial_peers_cfg)
+            .as_ref()
+            .map(PeersConfig::pin_map)
+            .unwrap_or_default();
+        let pin_map = Arc::new(ArcSwap::from_pointee(initial_pin_map));
+
+        let server_cfg = build_peer_server_config(
+            local_certs.clone(),
+            local_key.clone_key(),
+            Arc::clone(&pin_map),
+            peer_cfg.congestion_control,
+        )?;
+
+        let mut server_endpoints = Vec::new();
+        let mut local_addrs = Vec::new();
+        let mut sockets_for_probe = Vec::new();
+
+        for udp in peer_udp_sockets {
+            udp.set_nonblocking(true)
+                .map_err(|e| format!("peer UDP nonblocking: {e}"))?;
+            tune_peer_udp_socket(&udp);
+            if let Ok(cloned) = udp.try_clone() {
+                sockets_for_probe.push(cloned);
+            }
+            let ep = quinn::Endpoint::new(
+                quinn::EndpointConfig::default(),
+                Some(server_cfg.clone()),
+                udp,
+                Arc::new(quinn::TokioRuntime),
+            )
+            .map_err(|e| format!("quinn peer server endpoint: {e}"))?;
+            if let Ok(addr) = ep.local_addr() {
+                local_addrs.push(addr);
+            }
+            server_endpoints.push(ep);
+        }
+
+        let outbound_endpoint = if let Some(first) = server_endpoints.first() {
+            first.clone()
+        } else {
+            let prefer_v6 = (**initial_peers_cfg).as_ref().is_some_and(|cfg| {
+                !cfg.peers.is_empty()
+                    && cfg.peers.iter().all(|p| {
+                        p.endpoint
+                            .as_deref()
+                            .is_some_and(|e| e.trim_start().starts_with('['))
+                    })
+            });
+            let bind_addr = if prefer_v6 {
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
             } else {
-                st.peer_config_meta = Some(meta);
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+            };
+            let udp = UdpSocket::bind(bind_addr)
+                .map_err(|e| format!("bind dial-only peer UDP socket {bind_addr}: {e}"))?;
+            udp.set_nonblocking(true)
+                .map_err(|e| format!("nonblocking dial-only peer UDP: {e}"))?;
+            tune_peer_udp_socket(&udp);
+            if let Ok(cloned) = udp.try_clone() {
+                sockets_for_probe.push(cloned);
+            }
+            let ep = quinn::Endpoint::new(
+                quinn::EndpointConfig::default(),
+                None,
+                udp,
+                Arc::new(quinn::TokioRuntime),
+            )
+            .map_err(|e| format!("quinn dial-only endpoint: {e}"))?;
+            if let Ok(addr) = ep.local_addr() {
+                local_addrs.push(addr);
+            }
+            ep
+        };
+
+        let node_meta = peer_state.node_meta();
+        let initial_socket_stats = aggregate_socket_stats(&sockets_for_probe);
+        let mut initial_slots = HashMap::new();
+        let mut slots_to_spawn = Vec::new();
+        if let Some(cfg) = (**initial_peers_cfg).as_ref() {
+            for entry in &cfg.peers {
+                let slot = Arc::new(build_peer_slot(
+                    entry,
+                    &node_meta,
+                    &local_addrs,
+                    &local_cert_info,
+                    initial_socket_stats,
+                    cancel.child_token(),
+                ));
+                initial_slots.insert(entry.name.clone(), Arc::clone(&slot));
+                slots_to_spawn.push(slot);
             }
         }
-    }
+        drop(initial_peers_cfg);
 
-    pub fn is_connected(&self) -> bool {
-        self.status.read().state == PeerConnectionState::Connected
-    }
+        let (events_tx, _) = broadcast::channel(PEER_EVENT_CHANNEL_CAPACITY);
+        let transport = Arc::new(Self {
+            peers_config,
+            pin_map,
+            slots: RwLock::new(initial_slots),
+            local_certs,
+            local_key,
+            local_cert_info,
+            peer_cfg,
+            peer_state,
+            rpc_handler,
+            group_hellos_fn,
+            free_bytes_fn,
+            outbound_endpoint,
+            alt_dial_v4: parking_lot::Mutex::new(None),
+            alt_dial_v6: parking_lot::Mutex::new(None),
+            server_endpoints: RwLock::new(server_endpoints.clone()),
+            socket_probes: RwLock::new(sockets_for_probe),
+            local_addrs,
+            accept_tasks: Mutex::new(Vec::new()),
+            next_conn_id: AtomicU64::new(1),
+            next_nonce: AtomicU64::new(1),
+            next_event_gen: AtomicU64::new(0),
+            events_tx,
+            cancel,
+        });
 
-    pub fn subscribe_connection_events(&self) -> watch::Receiver<(u64, PeerConnectionState)> {
-        self.conn_events_tx.subscribe()
-    }
-
-    pub fn active_sync_repos_counter(&self) -> &Arc<AtomicUsize> {
-        &self.active_sync_repos
-    }
-
-    pub fn peer_state(&self) -> &Arc<PeerStateStore> {
-        &self.peer_state
-    }
-
-    pub fn peer_config(&self) -> &PeerConfig {
-        &self.peer_cfg
-    }
-
-    /// Force-closes any active connection and enters `Disconnected` after a local epoch bump.
-    pub async fn force_disconnect_for_epoch_change(&self, reason: &[u8]) {
-        {
-            let mut guard = self.active_conn.lock().await;
-            if let Some(active) = guard.take() {
-                active.conn.close(2u32.into(), reason);
-                active.accept_task.abort();
-            }
+        let mut accept_handles = Vec::with_capacity(server_endpoints.len());
+        for ep in server_endpoints {
+            accept_handles.push(tokio::spawn(Arc::clone(&transport).accept_loop(ep)));
         }
-        {
-            let mut st = self.status.write();
-            st.state = PeerConnectionState::Disconnected;
-            st.remote_addr = None;
-            st.connected_since_unix = None;
-            st.rtt_ms = None;
-            st.peer_cluster_epoch = None;
-            st.peer_config_meta = None;
-            st.peer_ui_users_meta = None;
-            st.quic_stats = None;
-            st.quic_rates = None;
-            st.last_error = Some("local cluster epoch bumped".to_string());
+        *transport.accept_tasks.lock().await = accept_handles;
+
+        for slot in slots_to_spawn {
+            transport.spawn_slot_tasks(slot).await;
         }
-        let conn_gen = self.conn_event_gen.load(Ordering::Relaxed);
-        let _ = self
-            .conn_events_tx
-            .send_replace((conn_gen, PeerConnectionState::Disconnected));
-        self.conn_notify.notify_waiters();
+
+        Ok(transport)
     }
 
-    /// Clears `NeedsRebootstrap` state after adopting peer epoch and wakes `dial_loop` to reconnect.
-    pub async fn reset_rebootstrap_state(&self) {
-        {
-            let mut guard = self.active_conn.lock().await;
-            if let Some(active) = guard.take() {
-                active.conn.close(0u32.into(), b"rebootstrap");
-                active.accept_task.abort();
-            }
-        }
-        {
-            let mut st = self.status.write();
-            st.state = PeerConnectionState::Disconnected;
-            st.remote_addr = None;
-            st.connected_since_unix = None;
-            st.rtt_ms = None;
-            st.peer_cluster_epoch = None;
-            st.peer_config_meta = None;
-            st.peer_ui_users_meta = None;
-            st.quic_stats = None;
-            st.quic_rates = None;
-            st.last_error = None;
-        }
-        let conn_gen = self.conn_event_gen.load(Ordering::Relaxed);
-        let _ = self
-            .conn_events_tx
-            .send_replace((conn_gen, PeerConnectionState::Disconnected));
-        self.conn_notify.notify_waiters();
-    }
-
-    /// Waits up to `timeout` for the peer link to enter `Connected` state.
-    pub async fn wait_connected(&self, timeout: Duration) -> bool {
+    /// Atomically applies a reloaded `PeersConfig` without dropping unrelated peers
+    /// or connections whose changes are policy-only.
+    pub async fn reload_peers(self: &Arc<Self>, new_cfg: &PeersConfig) -> Result<PeersReloadDiff, String> {
         if self.cancel.is_cancelled() {
-            return false;
+            return Err("peer transport is shutting down".to_string());
         }
-        if self.is_connected() {
-            return true;
-        }
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            let notified = self.conn_notify.notified();
-            if self.cancel.is_cancelled() {
-                return false;
-            }
-            if self.is_connected() {
-                return true;
-            }
-            tokio::select! {
-                biased;
-                _ = self.cancel.cancelled() => return false,
-                res = tokio::time::timeout_at(deadline, notified) => {
-                    if res.is_err() {
-                        return self.is_connected();
+
+        // Swap pins and peers_config first so inbound handshakes immediately reflect
+        // revocations and new additions.
+        self.pin_map.store(Arc::new(new_cfg.pin_map()));
+        self.peers_config.store(Arc::new(Some(new_cfg.clone())));
+
+        let node_meta = self.peer_state.node_meta();
+        let socket_stats = aggregate_socket_stats(&self.socket_probes.read());
+        let new_by_name: HashMap<&str, &PeerEntryConfig> = new_cfg
+            .peers
+            .iter()
+            .map(|p| (p.name.as_str(), p))
+            .collect();
+
+        let mut diff = PeersReloadDiff::default();
+        let mut teardown_slots: Vec<(Arc<PeerSlot>, &'static [u8])> = Vec::new();
+        let mut spawn_slots: Vec<Arc<PeerSlot>> = Vec::new();
+
+        {
+            let mut slots = self.slots.write();
+            let existing_names: Vec<String> = slots.keys().cloned().collect();
+
+            for name in existing_names {
+                match new_by_name.get(name.as_str()) {
+                    None => {
+                        if let Some(old_slot) = slots.remove(&name) {
+                            teardown_slots.push((old_slot, b"peer removed"));
+                            diff.removed.push(name);
+                        }
+                    }
+                    Some(&new_entry) => {
+                        let old_slot = Arc::clone(slots.get(&name).expect("key exists"));
+                        let old_entry = old_slot.entry.read().clone();
+
+                        let repinned = !ct_eq_32(&old_entry.cert_sha256, &new_entry.cert_sha256);
+                        let endpoint_changed = old_entry.endpoint != new_entry.endpoint;
+                        let cc_changed =
+                            old_entry.congestion_control != new_entry.congestion_control;
+                        let policy_changed = old_entry.sync_config != new_entry.sync_config
+                            || old_entry.max_bandwidth != new_entry.max_bandwidth
+                            || old_entry.concurrency != new_entry.concurrency
+                            || old_entry.allowed_groups != new_entry.allowed_groups
+                            || old_entry.groups != new_entry.groups;
+
+                        if repinned {
+                            diff.repinned.push(name.clone());
+                        }
+                        if endpoint_changed {
+                            diff.endpoint_changed.push(name.clone());
+                        }
+                        if policy_changed || cc_changed {
+                            diff.policy_updated.push(name.clone());
+                        }
+
+                        if repinned || endpoint_changed || cc_changed {
+                            let new_slot = Arc::new(build_peer_slot(
+                                new_entry,
+                                &node_meta,
+                                &self.local_addrs,
+                                &self.local_cert_info,
+                                socket_stats,
+                                self.cancel.child_token(),
+                            ));
+                            slots.insert(name, Arc::clone(&new_slot));
+                            teardown_slots.push((old_slot, b"peer reloaded"));
+                            spawn_slots.push(new_slot);
+                        } else if policy_changed {
+                            *old_slot.entry.write() = new_entry.clone();
+                            old_slot.status.write().sync_config =
+                                new_entry.sync_config.as_str().to_string();
+                        }
                     }
                 }
             }
+
+            for new_entry in &new_cfg.peers {
+                if !slots.contains_key(&new_entry.name) {
+                    let new_slot = Arc::new(build_peer_slot(
+                        new_entry,
+                        &node_meta,
+                        &self.local_addrs,
+                        &self.local_cert_info,
+                        socket_stats,
+                        self.cancel.child_token(),
+                    ));
+                    slots.insert(new_entry.name.clone(), Arc::clone(&new_slot));
+                    spawn_slots.push(new_slot);
+                    diff.added.push(new_entry.name.clone());
+                }
+            }
         }
+
+        diff.added.sort();
+        diff.removed.sort();
+        diff.repinned.sort();
+        diff.endpoint_changed.sort();
+        diff.policy_updated.sort();
+
+        for (old_slot, reason) in teardown_slots {
+            self.teardown_slot(old_slot, reason).await;
+        }
+        for new_slot in spawn_slots {
+            self.spawn_slot_tasks(new_slot).await;
+        }
+
+        Ok(diff)
     }
 
-    /// Opens an outbound bidirectional stream over the active peer QUIC connection.
-    pub async fn open_bi(&self) -> Result<(quinn::SendStream, quinn::RecvStream), PeerError> {
+    /// Opens an outbound bidirectional stream to `peer_name` with control priority.
+    pub async fn open_bi(
+        &self,
+        peer_name: &str,
+    ) -> Result<(quinn::SendStream, quinn::RecvStream), PeerError> {
+        let slot = self
+            .slots
+            .read()
+            .get(peer_name)
+            .cloned()
+            .ok_or_else(|| PeerError::UnknownPeer(peer_name.to_string()))?;
         let conn = {
-            if self.status.read().state == PeerConnectionState::NeedsRebootstrap {
-                return Err(PeerError::NeedsRebootstrap);
-            }
-            let guard = self.active_conn.lock().await;
+            let guard = slot.active_conn.lock().await;
             let Some(active) = guard.as_ref() else {
                 return Err(PeerError::NotConnected);
             };
@@ -804,10 +819,353 @@ impl PeerTransport {
         Ok((send, recv))
     }
 
-    /// Executes an authenticated `Ping` RPC over the active connection and refreshes RTT status.
-    pub async fn ping(&self) -> Result<PingResponse, PeerError> {
+    pub fn is_connected(&self, peer_name: &str) -> bool {
+        self.slots
+            .read()
+            .get(peer_name)
+            .is_some_and(|s| s.conn_connected.load(Ordering::Acquire))
+    }
+
+    pub fn connected_peers(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .slots
+            .read()
+            .iter()
+            .filter(|(_, s)| s.conn_connected.load(Ordering::Acquire))
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    pub fn peer_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.slots.read().keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    pub fn peer_node_id(&self, peer_name: &str) -> Option<[u8; 16]> {
+        let slot = self.slots.read().get(peer_name).cloned()?;
+        *slot.peer_node_id.read()
+    }
+
+    /// Returns a point-in-time status snapshot for `peer_name` without blocking on active
+    /// connection locks (safe for `/metrics` upkeep).
+    pub fn slot_status(&self, peer_name: &str) -> Option<PeerLinkStatus> {
+        let slot = self.slots.read().get(peer_name).cloned()?;
+        let node_meta = self.peer_state.node_meta();
+        let socket_stats = aggregate_socket_stats(&self.socket_probes.read());
+        Some(self.build_slot_status(&slot, &node_meta, socket_stats))
+    }
+
+    /// Returns status snapshots for all configured peers sorted by `peer_name`
+    /// without blocking on active connection locks.
+    pub fn all_statuses(&self) -> Vec<PeerLinkStatus> {
+        let mut slots: Vec<Arc<PeerSlot>> = self.slots.read().values().cloned().collect();
+        slots.sort_by(|a, b| a.peer_name.cmp(&b.peer_name));
+        let node_meta = self.peer_state.node_meta();
+        let socket_stats = aggregate_socket_stats(&self.socket_probes.read());
+        slots
+            .iter()
+            .map(|slot| self.build_slot_status(slot, &node_meta, socket_stats))
+            .collect()
+    }
+
+    pub fn local_cert_info(&self) -> &TlsCertInfo {
+        &self.local_cert_info
+    }
+
+    pub fn local_node_name(&self) -> String {
+        let cfg_guard = self.peers_config.load();
+        (**cfg_guard)
+            .as_ref()
+            .map(|c| c.node_name.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn peer_target_meta(&self, peer_name: &str, is_ui_users: bool) -> Option<PeerTargetMeta> {
+        let slot = self.slots.read().get(peer_name).cloned()?;
+        let st = slot.status.read();
+        if is_ui_users {
+            st.peer_ui_users_meta
+        } else {
+            st.peer_config_meta
+        }
+    }
+
+    pub fn update_peer_target_meta(
+        &self,
+        peer_name: &str,
+        is_ui_users: bool,
+        meta: PeerTargetMeta,
+    ) {
+        let Some(slot) = self.slots.read().get(peer_name).cloned() else {
+            return;
+        };
+        if !slot.conn_connected.load(Ordering::Acquire) {
+            return;
+        }
+        let mut st = slot.status.write();
+        if is_ui_users {
+            st.peer_ui_users_meta = Some(meta);
+        } else {
+            st.peer_config_meta = Some(meta);
+        }
+    }
+
+    pub fn update_peer_group_hellos(&self, peer_name: &str, groups: Vec<WireGroupHello>) {
+        let Some(slot) = self.slots.read().get(peer_name).cloned() else {
+            return;
+        };
+        if !slot.conn_connected.load(Ordering::Acquire) {
+            return;
+        }
+        let needs_rebootstrap = self.any_shared_group_needs_rebootstrap(peer_name, &groups);
+        let mut st = slot.status.write();
+        if slot.conn_connected.load(Ordering::Acquire) {
+            st.peer_group_hellos = groups;
+            st.state = if needs_rebootstrap {
+                PeerConnectionState::NeedsRebootstrap
+            } else {
+                PeerConnectionState::Connected
+            };
+        }
+    }
+
+    pub fn subscribe_peer_events(&self) -> broadcast::Receiver<PeerConnEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub fn active_sync_repos_counter(&self, peer_name: &str) -> Option<Arc<AtomicUsize>> {
+        self.slots
+            .read()
+            .get(peer_name)
+            .map(|s| Arc::clone(&s.active_sync_repos))
+    }
+
+    pub async fn wait_connected(&self, peer_name: &str, timeout: Duration) -> Result<(), PeerError> {
+        let slot = self
+            .slots
+            .read()
+            .get(peer_name)
+            .cloned()
+            .ok_or_else(|| PeerError::UnknownPeer(peer_name.to_string()))?;
+        if slot.conn_connected.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if self.cancel.is_cancelled() || slot.slot_cancel.is_cancelled() {
+            return Err(PeerError::NotConnected);
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = slot.conn_notify.notified();
+            if slot.conn_connected.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if self.cancel.is_cancelled() || slot.slot_cancel.is_cancelled() {
+                return Err(PeerError::NotConnected);
+            }
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return Err(PeerError::NotConnected),
+                _ = slot.slot_cancel.cancelled() => return Err(PeerError::NotConnected),
+                res = tokio::time::timeout_at(deadline, notified) => {
+                    if res.is_err() {
+                        return if slot.conn_connected.load(Ordering::Acquire) {
+                            Ok(())
+                        } else {
+                            Err(PeerError::NotConnected)
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn force_disconnect_peer(&self, peer_name: &str, reason: &str) {
+        let Some(slot) = self.slots.read().get(peer_name).cloned() else {
+            return;
+        };
+        let cleared = {
+            let mut guard = slot.active_conn.lock().await;
+            if let Some(active) = guard.take() {
+                active.conn.close(2u32.into(), reason.as_bytes());
+                active.accept_task.abort();
+                slot.conn_connected.store(false, Ordering::Release);
+                Some((active.accept_task, active.peer_node_id))
+            } else {
+                None
+            }
+        };
+        if let Some((accept_task, peer_node_id)) = cleared {
+            let _ = accept_task.await;
+            slot.mark_disconnected(Some(reason.to_string()));
+            let event_gen = slot.conn_gen.load(Ordering::Acquire);
+            let _ = self.events_tx.send(PeerConnEvent {
+                peer_name: slot.peer_name.clone(),
+                peer_node_id,
+                r#gen: event_gen,
+                state: PeerConnectionState::Disconnected,
+            });
+            slot.conn_notify.notify_waiters();
+        }
+    }
+
+    pub async fn ping_peer(&self, peer_name: &str) -> Result<PingResponse, PeerError> {
+        let slot = self
+            .slots
+            .read()
+            .get(peer_name)
+            .cloned()
+            .ok_or_else(|| PeerError::UnknownPeer(peer_name.to_string()))?;
+        self.ping_slot(&slot).await
+    }
+
+    pub async fn shutdown(&self) {
+        self.cancel.cancel();
+
+        let server_eps = std::mem::take(&mut *self.server_endpoints.write());
+        for ep in server_eps {
+            ep.close(0u32.into(), b"shutdown");
+        }
+        self.outbound_endpoint.close(0u32.into(), b"shutdown");
+        if let Some(ep) = self.alt_dial_v4.lock().take() {
+            ep.close(0u32.into(), b"shutdown");
+        }
+        if let Some(ep) = self.alt_dial_v6.lock().take() {
+            ep.close(0u32.into(), b"shutdown");
+        }
+
+        let slots: Vec<Arc<PeerSlot>> = {
+            let mut guard = self.slots.write();
+            guard.drain().map(|(_, s)| s).collect()
+        };
+        for slot in slots {
+            self.teardown_slot(slot, b"shutdown").await;
+        }
+
+        let accept_handles = {
+            let mut guard = self.accept_tasks.lock().await;
+            std::mem::take(&mut *guard)
+        };
+        for h in accept_handles {
+            let _ = h.await;
+        }
+
+        drop(std::mem::take(&mut *self.socket_probes.write()));
+    }
+
+    pub fn peer_config(&self) -> &PeerConfig {
+        &self.peer_cfg
+    }
+
+    pub fn local_addrs(&self) -> &[SocketAddr] {
+        &self.local_addrs
+    }
+
+    pub fn peer_state(&self) -> &Arc<PeerStateStore> {
+        &self.peer_state
+    }
+
+    pub fn peers_config(&self) -> &Arc<ArcSwap<Option<PeersConfig>>> {
+        &self.peers_config
+    }
+
+    fn build_slot_status(
+        &self,
+        slot: &PeerSlot,
+        node_meta: &NodeMeta,
+        socket_stats: Option<PeerSocketStats>,
+    ) -> PeerLinkStatus {
+        let mut st = slot.status.read().clone();
+        st.config_version = node_meta.config_version;
+        st.config_conflict = node_meta.config_conflict;
+        st.ui_users_version = node_meta.ui_users_version;
+        st.ui_users_conflict = node_meta.ui_users_conflict;
+        st.socket_stats = socket_stats;
+
+        let connected = slot.conn_connected.load(Ordering::Acquire);
+        if connected {
+            let needs_rebootstrap =
+                self.any_shared_group_needs_rebootstrap(&slot.peer_name, &st.peer_group_hellos);
+            st.state = if needs_rebootstrap {
+                PeerConnectionState::NeedsRebootstrap
+            } else {
+                PeerConnectionState::Connected
+            };
+            if let Ok(guard) = slot.active_conn.try_lock()
+                && let Some(active) = guard.as_ref()
+            {
+                let qs = PeerQuicStats::from_quinn(&active.conn.stats());
+                st.quic_rates = slot.sample_quic_stats(active.id, qs);
+                st.quic_stats = Some(qs);
+            }
+        } else {
+            st.state = PeerConnectionState::Disconnected;
+            st.quic_stats = None;
+            st.quic_rates = None;
+        }
+        st
+    }
+
+    async fn spawn_slot_tasks(self: &Arc<Self>, slot: Arc<PeerSlot>) {
+        let has_endpoint = slot.entry.read().endpoint.is_some();
+        if has_endpoint {
+            let task = tokio::spawn(Arc::clone(self).dial_loop(Arc::clone(&slot)));
+            *slot.dial_task.lock().await = Some(task);
+        }
+        let ping = tokio::spawn(Arc::clone(self).ping_loop(Arc::clone(&slot)));
+        *slot.ping_task.lock().await = Some(ping);
+    }
+
+    async fn teardown_slot(&self, slot: Arc<PeerSlot>, reason: &[u8]) {
+        slot.slot_cancel.cancel();
+        let (active_accept_task, cleared_peer_node_id) = {
+            let mut guard = slot.active_conn.lock().await;
+            if let Some(active) = guard.take() {
+                active.conn.close(0u32.into(), reason);
+                slot.conn_connected.store(false, Ordering::Release);
+                (Some(active.accept_task), Some(active.peer_node_id))
+            } else {
+                (None, None)
+            }
+        };
+        if let Some(task) = active_accept_task {
+            let _ = task.await;
+        }
+        if let Some(peer_node_id) = cleared_peer_node_id {
+            slot.mark_disconnected(None);
+            let event_gen = slot.conn_gen.load(Ordering::Acquire);
+            let _ = self.events_tx.send(PeerConnEvent {
+                peer_name: slot.peer_name.clone(),
+                peer_node_id,
+                r#gen: event_gen,
+                state: PeerConnectionState::Disconnected,
+            });
+            slot.conn_notify.notify_waiters();
+        }
+        if let Some(t) = slot.dial_task.lock().await.take() {
+            let _ = t.await;
+        }
+        if let Some(t) = slot.ping_task.lock().await.take() {
+            let _ = t.await;
+        }
+    }
+
+    async fn ping_slot(&self, slot: &PeerSlot) -> Result<PingResponse, PeerError> {
         let started = Instant::now();
-        let (mut send, mut recv) = self.open_bi().await?;
+        let conn = {
+            let guard = slot.active_conn.lock().await;
+            let Some(active) = guard.as_ref() else {
+                return Err(PeerError::NotConnected);
+            };
+            if active.conn.close_reason().is_some() {
+                return Err(PeerError::NotConnected);
+            }
+            active.conn.clone()
+        };
+        let (mut send, mut recv) = conn.open_bi().await?;
+        let _ = send.set_priority(PEER_STREAM_PRIORITY_CONTROL);
         let nonce = self.next_nonce.fetch_add(1, Ordering::Relaxed);
         let req = PingRequest {
             sent_unix_ms: unix_now_ms(),
@@ -818,19 +1176,15 @@ impl PeerTransport {
 
         let resp: PingResponse = read_typed_frame(&mut recv, PeerOp::Ping).await?;
         let rtt_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let sampled = self
-            .active_conn
-            .try_lock()
-            .ok()
-            .and_then(|guard| {
-                guard.as_ref().map(|a| {
-                    let qs = PeerQuicStats::from_quinn(&a.conn.stats());
-                    let rates = self.sample_quic_stats(a.id, qs);
-                    (qs, rates)
-                })
-            });
+        let sampled = slot.active_conn.try_lock().ok().and_then(|guard| {
+            guard.as_ref().map(|a| {
+                let qs = PeerQuicStats::from_quinn(&a.conn.stats());
+                let rates = slot.sample_quic_stats(a.id, qs);
+                (qs, rates)
+            })
+        });
         {
-            let mut st = self.status.write();
+            let mut st = slot.status.write();
             st.rtt_ms = Some(rtt_ms);
             st.last_ping_unix = Some(unix_now_secs());
             st.remote_free_bytes = Some(resp.free_bytes);
@@ -842,49 +1196,12 @@ impl PeerTransport {
         Ok(resp)
     }
 
-    pub async fn shutdown(&self) {
-        self.cancel.cancel();
-        let active_accept_task = {
-            let mut guard = self.active_conn.lock().await;
-            if let Some(active) = guard.take() {
-                active.conn.close(0u32.into(), b"shutdown");
-                Some(active.accept_task)
-            } else {
-                None
-            }
-        };
-        if let Some(task) = active_accept_task {
-            let _ = task.await;
-        }
-        let endpoints = std::mem::take(&mut *self.all_endpoints.write());
-        for ep in endpoints {
-            ep.close(0u32.into(), b"shutdown");
-        }
-        drop(std::mem::take(&mut *self.socket_probes.write()));
-        let handles = {
-            let mut guard = self.tasks.lock().await;
-            std::mem::take(&mut *guard)
-        };
-        for h in handles {
-            let _ = h.await;
-        }
-        let mut st = self.status.write();
-        st.socket_stats = None;
-        if st.state == PeerConnectionState::Connected {
-            st.state = PeerConnectionState::Disconnected;
-            st.remote_addr = None;
-            st.quic_stats = None;
-            st.quic_rates = None;
-        }
-    }
-
-    fn build_hello_req(&self) -> HelloRequest {
-        let meta = self.peer_state.meta();
+    fn build_hello_req(&self, peer_name: &str) -> HelloRequest {
+        let meta = self.peer_state.node_meta();
         HelloRequest {
             protocol_version: PROTOCOL_VERSION,
             node_id: meta.node_id,
-            cluster_epoch: meta.cluster_epoch,
-            standalone_mode: meta.standalone_mode,
+            node_name: self.local_node_name(),
             config_version: meta.config_version,
             config_updated_unix: meta.config_updated_unix,
             config_origin_node: meta.config_origin_node,
@@ -893,20 +1210,18 @@ impl PeerTransport {
             ui_users_updated_unix: meta.ui_users_updated_unix,
             ui_users_origin_node: meta.ui_users_origin_node,
             ui_users_sha256: meta.ui_users_sha256,
-            replicated_groups: (self.replicated_groups_fn)(),
+            groups: (self.group_hellos_fn)(peer_name),
         }
     }
 
-    fn build_hello_ack(&self, ok: bool, epoch_mismatch: bool, error: Option<String>) -> HelloAck {
-        let meta = self.peer_state.meta();
+    fn build_hello_ack(&self, peer_name: &str, ok: bool, error: Option<String>) -> HelloAck {
+        let meta = self.peer_state.node_meta();
         HelloAck {
             ok,
-            epoch_mismatch,
             error,
             protocol_version: PROTOCOL_VERSION,
             node_id: meta.node_id,
-            cluster_epoch: meta.cluster_epoch,
-            standalone_mode: meta.standalone_mode,
+            node_name: self.local_node_name(),
             config_version: meta.config_version,
             config_updated_unix: meta.config_updated_unix,
             config_origin_node: meta.config_origin_node,
@@ -915,8 +1230,172 @@ impl PeerTransport {
             ui_users_updated_unix: meta.ui_users_updated_unix,
             ui_users_origin_node: meta.ui_users_origin_node,
             ui_users_sha256: meta.ui_users_sha256,
-            replicated_groups: (self.replicated_groups_fn)(),
+            groups: (self.group_hellos_fn)(peer_name),
         }
+    }
+
+    /// Evaluates shared group epochs from a remote hello. Never closes the QUIC connection:
+    /// only marks `needs_rebootstrap = true` on local shared groups where `remote_epoch > local_epoch`
+    /// and this peer is not locally fenced.
+    fn check_group_epochs_on_hello(&self, peer_name: &str, remote_groups: &[WireGroupHello]) {
+        if remote_groups.is_empty() {
+            return;
+        }
+        let cfg_guard = self.peers_config.load();
+        let Some(cfg) = (**cfg_guard).as_ref() else {
+            return;
+        };
+        let local_groups = (self.group_hellos_fn)(peer_name);
+        if local_groups.is_empty() {
+            return;
+        }
+        let local_by_name: HashMap<&str, &WireGroupHello> = local_groups
+            .iter()
+            .filter_map(|g| {
+                cfg.translate_remote_to_local(peer_name, &g.group)
+                    .map(|local_name| (local_name, g))
+            })
+            .collect();
+
+        for remote_g in remote_groups {
+            let Some(local_group) = cfg.translate_remote_to_local(peer_name, &remote_g.group)
+            else {
+                continue;
+            };
+            let Some(local_g) = local_by_name.get(local_group) else {
+                continue;
+            };
+            let local_state = match self.peer_state.get_group_epoch(local_group) {
+                Ok(st) => st,
+                Err(err) => {
+                    tracing::warn!(
+                        peer = peer_name,
+                        group = local_group,
+                        error = %err,
+                        "failed to read local group epoch during hello"
+                    );
+                    continue;
+                }
+            };
+            let effective_local_epoch = local_state
+                .as_ref()
+                .map(|s| s.group_epoch)
+                .unwrap_or(local_g.group_epoch);
+            let locally_fenced = local_g.fenced
+                || local_state
+                    .as_ref()
+                    .is_some_and(|s| s.fenced_peers.contains(peer_name));
+
+            if remote_g.group_epoch > effective_local_epoch && !locally_fenced {
+                let res = self.peer_state.update_group_epoch(local_group, |st| {
+                    if remote_g.group_epoch > st.group_epoch
+                        && !st.fenced_peers.contains(peer_name)
+                    {
+                        st.needs_rebootstrap = true;
+                    }
+                    Ok(())
+                });
+                if let Err(err) = res {
+                    tracing::warn!(
+                        peer = peer_name,
+                        group = local_group,
+                        remote_epoch = remote_g.group_epoch,
+                        error = %err,
+                        "failed to persist needs_rebootstrap for group"
+                    );
+                } else {
+                    tracing::warn!(
+                        peer = peer_name,
+                        group = local_group,
+                        local_epoch = effective_local_epoch,
+                        remote_epoch = remote_g.group_epoch,
+                        "group epoch mismatch detected; marking group needs_rebootstrap while keeping QUIC link open"
+                    );
+                }
+            }
+        }
+    }
+
+    fn any_shared_group_needs_rebootstrap(
+        &self,
+        peer_name: &str,
+        peer_group_hellos: &[WireGroupHello],
+    ) -> bool {
+        if peer_group_hellos.is_empty() {
+            return false;
+        }
+        let cfg_guard = self.peers_config.load();
+        let Some(cfg) = (**cfg_guard).as_ref() else {
+            return false;
+        };
+        let local_groups = (self.group_hellos_fn)(peer_name);
+        if local_groups.is_empty() {
+            return false;
+        }
+        let local_names: HashSet<&str> = local_groups
+            .iter()
+            .filter_map(|g| cfg.translate_remote_to_local(peer_name, &g.group))
+            .collect();
+
+        for remote_g in peer_group_hellos {
+            let Some(local_group) = cfg.translate_remote_to_local(peer_name, &remote_g.group)
+            else {
+                continue;
+            };
+            if !local_names.contains(local_group) {
+                continue;
+            }
+            if let Ok(Some(state)) = self.peer_state.get_group_epoch(local_group)
+                && state.needs_rebootstrap
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn dial_endpoint_for(&self, target: SocketAddr) -> Result<quinn::Endpoint, PeerError> {
+        let ep_is_v4 = self
+            .outbound_endpoint
+            .local_addr()
+            .map(|a| a.is_ipv4())
+            .unwrap_or(true);
+        if target.is_ipv4() == ep_is_v4 {
+            return Ok(self.outbound_endpoint.clone());
+        }
+
+        let cache = if target.is_ipv6() {
+            &self.alt_dial_v6
+        } else {
+            &self.alt_dial_v4
+        };
+        let mut guard = cache.lock();
+        if let Some(ep) = guard.as_ref() {
+            return Ok(ep.clone());
+        }
+
+        let bind_addr = if target.is_ipv6() {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        } else {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        };
+        let udp = UdpSocket::bind(bind_addr)
+            .map_err(|e| PeerError::Handshake(format!("bind dial socket {bind_addr}: {e}")))?;
+        udp.set_nonblocking(true)
+            .map_err(|e| PeerError::Handshake(format!("nonblocking dial socket: {e}")))?;
+        tune_peer_udp_socket(&udp);
+        if let Ok(cloned) = udp.try_clone() {
+            self.socket_probes.write().push(cloned);
+        }
+        let ep = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            udp,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .map_err(|e| PeerError::Handshake(format!("create dial endpoint: {e}")))?;
+        *guard = Some(ep.clone());
+        Ok(ep)
     }
 
     async fn accept_loop(self: Arc<Self>, ep: quinn::Endpoint) {
@@ -954,42 +1433,22 @@ impl PeerTransport {
         while handshakes.join_next().await.is_some() {}
     }
 
-    async fn dial_loop(self: Arc<Self>) {
-        let Some(endpoint_str) = self.peer_cfg.endpoint.clone() else {
-            return;
-        };
+    async fn dial_loop(self: Arc<Self>, slot: Arc<PeerSlot>) {
         let mut backoff = Duration::from_secs(1);
 
         loop {
-            if self.cancel.is_cancelled() {
+            if slot.slot_cancel.is_cancelled() || self.cancel.is_cancelled() {
                 break;
             }
-            let cur_state = self.status.read().state;
-            if cur_state == PeerConnectionState::NeedsRebootstrap {
-                let local_epoch = self.peer_state.meta().cluster_epoch;
-                let peer_epoch = self.status.read().peer_cluster_epoch;
-                let is_higher_survivor = peer_epoch.is_some_and(|pe| local_epoch > pe);
-                let notified = self.conn_notify.notified();
-                if is_higher_survivor {
+            let Some(endpoint_str) = slot.entry.read().endpoint.clone() else {
+                break;
+            };
+            if slot.conn_connected.load(Ordering::Acquire) {
+                let notified = slot.conn_notify.notified();
+                if slot.conn_connected.load(Ordering::Acquire) {
                     tokio::select! {
-                        _ = self.cancel.cancelled() => break,
-                        _ = notified => continue,
-                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                    }
-                    // Allow higher-epoch dialer behind NAT to retry after peer rebootstraps.
-                } else {
-                    tokio::select! {
-                        _ = self.cancel.cancelled() => break,
-                        _ = notified => continue,
-                    }
-                }
-            }
-            if cur_state == PeerConnectionState::Connected {
-                // Wait until disconnected or cancelled before checking again.
-                let notified = self.conn_notify.notified();
-                if self.is_connected() {
-                    tokio::select! {
-                        _ = self.cancel.cancelled() => break,
+                        biased;
+                        _ = slot.slot_cancel.cancelled() => break,
                         _ = notified => {}
                         _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                     }
@@ -997,30 +1456,34 @@ impl PeerTransport {
                 }
             }
 
-            match self.dial_once(&endpoint_str).await {
+            let entry = slot.entry.read().clone();
+            match self.dial_once(&slot, &entry, &endpoint_str).await {
                 Ok(()) => {
                     backoff = Duration::from_secs(1);
-                    // Wait until this connection drops or tie-break settles.
-                    let notified = self.conn_notify.notified();
+                    let notified = slot.conn_notify.notified();
                     tokio::select! {
-                        _ = self.cancel.cancelled() => break,
+                        biased;
+                        _ = slot.slot_cancel.cancelled() => break,
                         _ = notified => {}
                         _ = tokio::time::sleep(Duration::from_secs(2)) => {}
                     }
                 }
                 Err(err) => {
-                    tracing::debug!(endpoint = %endpoint_str, error = %err, "peer dial attempt failed");
-                    {
-                        let mut st = self.status.write();
-                        if st.state == PeerConnectionState::Disconnected {
-                            st.last_error = Some(err.to_string());
-                        }
+                    tracing::debug!(
+                        peer = %slot.peer_name,
+                        endpoint = %endpoint_str,
+                        error = %err,
+                        "peer dial attempt failed"
+                    );
+                    if !slot.conn_connected.load(Ordering::Acquire) {
+                        slot.status.write().last_error = Some(err.to_string());
                     }
                     let jitter_pct: f64 = rand::rng().random_range(0.80..=1.20);
                     let wait = Duration::from_secs_f64(backoff.as_secs_f64() * jitter_pct);
                     backoff = (backoff * 2).min(Duration::from_secs(30));
                     tokio::select! {
-                        _ = self.cancel.cancelled() => break,
+                        biased;
+                        _ = slot.slot_cancel.cancelled() => break,
                         _ = tokio::time::sleep(wait) => {}
                     }
                 }
@@ -1028,10 +1491,26 @@ impl PeerTransport {
         }
     }
 
-    async fn dial_once(self: &Arc<Self>, endpoint_str: &str) -> Result<(), PeerError> {
+    async fn dial_once(
+        self: &Arc<Self>,
+        slot: &Arc<PeerSlot>,
+        entry: &PeerEntryConfig,
+        endpoint_str: &str,
+    ) -> Result<(), PeerError> {
+        let cc = entry
+            .congestion_control
+            .unwrap_or(self.peer_cfg.congestion_control);
+        let client_cfg = build_peer_client_config(
+            self.local_certs.clone(),
+            self.local_key.clone_key(),
+            entry.cert_sha256,
+            cc,
+        )
+        .map_err(PeerError::Handshake)?;
+
         let mut addrs: Vec<SocketAddr> = tokio::select! {
             biased;
-            _ = self.cancel.cancelled() => return Err(PeerError::NotConnected),
+            _ = slot.slot_cancel.cancelled() => return Err(PeerError::NotConnected),
             res = tokio::net::lookup_host(endpoint_str) => res
                 .map_err(|e| PeerError::Handshake(format!("resolve {endpoint_str}: {e}")))?
                 .collect(),
@@ -1042,79 +1521,85 @@ impl PeerTransport {
             )));
         }
         let ep_is_v4 = self
-            .primary_endpoint
+            .outbound_endpoint
             .local_addr()
             .map(|a| a.is_ipv4())
             .unwrap_or(true);
         addrs.sort_by_key(|a| if a.is_ipv4() == ep_is_v4 { 0 } else { 1 });
 
         let target = addrs[0];
-        let ep = if target.is_ipv4() == ep_is_v4 {
-            self.primary_endpoint.clone()
-        } else {
-            // Bind a matching IPv4/IPv6 ephemeral dial socket when dial-only node hit opposite family.
-            let bind_addr = if target.is_ipv6() {
-                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-            } else {
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-            };
-            let udp = UdpSocket::bind(bind_addr)
-                .map_err(|e| PeerError::Handshake(format!("bind dial socket {bind_addr}: {e}")))?;
-            udp.set_nonblocking(true)
-                .map_err(|e| PeerError::Handshake(format!("nonblocking dial socket: {e}")))?;
-            tune_peer_udp_socket(&udp);
-            let mut ep = quinn::Endpoint::new(
-                quinn::EndpointConfig::default(),
-                None,
-                udp,
-                Arc::new(quinn::TokioRuntime),
-            )
-            .map_err(|e| PeerError::Handshake(format!("create dial endpoint: {e}")))?;
-            ep.set_default_client_config(self.client_cfg.clone());
-            self.all_endpoints.write().push(ep.clone());
-            ep
-        };
-
+        let ep = self.dial_endpoint_for(target)?;
         let connecting = ep
-            .connect(target, PEER_SNI)
+            .connect_with(client_cfg, target, PEER_SNI)
             .map_err(|e| PeerError::Handshake(format!("quinn connect: {e}")))?;
         let conn = tokio::select! {
             biased;
-            _ = self.cancel.cancelled() => return Err(PeerError::NotConnected),
+            _ = slot.slot_cancel.cancelled() => return Err(PeerError::NotConnected),
             res = connecting => res?,
         };
         tokio::select! {
             biased;
-            _ = self.cancel.cancelled() => {
+            _ = slot.slot_cancel.cancelled() => {
                 conn.close(0u32.into(), b"shutdown");
                 Err(PeerError::NotConnected)
             }
-            res = self.handle_outbound_conn(conn.clone()) => res,
+            res = self.handle_outbound_conn(slot, conn.clone(), entry.cert_sha256) => res,
         }
     }
 
-    async fn handle_outbound_conn(self: &Arc<Self>, conn: quinn::Connection) -> Result<(), PeerError> {
+    async fn handle_outbound_conn(
+        self: &Arc<Self>,
+        slot: &Arc<PeerSlot>,
+        conn: quinn::Connection,
+        expected_sha256: [u8; 32],
+    ) -> Result<(), PeerError> {
+        let (cert_sha256, peer_cert) = extract_verified_peer_cert(&conn).map_err(|e| {
+            conn.close(3u32.into(), b"invalid peer certificate");
+            PeerError::Handshake(e)
+        })?;
+        if !ct_eq_32(&cert_sha256, &expected_sha256) {
+            conn.close(3u32.into(), b"peer pin mismatch");
+            return Err(PeerError::Handshake("peer certificate pin mismatch".into()));
+        }
+
         let (mut send, mut recv) = conn.open_bi().await?;
         let _ = send.set_priority(PEER_STREAM_PRIORITY_CONTROL);
-        let req = self.build_hello_req();
+        let req = self.build_hello_req(&slot.peer_name);
         write_frame_header(&mut send, PeerOp::Hello, &req).await?;
         send.finish().map_err(|_| PeerError::NotConnected)?;
 
-        let ack: HelloAck = read_typed_frame(&mut recv, PeerOp::Hello).await?;
-        if ack.epoch_mismatch || !ack.ok {
-            if ack.epoch_mismatch {
-                self.mark_needs_rebootstrap(
-                    ack.error
-                        .unwrap_or_else(|| "cluster epoch mismatch".to_string()),
-                    ack.cluster_epoch,
-                );
-                conn.close(2u32.into(), b"epoch mismatch");
-                return Err(PeerError::NeedsRebootstrap);
-            }
+        let ack: HelloAck =
+            tokio::time::timeout(PEER_HANDSHAKE_TIMEOUT, read_typed_frame(&mut recv, PeerOp::Hello))
+                .await
+                .map_err(|_| {
+                    conn.close(3u32.into(), b"hello timeout");
+                    PeerError::Handshake("timed out waiting for HelloAck".into())
+                })??;
+
+        if !ack.ok {
             let msg = ack.error.unwrap_or_else(|| "hello rejected".to_string());
             conn.close(3u32.into(), msg.as_bytes());
             return Err(PeerError::Handshake(msg));
         }
+        if ack.protocol_version != PROTOCOL_VERSION {
+            let msg = format!("unsupported protocol version {}", ack.protocol_version);
+            conn.close(3u32.into(), msg.as_bytes());
+            return Err(PeerError::Handshake(msg));
+        }
+        if ack.node_id == [0u8; 16] {
+            conn.close(3u32.into(), b"invalid peer node_id");
+            return Err(PeerError::Handshake("peer returned zero node_id".into()));
+        }
+        if let Err(err) = self
+            .peer_state
+            .record_peer_identity(&slot.peer_name, ack.node_id)
+        {
+            let msg = format!("record peer identity: {err}");
+            conn.close(3u32.into(), b"identity error");
+            return Err(PeerError::Handshake(msg));
+        }
+
+        self.check_group_epochs_on_hello(&slot.peer_name, &ack.groups);
 
         let peer_config_meta = PeerTargetMeta {
             version: ack.config_version,
@@ -1130,11 +1615,14 @@ impl PeerTransport {
         };
 
         self.install_connection(
+            slot,
             conn,
             ConnDirection::Outbound,
+            cert_sha256,
+            peer_cert,
             ack.node_id,
-            ack.cluster_epoch,
-            ack.standalone_mode,
+            ack.node_name,
+            ack.groups,
             peer_config_meta,
             peer_ui_users_meta,
         )
@@ -1143,14 +1631,47 @@ impl PeerTransport {
     }
 
     async fn handle_inbound_conn(self: &Arc<Self>, conn: quinn::Connection) -> Result<(), PeerError> {
-        let (mut send, mut recv) = conn.accept_bi().await?;
+        let (cert_sha256, peer_cert) = extract_verified_peer_cert(&conn).map_err(|e| {
+            conn.close(3u32.into(), b"invalid peer certificate");
+            PeerError::Handshake(e)
+        })?;
+
+        let peer_name = match lookup_pin_constant_time(&self.pin_map.load(), &cert_sha256) {
+            Some(name) => name,
+            None => {
+                conn.close(3u32.into(), b"unknown peer pin");
+                return Err(PeerError::Handshake("unknown peer pin".into()));
+            }
+        };
+
+        let Some(slot) = self.slots.read().get(&peer_name).cloned() else {
+            conn.close(3u32.into(), b"unknown peer");
+            return Err(PeerError::UnknownPeer(peer_name));
+        };
+        if !ct_eq_32(&slot.entry.read().cert_sha256, &cert_sha256) {
+            conn.close(3u32.into(), b"peer pin changed");
+            return Err(PeerError::Handshake("peer pin rotated mid-handshake".into()));
+        }
+
+        let (mut send, mut recv) = tokio::time::timeout(PEER_HANDSHAKE_TIMEOUT, conn.accept_bi())
+            .await
+            .map_err(|_| {
+                conn.close(3u32.into(), b"hello timeout");
+                PeerError::Handshake("timed out waiting for Hello stream".into())
+            })??;
         let _ = send.set_priority(PEER_STREAM_PRIORITY_CONTROL);
-        let req: HelloRequest = read_typed_frame(&mut recv, PeerOp::Hello).await?;
-        let local_meta = self.peer_state.meta();
+
+        let req: HelloRequest =
+            tokio::time::timeout(PEER_HANDSHAKE_TIMEOUT, read_typed_frame(&mut recv, PeerOp::Hello))
+                .await
+                .map_err(|_| {
+                    conn.close(3u32.into(), b"hello timeout");
+                    PeerError::Handshake("timed out reading HelloRequest".into())
+                })??;
 
         if req.protocol_version != PROTOCOL_VERSION {
             let ack = self.build_hello_ack(
-                false,
+                &peer_name,
                 false,
                 Some(format!(
                     "unsupported protocol version {}",
@@ -1164,21 +1685,31 @@ impl PeerTransport {
             return Err(PeerError::Handshake("unsupported protocol version".into()));
         }
 
-        if req.cluster_epoch != local_meta.cluster_epoch {
-            let reason = format!(
-                "cluster epoch mismatch: local={} peer={}",
-                local_meta.cluster_epoch, req.cluster_epoch
-            );
-            self.mark_needs_rebootstrap(reason.clone(), req.cluster_epoch);
-            let ack = self.build_hello_ack(false, true, Some(reason.clone()));
+        if req.node_id == [0u8; 16] {
+            let ack = self.build_hello_ack(&peer_name, false, Some("invalid zero node_id".into()));
             let _ = write_frame_header(&mut send, PeerOp::Hello, &ack).await;
             let _ = send.finish();
             let _ = tokio::time::timeout(Duration::from_millis(250), send.stopped()).await;
-            conn.close(2u32.into(), b"epoch mismatch");
-            return Err(PeerError::NeedsRebootstrap);
+            conn.close(3u32.into(), b"invalid peer node_id");
+            return Err(PeerError::Handshake("peer sent zero node_id".into()));
         }
 
-        let ack = self.build_hello_ack(true, false, None);
+        if let Err(err) = self
+            .peer_state
+            .record_peer_identity(&peer_name, req.node_id)
+        {
+            let msg = format!("record peer identity: {err}");
+            let ack = self.build_hello_ack(&peer_name, false, Some(msg.clone()));
+            let _ = write_frame_header(&mut send, PeerOp::Hello, &ack).await;
+            let _ = send.finish();
+            let _ = tokio::time::timeout(Duration::from_millis(250), send.stopped()).await;
+            conn.close(3u32.into(), b"identity error");
+            return Err(PeerError::Handshake(msg));
+        }
+
+        self.check_group_epochs_on_hello(&peer_name, &req.groups);
+
+        let ack = self.build_hello_ack(&peer_name, true, None);
         write_frame_header(&mut send, PeerOp::Hello, &ack).await?;
         send.finish().map_err(|_| PeerError::NotConnected)?;
 
@@ -1196,11 +1727,14 @@ impl PeerTransport {
         };
 
         self.install_connection(
+            &slot,
             conn,
             ConnDirection::Inbound,
+            cert_sha256,
+            peer_cert,
             req.node_id,
-            req.cluster_epoch,
-            req.standalone_mode,
+            req.node_name,
+            req.groups,
             peer_config_meta,
             peer_ui_users_meta,
         )
@@ -1208,41 +1742,34 @@ impl PeerTransport {
         Ok(())
     }
 
-    fn mark_needs_rebootstrap(&self, reason: String, peer_epoch: u64) {
-        {
-            let mut st = self.status.write();
-            st.state = PeerConnectionState::NeedsRebootstrap;
-            st.peer_cluster_epoch = Some(peer_epoch);
-            st.peer_config_meta = None;
-            st.peer_ui_users_meta = None;
-            st.last_error = Some(reason);
-        }
-        let conn_gen = self.conn_event_gen.load(Ordering::Relaxed);
-        let _ = self
-            .conn_events_tx
-            .send_replace((conn_gen, PeerConnectionState::NeedsRebootstrap));
-        self.conn_notify.notify_waiters();
-    }
-
     #[allow(clippy::too_many_arguments)]
     async fn install_connection(
         self: &Arc<Self>,
+        slot: &Arc<PeerSlot>,
         conn: quinn::Connection,
         dir: ConnDirection,
+        cert_sha256: [u8; 32],
+        peer_cert: TlsCertInfo,
         peer_node_id: [u8; 16],
-        peer_cluster_epoch: u64,
-        peer_standalone_mode: bool,
+        peer_node_name: String,
+        peer_group_hellos: Vec<WireGroupHello>,
         peer_config_meta: PeerTargetMeta,
         peer_ui_users_meta: PeerTargetMeta,
     ) {
-        let local_node_id = self.peer_state.meta().node_id;
-        let peer_cert = extract_peer_cert_info(&conn);
+        let local_node_id = self.peer_state.node_meta().node_id;
+        let needs_rebootstrap =
+            self.any_shared_group_needs_rebootstrap(&slot.peer_name, &peer_group_hellos);
 
-        let mut guard = self.active_conn.lock().await;
-        if self.cancel.is_cancelled() {
+        let mut guard = slot.active_conn.lock().await;
+        if self.cancel.is_cancelled() || slot.slot_cancel.is_cancelled() {
             conn.close(0u32.into(), b"shutdown");
             return;
         }
+        if !ct_eq_32(&slot.entry.read().cert_sha256, &cert_sha256) {
+            conn.close(3u32.into(), b"peer pin changed");
+            return;
+        }
+
         if let Some(prev) = guard.as_ref()
             && prev.conn.close_reason().is_none()
         {
@@ -1264,10 +1791,13 @@ impl PeerTransport {
         }
 
         let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        let event_gen = self.next_event_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let me = Arc::clone(self);
+        let slot_for_task = Arc::clone(slot);
         let conn_clone = conn.clone();
         let accept_task = tokio::spawn(async move {
-            me.connection_accept_loop(id, conn_clone).await;
+            me.connection_accept_loop(slot_for_task, id, peer_node_id, conn_clone)
+                .await;
         });
 
         let remote_addr = conn.remote_address();
@@ -1278,48 +1808,66 @@ impl PeerTransport {
             peer_node_id,
             accept_task,
         });
+        slot.conn_gen.store(event_gen, Ordering::Release);
+        slot.conn_connected.store(true, Ordering::Release);
         drop(guard);
 
+        *slot.peer_node_id.write() = Some(peer_node_id);
         {
-            let mut st = self.status.write();
-            st.state = PeerConnectionState::Connected;
+            let mut st = slot.status.write();
+            st.state = if needs_rebootstrap {
+                PeerConnectionState::NeedsRebootstrap
+            } else {
+                PeerConnectionState::Connected
+            };
+            st.peer_node_name = peer_node_name;
             st.remote_addr = Some(remote_addr.to_string());
             st.peer_node_id_hex = Some(hex::encode(peer_node_id));
-            st.peer_cluster_epoch = Some(peer_cluster_epoch);
-            st.peer_standalone_mode = Some(peer_standalone_mode);
-            st.peer_cert = peer_cert;
+            st.peer_cert = Some(peer_cert);
+            st.peer_group_hellos = peer_group_hellos;
             st.peer_config_meta = Some(peer_config_meta);
             st.peer_ui_users_meta = Some(peer_ui_users_meta);
             st.connected_since_unix = Some(unix_now_secs());
             st.last_error = None;
         }
-        let conn_gen = self.conn_event_gen.fetch_add(1, Ordering::Relaxed) + 1;
-        let _ = self
-            .conn_events_tx
-            .send_replace((conn_gen, PeerConnectionState::Connected));
-        self.conn_notify.notify_waiters();
+        let _ = self.events_tx.send(PeerConnEvent {
+            peer_name: slot.peer_name.clone(),
+            peer_node_id,
+            r#gen: event_gen,
+            state: PeerConnectionState::Connected,
+        });
+        slot.conn_notify.notify_waiters();
 
-        // Populate initial RTT & remote free_bytes right away.
+        // Populate initial RTT and remote free_bytes right away.
         let me_ping = Arc::clone(self);
+        let slot_ping = Arc::clone(slot);
         tokio::spawn(async move {
-            let _ = me_ping.ping().await;
+            let _ = me_ping.ping_slot(&slot_ping).await;
         });
     }
 
-    async fn connection_accept_loop(self: Arc<Self>, conn_id: u64, conn: quinn::Connection) {
+    async fn connection_accept_loop(
+        self: Arc<Self>,
+        slot: Arc<PeerSlot>,
+        conn_id: u64,
+        peer_node_id: [u8; 16],
+        conn: quinn::Connection,
+    ) {
         let mut stream_tasks = JoinSet::new();
         loop {
             while stream_tasks.try_join_next().is_some() {}
             let stream_res = tokio::select! {
                 biased;
-                _ = self.cancel.cancelled() => break,
+                _ = slot.slot_cancel.cancelled() => break,
                 bi = conn.accept_bi() => bi,
             };
             match stream_res {
                 Ok((send, recv)) => {
                     let me = Arc::clone(&self);
+                    let slot_stream = Arc::clone(&slot);
                     stream_tasks.spawn(async move {
-                        me.dispatch_stream(send, recv).await;
+                        me.dispatch_stream(&slot_stream, peer_node_id, send, recv)
+                            .await;
                     });
                 }
                 Err(_) => break,
@@ -1330,41 +1878,37 @@ impl PeerTransport {
 
         let mut cleared = false;
         {
-            let mut guard = self.active_conn.lock().await;
+            let mut guard = slot.active_conn.lock().await;
             if guard.as_ref().is_some_and(|a| a.id == conn_id) {
                 guard.take();
+                slot.conn_connected.store(false, Ordering::Release);
                 cleared = true;
             }
         }
         if cleared {
-            let mut st = self.status.write();
-            if st.state == PeerConnectionState::Connected {
-                st.state = PeerConnectionState::Disconnected;
-                st.remote_addr = None;
-                st.connected_since_unix = None;
-                st.rtt_ms = None;
-                st.peer_config_meta = None;
-                st.peer_ui_users_meta = None;
-                st.quic_stats = None;
-                st.quic_rates = None;
-            }
-            let conn_gen = self.conn_event_gen.load(Ordering::Relaxed);
-            let _ = self
-                .conn_events_tx
-                .send_replace((conn_gen, PeerConnectionState::Disconnected));
-            self.conn_notify.notify_waiters();
+            slot.mark_disconnected(None);
+            let event_gen = slot.conn_gen.load(Ordering::Acquire);
+            let _ = self.events_tx.send(PeerConnEvent {
+                peer_name: slot.peer_name.clone(),
+                peer_node_id,
+                r#gen: event_gen,
+                state: PeerConnectionState::Disconnected,
+            });
+            slot.conn_notify.notify_waiters();
         }
     }
 
     async fn dispatch_stream(
         &self,
+        slot: &PeerSlot,
+        peer_node_id: [u8; 16],
         mut send: quinn::SendStream,
         mut recv: quinn::RecvStream,
     ) {
         let (op, header_json) = match read_frame_header(&mut recv).await {
             Ok(v) => v,
             Err(err) => {
-                tracing::debug!(error = %err, "malformed peer stream header");
+                tracing::debug!(peer = %slot.peer_name, error = %err, "malformed peer stream header");
                 return;
             }
         };
@@ -1385,7 +1929,7 @@ impl PeerTransport {
                 nonce: req.nonce,
                 server_unix_ms: unix_now_ms(),
                 free_bytes: (self.free_bytes_fn)(),
-                active_sync_repos: self.active_sync_repos.load(Ordering::Relaxed),
+                active_sync_repos: slot.active_sync_repos.load(Ordering::Relaxed),
             };
             let _ = write_frame_header(&mut send, PeerOp::Ping, &resp).await;
             let _ = send.finish();
@@ -1393,25 +1937,29 @@ impl PeerTransport {
         }
 
         self.rpc_handler
-            .handle_stream(op, header_json, send, recv)
+            .handle_stream(&slot.peer_name, peer_node_id, op, header_json, send, recv)
             .await;
     }
 
-    async fn ping_loop(self: Arc<Self>) {
+    async fn ping_loop(self: Arc<Self>, slot: Arc<PeerSlot>) {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 biased;
-                _ = self.cancel.cancelled() => break,
+                _ = slot.slot_cancel.cancelled() => break,
                 _ = interval.tick() => {
-                    if self.is_connected() {
+                    if slot.conn_connected.load(Ordering::Acquire) {
                         tokio::select! {
                             biased;
-                            _ = self.cancel.cancelled() => break,
-                            res = self.ping() => {
+                            _ = slot.slot_cancel.cancelled() => break,
+                            res = self.ping_slot(&slot) => {
                                 if let Err(err) = res {
-                                    tracing::debug!(error = %err, "periodic peer ping failed");
+                                    tracing::debug!(
+                                        peer = %slot.peer_name,
+                                        error = %err,
+                                        "periodic peer ping failed"
+                                    );
                                 }
                             }
                         }
@@ -1422,11 +1970,76 @@ impl PeerTransport {
     }
 }
 
-fn extract_peer_cert_info(conn: &quinn::Connection) -> Option<TlsCertInfo> {
-    let any = conn.peer_identity()?;
-    let certs = any.downcast_ref::<Vec<rustls::pki_types::CertificateDer<'static>>>()?;
-    let leaf = certs.first()?;
-    parse_x509_leaf(leaf.as_ref(), certs.len()).ok()
+fn build_peer_slot(
+    entry: &PeerEntryConfig,
+    node_meta: &NodeMeta,
+    local_addrs: &[SocketAddr],
+    local_cert: &TlsCertInfo,
+    socket_stats: Option<PeerSocketStats>,
+    slot_cancel: CancellationToken,
+) -> PeerSlot {
+    let status = PeerLinkStatus {
+        peer_name: entry.name.clone(),
+        peer_node_name: String::new(),
+        state: PeerConnectionState::Disconnected,
+        local_node_id_hex: hex::encode(node_meta.node_id),
+        local_addrs: local_addrs.iter().map(ToString::to_string).collect(),
+        configured_endpoint: entry.endpoint.clone(),
+        remote_addr: None,
+        peer_node_id_hex: None,
+        local_cert: local_cert.clone(),
+        peer_cert: None,
+        peer_group_hellos: Vec::new(),
+        sync_config: entry.sync_config.as_str().to_string(),
+        connected_since_unix: None,
+        last_ping_unix: None,
+        rtt_ms: None,
+        remote_free_bytes: None,
+        quic_stats: None,
+        quic_rates: None,
+        socket_stats,
+        last_error: None,
+        config_version: node_meta.config_version,
+        config_conflict: node_meta.config_conflict,
+        ui_users_version: node_meta.ui_users_version,
+        ui_users_conflict: node_meta.ui_users_conflict,
+        peer_config_meta: None,
+        peer_ui_users_meta: None,
+    };
+
+    PeerSlot {
+        peer_name: entry.name.clone(),
+        entry: RwLock::new(entry.clone()),
+        slot_cancel,
+        active_conn: Mutex::new(None),
+        conn_connected: AtomicBool::new(false),
+        peer_node_id: RwLock::new(None),
+        status: RwLock::new(status),
+        conn_gen: AtomicU64::new(0),
+        active_sync_repos: Arc::new(AtomicUsize::new(0)),
+        quic_rate_tracker: parking_lot::Mutex::new(None),
+        dial_task: Mutex::new(None),
+        ping_task: Mutex::new(None),
+        conn_notify: Arc::new(Notify::new()),
+    }
+}
+
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn lookup_pin_constant_time(pins: &HashMap<[u8; 32], String>, actual: &[u8; 32]) -> Option<String> {
+    let mut found: Option<&str> = None;
+    for (expected, name) in pins {
+        if ct_eq_32(actual, expected) {
+            found = Some(name.as_str());
+        }
+    }
+    found.map(str::to_owned)
 }
 
 fn unix_now_ms() -> u64 {
@@ -1438,12 +2051,14 @@ fn unix_now_ms() -> u64 {
 
 #[cfg(test)]
 impl PeerTransport {
-    async fn active_direction(&self) -> Option<ConnDirection> {
-        self.active_conn.lock().await.as_ref().map(|a| a.dir)
+    async fn active_direction(&self, peer_name: &str) -> Option<ConnDirection> {
+        let slot = self.slots.read().get(peer_name)?.clone();
+        slot.active_conn.lock().await.as_ref().map(|a| a.dir)
     }
 
-    async fn active_peer_node_id(&self) -> Option<[u8; 16]> {
-        self.active_conn
+    async fn active_peer_node_id(&self, peer_name: &str) -> Option<[u8; 16]> {
+        let slot = self.slots.read().get(peer_name)?.clone();
+        slot.active_conn
             .lock()
             .await
             .as_ref()
@@ -1463,121 +2078,180 @@ mod tests {
     struct TestNode {
         transport: Arc<PeerTransport>,
         peer_state: Arc<PeerStateStore>,
-        _dir: TempDir,
+        node_id: [u8; 16],
+        _cert_dir: TempDir,
+        _pool_dir: TempDir,
     }
 
-    fn make_node_certs(dir: &Path, alg: PeerKeyAlg, cn: &str) -> (String, String, [u8; 32]) {
+    fn make_node_certs(dir: &Path, alg: PeerKeyAlg, cn: &str) -> String {
         let generated = generate_self_signed_peer_cert(alg, cn, 365).unwrap();
-        let (cert_p, key_p) = write_peer_cert_files(dir, &generated, true).unwrap();
-        let sha: [u8; 32] = crate::storage::parse_hex_sha256(&generated.sha256_hex).unwrap();
-        (
-            cert_p.display().to_string(),
-            key_p.display().to_string(),
-            sha,
-        )
+        let _ = write_peer_cert_files(dir, &generated, true).unwrap();
+        generated.sha256_hex
     }
 
-    fn start_test_node(
-        alg: PeerKeyAlg,
-        node_name: &str,
-        listen: bool,
-        endpoint: Option<String>,
+    fn build_peers_toml(node_name: &str, entries: &[String]) -> PeersConfig {
+        let mut toml = format!("node_name = \"{node_name}\"\n");
+        for entry in entries {
+            toml.push('\n');
+            toml.push_str(entry);
+            toml.push('\n');
+        }
+        PeersConfig::from_toml_str(&toml).unwrap()
+    }
+
+    fn peer_toml_block(
+        name: &str,
+        cert_sha256_hex: &str,
+        endpoint: Option<&str>,
+        extra: &str,
+    ) -> String {
+        let mut s = format!(
+            "[[peers]]\nname = \"{name}\"\ncert_sha256 = \"{cert_sha256_hex}\"\n"
+        );
+        if let Some(ep) = endpoint {
+            s.push_str(&format!("endpoint = \"{ep}\"\n"));
+        }
+        if !extra.is_empty() {
+            s.push_str(extra);
+            if !extra.ends_with('\n') {
+                s.push('\n');
+            }
+        }
+        s
+    }
+
+    fn bind_local_udp() -> (UdpSocket, String) {
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_nonblocking(true).unwrap();
+        let addr = udp.local_addr().unwrap().to_string();
+        (udp, addr)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_test_node_with(
+        cert_dir: TempDir,
+        udp_sockets: Vec<UdpSocket>,
+        peers_cfg: PeersConfig,
         override_node_id: Option<[u8; 16]>,
-        peer_sha: [u8; 32],
-        cert_dir: &Path,
+        free_bytes: u64,
+        group_hellos_fn: GroupHellosFn,
+        rpc_handler: Arc<dyn PeerRpcHandler>,
     ) -> TestNode {
-        let dir = TempDir::new().unwrap();
-        let pool_dir = dir.path().join("pool");
-        std::fs::create_dir_all(&pool_dir).unwrap();
-        let store = Arc::new(PeerStateStore::init_on_base_path(&pool_dir).unwrap());
-        if let Some(id) = override_node_id {
+        let pool_dir = TempDir::new().unwrap();
+        let store = Arc::new(PeerStateStore::init_on_base_path(pool_dir.path()).unwrap());
+        let node_id = if let Some(id) = override_node_id {
             store
-                .update_meta(|m| {
+                .update_node_meta(|m| {
                     m.node_id = id;
                     Ok(())
                 })
                 .unwrap();
-        }
-        let cert_path = cert_dir.join("peer.crt");
-        let key_path = cert_dir.join("peer.key");
-        let _ = (alg, node_name);
-
-        let udp_sockets = if listen {
-            let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-            udp.set_nonblocking(true).unwrap();
-            vec![udp]
+            id
         } else {
-            Vec::new()
+            store.node_meta().node_id
         };
 
         let cfg = PeerConfig {
             enabled: true,
-            listen_quic: Vec::new(),
-            endpoint,
-            tls_cert_file: Some(cert_path),
-            tls_key_file: Some(key_path),
-            cert_sha256: Some(peer_sha),
+            tls_cert_file: Some(cert_dir.path().join("peer.crt")),
+            tls_key_file: Some(cert_dir.path().join("peer.key")),
             ..PeerConfig::default()
         };
 
         let transport = PeerTransport::start(
             cfg,
+            Arc::new(ArcSwap::from_pointee(Some(peers_cfg))),
             Arc::clone(&store),
             udp_sockets,
-            Arc::new(|| 123_456_789),
-            Arc::new(|| vec!["alice".to_string()]),
-            Arc::new(DefaultPeerRpcHandler),
+            Arc::new(move || free_bytes),
+            group_hellos_fn,
+            rpc_handler,
             CancellationToken::new(),
         )
+        .await
         .unwrap();
 
         TestNode {
             transport,
             peer_state: store,
-            _dir: dir,
+            node_id,
+            _cert_dir: cert_dir,
+            _pool_dir: pool_dir,
+        }
+    }
+
+    fn simple_group_hello(group: &str, role: &str, group_epoch: u64, fenced: bool) -> WireGroupHello {
+        WireGroupHello {
+            group: group.to_string(),
+            role: role.to_string(),
+            group_epoch,
+            fenced,
         }
     }
 
     #[tokio::test]
     async fn bidirectional_mldsa65_and_mldsa87_handshakes_and_symmetric_ping() {
         for alg in [PeerKeyAlg::MlDsa65, PeerKeyAlg::MlDsa87] {
-            let cert_dir_a = TempDir::new().unwrap();
-            let cert_dir_b = TempDir::new().unwrap();
-            let (_, _, sha_a) = make_node_certs(cert_dir_a.path(), alg, "node-a");
-            let (_, _, sha_b) = make_node_certs(cert_dir_b.path(), alg, "node-b");
+            let cert_a = TempDir::new().unwrap();
+            let cert_b = TempDir::new().unwrap();
+            let sha_a = make_node_certs(cert_a.path(), alg, "node-a");
+            let sha_b = make_node_certs(cert_b.path(), alg, "node-b");
 
-            // Listener-only server ("colo")
-            let listener = start_test_node(alg, "colo", true, None, None, sha_a, cert_dir_b.path());
-            let listen_addr = listener.transport.local_addrs()[0].to_string();
-
-            // Dial-only NAT node ("home")
-            let dialer = start_test_node(
-                alg,
-                "home",
-                false,
-                Some(listen_addr),
+            let (udp_b, addr_b) = bind_local_udp();
+            let listener = start_test_node_with(
+                cert_b,
+                vec![udp_b],
+                build_peers_toml("colo", &[peer_toml_block("node-a", &sha_a, None, "")]),
                 None,
-                sha_b,
-                cert_dir_a.path(),
-            );
+                123_456_789,
+                Arc::new(|_| vec![simple_group_hello("alice", "active", 1, false)]),
+                Arc::new(DefaultPeerRpcHandler),
+            )
+            .await;
 
-            assert!(dialer.transport.wait_connected(Duration::from_secs(5)).await);
-            assert!(listener.transport.wait_connected(Duration::from_secs(5)).await);
+            let dialer = start_test_node_with(
+                cert_a,
+                Vec::new(),
+                build_peers_toml(
+                    "home",
+                    &[peer_toml_block("node-b", &sha_b, Some(&addr_b), "")],
+                ),
+                None,
+                987_654_321,
+                Arc::new(|_| vec![simple_group_hello("alice", "active", 1, false)]),
+                Arc::new(DefaultPeerRpcHandler),
+            )
+            .await;
+
+            dialer
+                .transport
+                .wait_connected("node-b", Duration::from_secs(5))
+                .await
+                .unwrap();
+            listener
+                .transport
+                .wait_connected("node-a", Duration::from_secs(5))
+                .await
+                .unwrap();
 
             // Dialer -> Listener RPC over connection
-            let p1 = dialer.transport.ping().await.unwrap();
+            let p1 = dialer.transport.ping_peer("node-b").await.unwrap();
             assert_eq!(p1.free_bytes, 123_456_789);
 
             // Listener -> Dialer reverse RPC over the SAME connection (NAT traversal)
-            let p2 = listener.transport.ping().await.unwrap();
-            assert_eq!(p2.free_bytes, 123_456_789);
+            let p2 = listener.transport.ping_peer("node-a").await.unwrap();
+            assert_eq!(p2.free_bytes, 987_654_321);
 
-            let st_d = dialer.transport.status();
+            let st_d = dialer.transport.slot_status("node-b").unwrap();
+            assert_eq!(st_d.peer_name, "node-b");
+            assert_eq!(st_d.peer_node_name, "colo");
             assert_eq!(st_d.state, PeerConnectionState::Connected);
             assert_eq!(st_d.local_cert.sig_alg, alg.display_name());
+            assert_eq!(st_d.peer_cert.as_ref().unwrap().sig_alg, alg.display_name());
+            assert_eq!(st_d.local_node_id_hex, hex::encode(dialer.node_id));
             assert_eq!(
-                st_d.peer_cert.as_ref().unwrap().sig_alg,
-                alg.display_name()
+                st_d.peer_node_id_hex.as_deref(),
+                Some(hex::encode(listener.node_id).as_str())
             );
             let qs = st_d
                 .quic_stats
@@ -1590,182 +2264,623 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wrong_pin_rejected_at_mtls_handshake() {
-        let cert_dir_a = TempDir::new().unwrap();
-        let cert_dir_b = TempDir::new().unwrap();
-        let cert_dir_rogue = TempDir::new().unwrap();
-        let (_, _, sha_a) = make_node_certs(cert_dir_a.path(), PeerKeyAlg::MlDsa65, "node-a");
-        let (_, _, _) = make_node_certs(cert_dir_b.path(), PeerKeyAlg::MlDsa65, "node-b");
-        let (_, _, wrong_sha) =
-            make_node_certs(cert_dir_rogue.path(), PeerKeyAlg::MlDsa65, "rogue");
+    async fn unknown_pin_rejected_at_mtls_handshake() {
+        let cert_a = TempDir::new().unwrap();
+        let cert_b = TempDir::new().unwrap();
+        let cert_rogue = TempDir::new().unwrap();
+        let sha_a = make_node_certs(cert_a.path(), PeerKeyAlg::MlDsa65, "node-a");
+        let sha_b = make_node_certs(cert_b.path(), PeerKeyAlg::MlDsa65, "node-b");
+        let sha_rogue = make_node_certs(cert_rogue.path(), PeerKeyAlg::MlDsa65, "rogue");
 
-        let listener = start_test_node(
-            PeerKeyAlg::MlDsa65,
-            "colo",
-            true,
+        let (udp_b, addr_b) = bind_local_udp();
+        let listener = start_test_node_with(
+            cert_b,
+            vec![udp_b],
+            build_peers_toml("colo", &[peer_toml_block("node-a", &sha_a, None, "")]),
             None,
+            1,
+            Arc::new(|_| Vec::new()),
+            Arc::new(DefaultPeerRpcHandler),
+        )
+        .await;
+
+        // Case 1: dialer expects wrong pin for listener.
+        let wrong_expected = start_test_node_with(
+            cert_a,
+            Vec::new(),
+            build_peers_toml(
+                "home",
+                &[peer_toml_block("node-b", &sha_rogue, Some(&addr_b), "")],
+            ),
             None,
-            sha_a,
-            cert_dir_b.path(),
+            2,
+            Arc::new(|_| Vec::new()),
+            Arc::new(DefaultPeerRpcHandler),
+        )
+        .await;
+
+        assert!(
+            wrong_expected
+                .transport
+                .wait_connected("node-b", Duration::from_millis(500))
+                .await
+                .is_err()
         );
-        let listen_addr = listener.transport.local_addrs()[0].to_string();
+        assert!(!listener.transport.is_connected("node-a"));
 
-        // Dialer expects `wrong_sha`, so Node B's cert fails mTLS verification immediately.
-        let dialer = start_test_node(
-            PeerKeyAlg::MlDsa65,
-            "home",
-            false,
-            Some(listen_addr),
+        // Case 2: rogue client knows listener's real pin, but listener doesn't pin rogue.
+        let rogue = start_test_node_with(
+            cert_rogue,
+            Vec::new(),
+            build_peers_toml(
+                "rogue",
+                &[peer_toml_block("node-b", &sha_b, Some(&addr_b), "")],
+            ),
             None,
-            wrong_sha,
-            cert_dir_a.path(),
+            3,
+            Arc::new(|_| Vec::new()),
+            Arc::new(DefaultPeerRpcHandler),
+        )
+        .await;
+
+        assert!(
+            rogue
+                .transport
+                .wait_connected("node-b", Duration::from_millis(500))
+                .await
+                .is_err()
         );
+        assert!(listener.transport.connected_peers().is_empty());
 
-        assert!(!dialer.transport.wait_connected(Duration::from_millis(600)).await);
-        assert!(!listener.transport.is_connected());
-
-        dialer.transport.shutdown().await;
+        rogue.transport.shutdown().await;
+        wrong_expected.transport.shutdown().await;
         listener.transport.shutdown().await;
     }
 
     #[tokio::test]
     async fn dual_dial_tie_breaking_keeps_higher_node_id_outbound_and_closes_duplicate() {
-        let cert_dir_a = TempDir::new().unwrap();
-        let cert_dir_b = TempDir::new().unwrap();
-        let (_, _, sha_a) = make_node_certs(cert_dir_a.path(), PeerKeyAlg::MlDsa65, "low");
-        let (_, _, sha_b) = make_node_certs(cert_dir_b.path(), PeerKeyAlg::MlDsa65, "high");
+        let cert_low = TempDir::new().unwrap();
+        let cert_high = TempDir::new().unwrap();
+        let sha_low = make_node_certs(cert_low.path(), PeerKeyAlg::MlDsa65, "low");
+        let sha_high = make_node_certs(cert_high.path(), PeerKeyAlg::MlDsa65, "high");
 
         let id_low = [0x11u8; 16];
         let id_high = [0x99u8; 16];
 
-        // Bind both UDP sockets up front so both nodes can dial each other simultaneously.
-        let udp_low = UdpSocket::bind("127.0.0.1:0").unwrap();
-        udp_low.set_nonblocking(true).unwrap();
-        let addr_low = udp_low.local_addr().unwrap().to_string();
+        let (udp_low, addr_low) = bind_local_udp();
+        let (udp_high, addr_high) = bind_local_udp();
 
-        let udp_high = UdpSocket::bind("127.0.0.1:0").unwrap();
-        udp_high.set_nonblocking(true).unwrap();
-        let addr_high = udp_high.local_addr().unwrap().to_string();
-
-        let pool_low = TempDir::new().unwrap();
-        let store_low = Arc::new(PeerStateStore::init_on_base_path(pool_low.path()).unwrap());
-        store_low
-            .update_meta(|m| {
-                m.node_id = id_low;
-                Ok(())
-            })
-            .unwrap();
-
-        let pool_high = TempDir::new().unwrap();
-        let store_high = Arc::new(PeerStateStore::init_on_base_path(pool_high.path()).unwrap());
-        store_high
-            .update_meta(|m| {
-                m.node_id = id_high;
-                Ok(())
-            })
-            .unwrap();
-
-        let cancel_low = CancellationToken::new();
-        let cancel_high = CancellationToken::new();
-
-        let low = PeerTransport::start(
-            PeerConfig {
-                enabled: true,
-                endpoint: Some(addr_high),
-                tls_cert_file: Some(cert_dir_a.path().join("peer.crt")),
-                tls_key_file: Some(cert_dir_a.path().join("peer.key")),
-                cert_sha256: Some(sha_b),
-                ..PeerConfig::default()
-            },
-            store_low,
+        let low = start_test_node_with(
+            cert_low,
             vec![udp_low],
-            Arc::new(|| 1),
-            Arc::new(Vec::new),
+            build_peers_toml(
+                "low",
+                &[peer_toml_block("high", &sha_high, Some(&addr_high), "")],
+            ),
+            Some(id_low),
+            1,
+            Arc::new(|_| Vec::new()),
             Arc::new(DefaultPeerRpcHandler),
-            cancel_low,
         )
-        .unwrap();
+        .await;
 
-        let high = PeerTransport::start(
-            PeerConfig {
-                enabled: true,
-                endpoint: Some(addr_low),
-                tls_cert_file: Some(cert_dir_b.path().join("peer.crt")),
-                tls_key_file: Some(cert_dir_b.path().join("peer.key")),
-                cert_sha256: Some(sha_a),
-                ..PeerConfig::default()
-            },
-            store_high,
+        let high = start_test_node_with(
+            cert_high,
             vec![udp_high],
-            Arc::new(|| 2),
-            Arc::new(Vec::new),
+            build_peers_toml(
+                "high",
+                &[peer_toml_block("low", &sha_low, Some(&addr_low), "")],
+            ),
+            Some(id_high),
+            2,
+            Arc::new(|_| Vec::new()),
             Arc::new(DefaultPeerRpcHandler),
-            cancel_high,
         )
-        .unwrap();
+        .await;
 
-        assert!(low.wait_connected(Duration::from_secs(5)).await);
-        assert!(high.wait_connected(Duration::from_secs(5)).await);
+        low.transport
+            .wait_connected("high", Duration::from_secs(5))
+            .await
+            .unwrap();
+        high.transport
+            .wait_connected("low", Duration::from_secs(5))
+            .await
+            .unwrap();
 
-        // Give dual-dial tie-break a brief moment to settle if both arrived within microseconds.
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(low.active_peer_node_id().await, Some(id_high));
-        assert_eq!(high.active_peer_node_id().await, Some(id_low));
-        assert_eq!(high.active_direction().await, Some(ConnDirection::Outbound));
-        assert_eq!(low.active_direction().await, Some(ConnDirection::Inbound));
+        assert_eq!(low.transport.active_peer_node_id("high").await, Some(id_high));
+        assert_eq!(high.transport.active_peer_node_id("low").await, Some(id_low));
+        assert_eq!(
+            high.transport.active_direction("low").await,
+            Some(ConnDirection::Outbound)
+        );
+        assert_eq!(
+            low.transport.active_direction("high").await,
+            Some(ConnDirection::Inbound)
+        );
 
-        assert_eq!(low.ping().await.unwrap().free_bytes, 2);
-        assert_eq!(high.ping().await.unwrap().free_bytes, 1);
+        assert_eq!(low.transport.ping_peer("high").await.unwrap().free_bytes, 2);
+        assert_eq!(high.transport.ping_peer("low").await.unwrap().free_bytes, 1);
 
-        low.shutdown().await;
-        high.shutdown().await;
+        low.transport.shutdown().await;
+        high.transport.shutdown().await;
+    }
+
+    #[derive(Default)]
+    struct IdentityRecordingRpcHandler {
+        recorded: Arc<parking_lot::Mutex<Vec<(String, [u8; 16], PeerOp, i32)>>>,
+    }
+
+    impl PeerRpcHandler for IdentityRecordingRpcHandler {
+        fn handle_stream<'a>(
+            &'a self,
+            peer_name: &'a str,
+            peer_node_id: [u8; 16],
+            op: PeerOp,
+            _header_json: Vec<u8>,
+            mut send: quinn::SendStream,
+            _recv: quinn::RecvStream,
+        ) -> RpcBoxFuture<'a> {
+            Box::pin(async move {
+                self.recorded.lock().push((
+                    peer_name.to_string(),
+                    peer_node_id,
+                    op,
+                    send.priority().unwrap_or_default(),
+                ));
+                let err = BasicErrorResponse {
+                    ok: false,
+                    code: "test".to_string(),
+                    message: "ok".to_string(),
+                };
+                let _ = write_frame_header(&mut send, op, &err).await;
+                let _ = send.finish();
+            })
+        }
     }
 
     #[tokio::test]
-    async fn epoch_mismatch_sets_needs_rebootstrap_on_both_nodes() {
-        let cert_dir_a = TempDir::new().unwrap();
-        let cert_dir_b = TempDir::new().unwrap();
-        let (_, _, sha_a) = make_node_certs(cert_dir_a.path(), PeerKeyAlg::MlDsa65, "node-a");
-        let (_, _, sha_b) = make_node_certs(cert_dir_b.path(), PeerKeyAlg::MlDsa65, "node-b");
+    async fn three_node_mesh_connects_and_routes_independently() {
+        let cert_a = TempDir::new().unwrap();
+        let cert_b = TempDir::new().unwrap();
+        let cert_c = TempDir::new().unwrap();
+        let sha_a = make_node_certs(cert_a.path(), PeerKeyAlg::MlDsa65, "node-a");
+        let sha_b = make_node_certs(cert_b.path(), PeerKeyAlg::MlDsa65, "node-b");
+        let sha_c = make_node_certs(cert_c.path(), PeerKeyAlg::MlDsa65, "node-c");
 
-        let listener =
-            start_test_node(PeerKeyAlg::MlDsa65, "colo", true, None, None, sha_a, cert_dir_b.path());
-        listener.peer_state.bump_epoch_standalone().unwrap(); // epoch = 2
-        let listen_addr = listener.transport.local_addrs()[0].to_string();
+        let (udp_a, addr_a) = bind_local_udp();
+        let (udp_b, addr_b) = bind_local_udp();
+        let (udp_c, addr_c) = bind_local_udp();
 
-        let dialer = start_test_node(
-            PeerKeyAlg::MlDsa65,
-            "home",
-            false,
-            Some(listen_addr),
-            None,
-            sha_b,
-            cert_dir_a.path(),
-        ); // epoch = 1
+        let rec_c = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let node_a = start_test_node_with(
+            cert_a,
+            vec![udp_a],
+            build_peers_toml(
+                "node-a",
+                &[
+                    peer_toml_block("node-b", &sha_b, Some(&addr_b), ""),
+                    peer_toml_block("node-c", &sha_c, Some(&addr_c), ""),
+                ],
+            ),
+            Some([0x11; 16]),
+            100,
+            Arc::new(|_| Vec::new()),
+            Arc::new(DefaultPeerRpcHandler),
+        )
+        .await;
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while dialer.transport.status().state != PeerConnectionState::NeedsRebootstrap
-            || listener.transport.status().state != PeerConnectionState::NeedsRebootstrap
-        {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "timed out waiting for NeedsRebootstrap: dialer={:?} listener={:?}",
-                dialer.transport.status().state,
-                listener.transport.status().state
+        let node_b = start_test_node_with(
+            cert_b,
+            vec![udp_b],
+            build_peers_toml(
+                "node-b",
+                &[
+                    peer_toml_block("node-a", &sha_a, Some(&addr_a), ""),
+                    peer_toml_block("node-c", &sha_c, Some(&addr_c), ""),
+                ],
+            ),
+            Some([0x22; 16]),
+            200,
+            Arc::new(|_| Vec::new()),
+            Arc::new(DefaultPeerRpcHandler),
+        )
+        .await;
+
+        let node_c = start_test_node_with(
+            cert_c,
+            vec![udp_c],
+            build_peers_toml(
+                "node-c",
+                &[
+                    peer_toml_block("node-a", &sha_a, Some(&addr_a), ""),
+                    peer_toml_block("node-b", &sha_b, Some(&addr_b), ""),
+                ],
+            ),
+            Some([0x33; 16]),
+            300,
+            Arc::new(|_| Vec::new()),
+            Arc::new(IdentityRecordingRpcHandler {
+                recorded: Arc::clone(&rec_c),
+            }),
+        )
+        .await;
+
+        for (node, expected) in [
+            (&node_a, ["node-b", "node-c"]),
+            (&node_b, ["node-a", "node-c"]),
+            (&node_c, ["node-a", "node-b"]),
+        ] {
+            for peer in expected {
+                node.transport
+                    .wait_connected(peer, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                node.transport.connected_peers(),
+                expected.iter().map(|s| s.to_string()).collect::<Vec<_>>()
             );
-            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert_eq!(
-            dialer.transport.status().state,
-            PeerConnectionState::NeedsRebootstrap
+
+        assert_eq!(node_a.transport.ping_peer("node-b").await.unwrap().free_bytes, 200);
+        assert_eq!(node_a.transport.ping_peer("node-c").await.unwrap().free_bytes, 300);
+        assert_eq!(node_b.transport.ping_peer("node-c").await.unwrap().free_bytes, 300);
+
+        use super::super::wire::ListReposRequest;
+        for (src, expected_name, expected_id) in [
+            (&node_a, "node-a", [0x11; 16]),
+            (&node_b, "node-b", [0x22; 16]),
+        ] {
+            let (mut send, mut recv) = src.transport.open_bi("node-c").await.unwrap();
+            write_frame_header(
+                &mut send,
+                PeerOp::ListRepos,
+                &ListReposRequest { groups: Vec::new() },
+            )
+            .await
+            .unwrap();
+            send.finish().unwrap();
+            let _: BasicErrorResponse =
+                read_typed_frame(&mut recv, PeerOp::ListRepos).await.unwrap();
+            assert!(
+                rec_c
+                    .lock()
+                    .iter()
+                    .any(|(name, id, op, _)| name == expected_name
+                        && *id == expected_id
+                        && *op == PeerOp::ListRepos)
+            );
+        }
+
+        node_a.transport.shutdown().await;
+        node_b.transport.shutdown().await;
+        node_c.transport.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn per_group_epoch_mismatch_flags_only_affected_group_and_keeps_connection_alive() {
+        let cert_a = TempDir::new().unwrap();
+        let cert_b = TempDir::new().unwrap();
+        let sha_a = make_node_certs(cert_a.path(), PeerKeyAlg::MlDsa65, "node-a");
+        let sha_b = make_node_certs(cert_b.path(), PeerKeyAlg::MlDsa65, "node-b");
+
+        let (udp_b, addr_b) = bind_local_udp();
+        // node-b uses local "from-a-photos" mapped to shared wire name "from-a-photos" with
+        // higher epoch (2), while "docs" matches at epoch 1 on both nodes.
+        let node_b = start_test_node_with(
+            cert_b,
+            vec![udp_b],
+            build_peers_toml(
+                "node-b",
+                &[peer_toml_block(
+                    "node-a",
+                    &sha_a,
+                    None,
+                    "sync_config = \"bidirectional\"\n[[peers.groups]]\nlocal = \"from-a-photos\"\nremote = \"from-a-photos\"\nrole = \"active\"\n",
+                )],
+            ),
+            None,
+            222,
+            Arc::new(|_| {
+                vec![
+                    simple_group_hello("from-a-photos", "active", 2, true),
+                    simple_group_hello("docs", "active", 1, false),
+                ]
+            }),
+            Arc::new(DefaultPeerRpcHandler),
+        )
+        .await;
+        node_b
+            .peer_state
+            .bump_group_epoch_fence_peer("from-a-photos", "node-a")
+            .unwrap();
+
+        let node_a = start_test_node_with(
+            cert_a,
+            Vec::new(),
+            build_peers_toml(
+                "node-a",
+                &[peer_toml_block(
+                    "node-b",
+                    &sha_b,
+                    Some(&addr_b),
+                    "sync_config = \"bidirectional\"\n[[peers.groups]]\nlocal = \"photos\"\nremote = \"from-a-photos\"\nrole = \"active\"\n",
+                )],
+            ),
+            None,
+            111,
+            Arc::new(|_| {
+                vec![
+                    simple_group_hello("from-a-photos", "active", 1, false),
+                    simple_group_hello("docs", "active", 1, false),
+                ]
+            }),
+            Arc::new(DefaultPeerRpcHandler),
+        )
+        .await;
+
+        node_a
+            .transport
+            .wait_connected("node-b", Duration::from_secs(5))
+            .await
+            .unwrap();
+        node_b
+            .transport
+            .wait_connected("node-a", Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        // QUIC link stays connected on both sides despite group epoch mismatch.
+        assert!(node_a.transport.is_connected("node-b"));
+        assert!(node_b.transport.is_connected("node-a"));
+
+        // Lower-epoch side flags only "photos"; "docs" remains healthy.
+        assert!(
+            node_a
+                .peer_state
+                .get_group_epoch("photos")
+                .unwrap()
+                .unwrap()
+                .needs_rebootstrap
+        );
+        assert!(
+            node_a
+                .peer_state
+                .get_group_epoch("docs")
+                .unwrap()
+                .is_none_or(|g| !g.needs_rebootstrap)
         );
         assert_eq!(
-            listener.transport.status().state,
+            node_a.transport.slot_status("node-b").unwrap().state,
             PeerConnectionState::NeedsRebootstrap
         );
 
-        dialer.transport.shutdown().await;
-        listener.transport.shutdown().await;
+        // Higher-epoch side does NOT mark itself as needing rebootstrap.
+        assert!(
+            !node_b
+                .peer_state
+                .get_group_epoch("from-a-photos")
+                .unwrap()
+                .unwrap()
+                .needs_rebootstrap
+        );
+        assert_eq!(
+            node_b.transport.slot_status("node-a").unwrap().state,
+            PeerConnectionState::Connected
+        );
+
+        // RPCs continue working over the live QUIC connection.
+        assert_eq!(node_a.transport.ping_peer("node-b").await.unwrap().free_bytes, 222);
+        assert_eq!(node_b.transport.ping_peer("node-a").await.unwrap().free_bytes, 111);
+
+        // Once the lower-epoch group finishes rebootstrap, status returns to Connected.
+        node_a
+            .peer_state
+            .update_group_epoch("photos", |st| {
+                st.group_epoch = 2;
+                st.needs_rebootstrap = false;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            node_a.transport.slot_status("node-b").unwrap().state,
+            PeerConnectionState::Connected
+        );
+
+        node_a.transport.shutdown().await;
+        node_b.transport.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn reload_peers_isolates_remove_repin_and_preserves_policy_only_connection() {
+        let cert_a = TempDir::new().unwrap();
+        let cert_b = TempDir::new().unwrap();
+        let cert_c = TempDir::new().unwrap();
+        let sha_a = make_node_certs(cert_a.path(), PeerKeyAlg::MlDsa65, "node-a");
+        let sha_b = make_node_certs(cert_b.path(), PeerKeyAlg::MlDsa65, "node-b");
+        let sha_c = make_node_certs(cert_c.path(), PeerKeyAlg::MlDsa65, "node-c");
+
+        let (udp_a, addr_a) = bind_local_udp();
+        let (udp_b, addr_b) = bind_local_udp();
+        let (udp_c, addr_c) = bind_local_udp();
+
+        let node_a = start_test_node_with(
+            cert_a,
+            vec![udp_a],
+            build_peers_toml(
+                "node-a",
+                &[
+                    peer_toml_block(
+                        "node-b",
+                        &sha_b,
+                        Some(&addr_b),
+                        "sync_config = \"push\"\nmax_bandwidth = \"10MiB/s\"\n",
+                    ),
+                    peer_toml_block("node-c", &sha_c, Some(&addr_c), ""),
+                ],
+            ),
+            Some([0x11; 16]),
+            1,
+            Arc::new(|_| Vec::new()),
+            Arc::new(DefaultPeerRpcHandler),
+        )
+        .await;
+
+        let node_b = start_test_node_with(
+            cert_b,
+            vec![udp_b],
+            build_peers_toml(
+                "node-b",
+                &[peer_toml_block("node-a", &sha_a, Some(&addr_a), "")],
+            ),
+            Some([0x22; 16]),
+            2,
+            Arc::new(|_| Vec::new()),
+            Arc::new(DefaultPeerRpcHandler),
+        )
+        .await;
+
+        let node_c = start_test_node_with(
+            cert_c,
+            vec![udp_c],
+            build_peers_toml(
+                "node-c",
+                &[peer_toml_block("node-a", &sha_a, Some(&addr_a), "")],
+            ),
+            Some([0x33; 16]),
+            3,
+            Arc::new(|_| Vec::new()),
+            Arc::new(DefaultPeerRpcHandler),
+        )
+        .await;
+
+        node_a
+            .transport
+            .wait_connected("node-b", Duration::from_secs(5))
+            .await
+            .unwrap();
+        node_a
+            .transport
+            .wait_connected("node-c", Duration::from_secs(5))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let mut events = node_a.transport.subscribe_peer_events();
+
+        // 1. Policy-only update on node-b preserves both connections without disconnecting.
+        let policy_cfg = build_peers_toml(
+            "node-a",
+            &[
+                peer_toml_block(
+                    "node-b",
+                    &sha_b,
+                    Some(&addr_b),
+                    "sync_config = \"bidirectional\"\nmax_bandwidth = \"50MiB/s\"\n",
+                ),
+                peer_toml_block("node-c", &sha_c, Some(&addr_c), ""),
+            ],
+        );
+        let diff = node_a.transport.reload_peers(&policy_cfg).await.unwrap();
+        assert_eq!(
+            diff,
+            PeersReloadDiff {
+                policy_updated: vec!["node-b".to_string()],
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            node_a.transport.slot_status("node-b").unwrap().sync_config,
+            "bidirectional"
+        );
+        assert!(node_a.transport.is_connected("node-b"));
+        assert!(node_a.transport.is_connected("node-c"));
+        assert!(events.try_recv().is_err());
+
+        // 2. Re-pinning node-b disconnects only node-b while node-c remains untouched.
+        let new_b_dir = TempDir::new().unwrap();
+        let new_sha_b = make_node_certs(new_b_dir.path(), PeerKeyAlg::MlDsa65, "node-b-new");
+        let repin_cfg = build_peers_toml(
+            "node-a",
+            &[
+                peer_toml_block(
+                    "node-b",
+                    &new_sha_b,
+                    Some(&addr_b),
+                    "sync_config = \"bidirectional\"\nmax_bandwidth = \"50MiB/s\"\n",
+                ),
+                peer_toml_block("node-c", &sha_c, Some(&addr_c), ""),
+            ],
+        );
+        let diff = node_a.transport.reload_peers(&repin_cfg).await.unwrap();
+        assert_eq!(
+            diff,
+            PeersReloadDiff {
+                repinned: vec!["node-b".to_string()],
+                ..Default::default()
+            }
+        );
+
+        let mut saw_b_disconnect = false;
+        while let Ok(ev) = events.try_recv() {
+            assert_ne!(ev.peer_name, "node-c", "node-c must not disconnect");
+            if ev.peer_name == "node-b" && ev.state == PeerConnectionState::Disconnected {
+                saw_b_disconnect = true;
+            }
+        }
+        assert!(saw_b_disconnect, "expected disconnect event for repinned node-b");
+        assert!(!node_a.transport.is_connected("node-b"));
+        assert!(node_a.transport.is_connected("node-c"));
+        assert_eq!(node_a.transport.ping_peer("node-c").await.unwrap().free_bytes, 3);
+
+        // 3. Removing node-b leaves node-c connected uninterrupted.
+        let remove_cfg = build_peers_toml(
+            "node-a",
+            &[peer_toml_block("node-c", &sha_c, Some(&addr_c), "")],
+        );
+        let diff = node_a.transport.reload_peers(&remove_cfg).await.unwrap();
+        assert_eq!(
+            diff,
+            PeersReloadDiff {
+                removed: vec!["node-b".to_string()],
+                ..Default::default()
+            }
+        );
+        assert_eq!(node_a.transport.peer_names(), vec!["node-c".to_string()]);
+        assert!(node_a.transport.is_connected("node-c"));
+        assert_eq!(node_a.transport.ping_peer("node-c").await.unwrap().free_bytes, 3);
+        while let Ok(ev) = events.try_recv() {
+            assert_ne!(ev.peer_name, "node-c", "node-c must not disconnect");
+        }
+
+        // 4. Re-adding node-b with its actual pin reconnects cleanly.
+        let readd_cfg = build_peers_toml(
+            "node-a",
+            &[
+                peer_toml_block("node-b", &sha_b, Some(&addr_b), ""),
+                peer_toml_block("node-c", &sha_c, Some(&addr_c), ""),
+            ],
+        );
+        let diff = node_a.transport.reload_peers(&readd_cfg).await.unwrap();
+        assert_eq!(
+            diff,
+            PeersReloadDiff {
+                added: vec!["node-b".to_string()],
+                ..Default::default()
+            }
+        );
+        node_a
+            .transport
+            .wait_connected("node-b", Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(node_a.transport.ping_peer("node-b").await.unwrap().free_bytes, 2);
+        assert!(node_a.transport.is_connected("node-c"));
+
+        node_a.transport.shutdown().await;
+        node_b.transport.shutdown().await;
+        node_c.transport.shutdown().await;
     }
 
     #[test]
@@ -1780,85 +2895,57 @@ mod tests {
         assert!(after_tx >= before_tx);
     }
 
-    #[derive(Default)]
-    struct PriorityRecordingRpcHandler {
-        recorded: Arc<parking_lot::Mutex<Vec<(PeerOp, i32)>>>,
-    }
-
-    impl PeerRpcHandler for PriorityRecordingRpcHandler {
-        fn handle_stream<'a>(
-            &'a self,
-            op: PeerOp,
-            _header_json: Vec<u8>,
-            mut send: quinn::SendStream,
-            _recv: quinn::RecvStream,
-        ) -> RpcBoxFuture<'a> {
-            Box::pin(async move {
-                self.recorded
-                    .lock()
-                    .push((op, send.priority().unwrap_or_default()));
-                let err = BasicErrorResponse {
-                    ok: false,
-                    code: "test".to_string(),
-                    message: "ok".to_string(),
-                };
-                let _ = write_frame_header(&mut send, op, &err).await;
-                let _ = send.finish();
-            })
-        }
-    }
-
     #[tokio::test]
     async fn control_rpcs_get_higher_stream_priority_than_fetch_blob() {
         use super::super::wire::{FetchBlobRequest, ListReposRequest};
 
-        let cert_dir_a = TempDir::new().unwrap();
-        let cert_dir_b = TempDir::new().unwrap();
-        let (_, _, sha_a) = make_node_certs(cert_dir_a.path(), PeerKeyAlg::MlDsa65, "node-a");
-        let (_, _, sha_b) = make_node_certs(cert_dir_b.path(), PeerKeyAlg::MlDsa65, "node-b");
+        let cert_a = TempDir::new().unwrap();
+        let cert_b = TempDir::new().unwrap();
+        let sha_a = make_node_certs(cert_a.path(), PeerKeyAlg::MlDsa65, "node-a");
+        let sha_b = make_node_certs(cert_b.path(), PeerKeyAlg::MlDsa65, "node-b");
 
-        let listener_dir = TempDir::new().unwrap();
-        let listener_pool = listener_dir.path().join("pool");
-        std::fs::create_dir_all(&listener_pool).unwrap();
-        let listener_store = Arc::new(PeerStateStore::init_on_base_path(&listener_pool).unwrap());
-        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-        udp.set_nonblocking(true).unwrap();
+        let (udp_b, addr_b) = bind_local_udp();
         let recorded = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let handler = Arc::new(PriorityRecordingRpcHandler {
-            recorded: Arc::clone(&recorded),
-        });
-        let listener = PeerTransport::start(
-            PeerConfig {
-                enabled: true,
-                tls_cert_file: Some(cert_dir_b.path().join("peer.crt")),
-                tls_key_file: Some(cert_dir_b.path().join("peer.key")),
-                cert_sha256: Some(sha_a),
-                ..PeerConfig::default()
-            },
-            listener_store,
-            vec![udp],
-            Arc::new(|| 123_456_789),
-            Arc::new(|| vec!["alice".to_string()]),
-            handler,
-            CancellationToken::new(),
+        let listener = start_test_node_with(
+            cert_b,
+            vec![udp_b],
+            build_peers_toml("colo", &[peer_toml_block("dialer", &sha_a, None, "")]),
+            Some([0xBB; 16]),
+            123_456_789,
+            Arc::new(|_| vec![simple_group_hello("alice", "active", 1, false)]),
+            Arc::new(IdentityRecordingRpcHandler {
+                recorded: Arc::clone(&recorded),
+            }),
         )
-        .unwrap();
-        let listen_addr = listener.local_addrs()[0].to_string();
+        .await;
 
-        let dialer = start_test_node(
-            PeerKeyAlg::MlDsa65,
-            "dialer",
-            false,
-            Some(listen_addr),
-            None,
-            sha_b,
-            cert_dir_a.path(),
-        );
-        assert!(dialer.transport.wait_connected(Duration::from_secs(5)).await);
-        assert!(listener.wait_connected(Duration::from_secs(5)).await);
+        let dialer = start_test_node_with(
+            cert_a,
+            Vec::new(),
+            build_peers_toml(
+                "home",
+                &[peer_toml_block("colo", &sha_b, Some(&addr_b), "")],
+            ),
+            Some([0xAA; 16]),
+            1,
+            Arc::new(|_| vec![simple_group_hello("alice", "active", 1, false)]),
+            Arc::new(DefaultPeerRpcHandler),
+        )
+        .await;
+
+        dialer
+            .transport
+            .wait_connected("colo", Duration::from_secs(5))
+            .await
+            .unwrap();
+        listener
+            .transport
+            .wait_connected("dialer", Duration::from_secs(5))
+            .await
+            .unwrap();
 
         // Initiator streams get control priority.
-        let (mut send, mut recv) = dialer.transport.open_bi().await.unwrap();
+        let (mut send, mut recv) = dialer.transport.open_bi("colo").await.unwrap();
         assert_eq!(send.priority().unwrap(), PEER_STREAM_PRIORITY_CONTROL);
         write_frame_header(
             &mut send,
@@ -1871,7 +2958,7 @@ mod tests {
         let _: BasicErrorResponse = read_typed_frame(&mut recv, PeerOp::ListRepos).await.unwrap();
 
         // Bulk FetchBlob responder streams get bulk priority (0 < control priority 10).
-        let (mut send, mut recv) = dialer.transport.open_bi().await.unwrap();
+        let (mut send, mut recv) = dialer.transport.open_bi("colo").await.unwrap();
         assert_eq!(send.priority().unwrap(), PEER_STREAM_PRIORITY_CONTROL);
         write_frame_header(
             &mut send,
@@ -1892,13 +2979,23 @@ mod tests {
         assert_eq!(
             observed,
             vec![
-                (PeerOp::ListRepos, PEER_STREAM_PRIORITY_CONTROL),
-                (PeerOp::FetchBlob, PEER_STREAM_PRIORITY_BULK),
+                (
+                    "dialer".to_string(),
+                    [0xAA; 16],
+                    PeerOp::ListRepos,
+                    PEER_STREAM_PRIORITY_CONTROL
+                ),
+                (
+                    "dialer".to_string(),
+                    [0xAA; 16],
+                    PeerOp::FetchBlob,
+                    PEER_STREAM_PRIORITY_BULK
+                ),
             ]
         );
 
         dialer.transport.shutdown().await;
-        listener.shutdown().await;
+        listener.transport.shutdown().await;
     }
 
     #[test]

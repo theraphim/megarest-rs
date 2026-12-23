@@ -26,7 +26,9 @@ use crate::peer::config::PeersConfig;
 use crate::peer::wire::{ConfigPushRequest, ConfigPushResponse, MAX_CONFIG_PUSH_TOML_BYTES};
 use crate::reload::{ReloadTrigger, Reloader};
 use crate::storage::fd_cache::sync_dir;
-use crate::storage::peer_state::{ClusterMeta, PeerStateStore};
+use crate::storage::peer_state::{
+    NodeMeta, PeerConfigSync, PeerStateStore, RECENT_SHA256_CAP, push_recent_sha256,
+};
 use crate::storage::s3_repo::build_s3_object_store;
 use crate::storage::unix_now_secs;
 use crate::telemetry;
@@ -137,6 +139,8 @@ pub enum ConfigStoreError {
     NotFound(String),
     #[error("concurrent config modification detected (ETag mismatch): {0}")]
     PreconditionFailed(String),
+    #[error("configuration is read-only on this node: {0}")]
+    ReadOnly(String),
     #[error("invalid configuration: {0}")]
     Validation(String),
     #[error("config file I/O error: {0}")]
@@ -516,6 +520,27 @@ impl ConfigStore {
         matches!(self.backend, ConfigStoreBackend::S3 { .. })
     }
 
+    /// Returns `true` when running in QUIC peer mode with only `sync_config = "pull"` peers
+    /// (zero `"push"` or `"bidirectional"` peers), blocking local config edits.
+    pub fn is_read_only(&self) -> bool {
+        if self.backend_kind() != ConfigBackendKind::Quic {
+            return false;
+        }
+        let peers_snap = self.validator.peers_config.load();
+        (**peers_snap)
+            .as_ref()
+            .is_some_and(PeersConfig::is_config_read_only)
+    }
+
+    fn ensure_writable(&self) -> Result<(), ConfigStoreError> {
+        if self.is_read_only() {
+            return Err(ConfigStoreError::ReadOnly(
+                "configuration is managed by upstream peer(s) (sync_config = \"pull\")".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn s3_poll_interval(&self) -> Duration {
         match &self.backend {
             ConfigStoreBackend::S3 { poll_interval, .. } => *poll_interval,
@@ -775,6 +800,7 @@ impl ConfigStore {
         expected_etag: Option<&str>,
         expected_local_sha: Option<[u8; 32]>,
     ) -> Result<ConfigWriteResult, ConfigStoreError> {
+        self.ensure_writable()?;
         let validator = self.validator.clone();
         let text_for_val = raw_toml.clone();
         tokio::task::spawn_blocking(move || match target {
@@ -820,7 +846,7 @@ impl ConfigStore {
                     .map_err(|e| ConfigStoreError::Io(format!("write task panicked: {e}")))??;
 
                     if let Some(ps) = peer_state {
-                        update_peer_meta_local_write(ps, target, &parsed_meta, new_sha)?;
+                        update_peer_meta_local_write(ps, target, &parsed_meta, prev_sha, new_sha)?;
                     }
 
                     let snap = ConfigDocSnapshot {
@@ -880,7 +906,7 @@ impl ConfigStore {
         if let Some(prev_sha) = prev_sha_opt {
             if self.peer_state().is_some() {
                 if let Some(repl) = self.peer_replicator.get().and_then(Weak::upgrade) {
-                    match repl.push_config_target_with_prev(target, prev_sha).await {
+                    match repl.push_config_target_to_all(target, prev_sha).await {
                         Ok(_) => {
                             peer_pushed = true;
                             telemetry::record_config_store_sync("quic", "ok");
@@ -914,6 +940,7 @@ impl ConfigStore {
     where
         F: FnMut(&mut AuthConfigFile) -> Result<(), ConfigStoreError>,
     {
+        self.ensure_writable()?;
         let attempts = max_retries.saturating_add(1).max(1);
         for attempt in 0..attempts {
             let snap = self.load(ConfigTarget::Config).await?;
@@ -955,6 +982,7 @@ impl ConfigStore {
     where
         F: FnMut(&mut UiUsersFileDoc) -> Result<(), ConfigStoreError>,
     {
+        self.ensure_writable()?;
         let attempts = max_retries.saturating_add(1).max(1);
         for attempt in 0..attempts {
             let (mut doc, etag, prev_sha) = match self.load(ConfigTarget::UiUsers).await {
@@ -998,15 +1026,15 @@ impl ConfigStore {
     fn compute_next_meta(&self, target: ConfigTarget, doc_meta: Option<&ConfigMeta>) -> ConfigMeta {
         let mut base_version = doc_meta.map(|m| m.version).unwrap_or(0);
         if let Some(ps) = self.peer_state() {
-            let pm = ps.meta();
+            let pm = ps.node_meta();
             base_version = base_version.max(target_version(&pm, target));
         }
         if let Some(repl) = self.peer_replicator.get().and_then(Weak::upgrade) {
-            base_version = base_version.max(repl.peer_known_config_version(target));
+            base_version = base_version.max(repl.max_known_peer_config_version(target));
         }
         let origin_node = self
             .peer_state()
-            .map(|ps| hex::encode(ps.meta().node_id));
+            .map(|ps| hex::encode(ps.node_meta().node_id));
 
         ConfigMeta {
             version: base_version.saturating_add(1),
@@ -1028,10 +1056,19 @@ impl ConfigStore {
         let Some(snap) = snap else {
             return Ok(());
         };
+        let cur_meta = ps.node_meta();
+        let cur_sha = target_sha256(&cur_meta, target);
+        if cur_sha == snap.sha256
+            && cur_sha != [0u8; 32]
+            && target_recent_sha256s(&cur_meta, target).contains(&cur_sha)
+        {
+            return Ok(());
+        }
         let now = unix_now_secs();
-        ps.update_meta(|meta| {
+        ps.update_node_meta(|meta| {
             let cur_sha = target_sha256(meta, target);
             if cur_sha == snap.sha256 && cur_sha != [0u8; 32] {
+                push_recent_sha256(target_recent_sha256s_mut(meta, target), cur_sha);
                 return Ok(());
             }
             if cur_sha == [0u8; 32] {
@@ -1065,22 +1102,28 @@ impl ConfigStore {
                 let origin = meta.node_id;
                 set_target_fields(meta, target, next_ver, now, origin, snap.sha256);
             }
+            let recent = target_recent_sha256s_mut(meta, target);
+            push_recent_sha256(recent, cur_sha);
+            push_recent_sha256(recent, snap.sha256);
             Ok(())
         })
         .map_err(|e| ConfigStoreError::Io(e.to_string()))?;
         Ok(())
     }
 
-    /// Updates `.peer-state.redb` and pushes over QUIC if a manual `SIGHUP`/disk reload modified `target`.
+    /// Updates `.peer-state.redb` and fans out over QUIC if a manual `SIGHUP`/disk reload modified `target`.
     pub async fn record_manual_reload_and_push(
         &self,
         target: ConfigTarget,
         snap: &ConfigDocSnapshot,
     ) {
+        if self.is_read_only() {
+            return;
+        }
         let Some(ps) = self.peer_state() else {
             return;
         };
-        let prev_sha = target_sha256(&ps.meta(), target);
+        let prev_sha = target_sha256(&ps.node_meta(), target);
         if prev_sha == snap.sha256 && prev_sha != [0u8; 32] {
             return;
         }
@@ -1088,91 +1131,168 @@ impl ConfigStore {
             return;
         }
         if let Some(repl) = self.peer_replicator.get().and_then(Weak::upgrade) {
-            match repl.push_config_target_with_prev(target, prev_sha).await {
+            match repl.push_config_target_to_all(target, prev_sha).await {
                 Ok(_) => telemetry::record_config_store_sync("quic", "ok"),
                 Err(_) => telemetry::record_config_store_sync("quic", "deferred"),
             }
         }
     }
 
-    /// Applies an inbound QUIC `PeerOp::ConfigPush` payload after full validation, enforcing LWW
-    /// ordering `(version, updated_unix, origin_node)` and concurrent-edit conflict detection.
+    /// Applies an inbound QUIC `PeerOp::ConfigPush` payload after trust-role and full TOML
+    /// validation, enforcing ancestor-aware fast-forwarding, superseded-ancestor suppression,
+    /// and deterministic LWW conflict resolution.
+    ///
+    /// Returns `(response, should_forward)`, where `should_forward` is `true` only when the
+    /// local file was updated to the incoming bytes so the caller gossips to other eligible peers.
     pub async fn apply_remote_push(
         &self,
+        sender_peer_name: &str,
+        sender_node_id: [u8; 16],
         req: &ConfigPushRequest,
-    ) -> Result<ConfigPushResponse, ConfigStoreError> {
-        let Some(target) = ConfigTarget::from_str_name(&req.target) else {
-            return Ok(ConfigPushResponse {
-                ok: false,
-                applied: false,
-                conflict: false,
-                code: Some("invalid_target".to_string()),
-                error: Some(format!("unknown config target {:?}", req.target)),
-                current_version: 0,
-                current_sha256: [0; 32],
-            });
+        raw_bytes: &[u8],
+    ) -> (ConfigPushResponse, bool) {
+        let target_opt = ConfigTarget::from_str_name(&req.target);
+
+        let peers_snap = self.validator.peers_config.load();
+        let can_accept = (**peers_snap)
+            .as_ref()
+            .is_some_and(|p| p.can_accept_config_push(sender_peer_name));
+        drop(peers_snap);
+        if !can_accept {
+            let (cur_ver, cur_sha) = match (self.peer_state(), target_opt) {
+                (Some(ps), Some(t)) => {
+                    let m = ps.node_meta();
+                    (target_version(&m, t), target_sha256(&m, t))
+                }
+                _ => (0, [0u8; 32]),
+            };
+            telemetry::record_config_store_sync("quic", "forbidden");
+            return (
+                rejected_push_resp(
+                    "config_sync_forbidden",
+                    format!(
+                        "peer {sender_peer_name:?} is not authorized to push config to this node"
+                    ),
+                    cur_ver,
+                    cur_sha,
+                ),
+                false,
+            );
+        }
+
+        let Some(target) = target_opt else {
+            return (
+                rejected_push_resp(
+                    "invalid_target",
+                    format!("unknown config target {:?}", req.target),
+                    0,
+                    [0; 32],
+                ),
+                false,
+            );
         };
         let Some(ps) = self.peer_state() else {
-            return Err(ConfigStoreError::NotSupported(
-                "ConfigPush requires local QUIC peer state".to_string(),
-            ));
+            return (
+                rejected_push_resp(
+                    "not_supported",
+                    "ConfigPush requires local QUIC peer state".to_string(),
+                    0,
+                    [0; 32],
+                ),
+                false,
+            );
         };
         let Some(local_path) = self.local_path(target).map(Path::to_path_buf) else {
-            return Err(ConfigStoreError::NotSupported(
-                "ConfigPush requires local path".to_string(),
-            ));
+            return (
+                rejected_push_resp(
+                    "not_supported",
+                    "ConfigPush requires local path".to_string(),
+                    0,
+                    [0; 32],
+                ),
+                false,
+            );
         };
 
-        if req.payload_toml.len() > MAX_CONFIG_PUSH_TOML_BYTES {
-            return Ok(ConfigPushResponse {
-                ok: false,
-                applied: false,
-                conflict: false,
-                code: Some("payload_too_large".to_string()),
-                error: Some(format!(
-                    "config payload {} bytes exceeds {} byte limit",
-                    req.payload_toml.len(),
-                    MAX_CONFIG_PUSH_TOML_BYTES
-                )),
-                current_version: target_version(&ps.meta(), target),
-                current_sha256: target_sha256(&ps.meta(), target),
-            });
+        let cur_meta = ps.node_meta();
+        let cur_ver = target_version(&cur_meta, target);
+        let cur_sha = target_sha256(&cur_meta, target);
+
+        if raw_bytes.len() > MAX_CONFIG_PUSH_TOML_BYTES {
+            return (
+                rejected_push_resp(
+                    "payload_too_large",
+                    format!(
+                        "config payload {} bytes exceeds {} byte limit",
+                        raw_bytes.len(),
+                        MAX_CONFIG_PUSH_TOML_BYTES
+                    ),
+                    cur_ver,
+                    cur_sha,
+                ),
+                false,
+            );
         }
 
-        let computed_sha = sha256_bytes(req.payload_toml.as_bytes());
+        let computed_sha = sha256_bytes(raw_bytes);
         if computed_sha != req.payload_sha256 {
-            return Ok(ConfigPushResponse {
-                ok: false,
-                applied: false,
-                conflict: false,
-                code: Some("checksum_mismatch".to_string()),
-                error: Some("payload SHA-256 mismatch".to_string()),
-                current_version: target_version(&ps.meta(), target),
-                current_sha256: target_sha256(&ps.meta(), target),
-            });
+            return (
+                rejected_push_resp(
+                    "checksum_mismatch",
+                    "payload SHA-256 mismatch".to_string(),
+                    cur_ver,
+                    cur_sha,
+                ),
+                false,
+            );
         }
+
+        let payload_toml = match std::str::from_utf8(raw_bytes) {
+            Ok(s) => s,
+            Err(_) => {
+                telemetry::record_config_store_sync("quic", "validation_rejected");
+                return (
+                    rejected_push_resp(
+                        "invalid_config",
+                        "config payload is not valid UTF-8".to_string(),
+                        cur_ver,
+                        cur_sha,
+                    ),
+                    false,
+                );
+            }
+        };
 
         // Validate TOML and compile completely BEFORE touching disk or .peer-state.redb.
         let validator = self.validator.clone();
-        let toml_for_val = req.payload_toml.clone();
-        let val_res = tokio::task::spawn_blocking(move || match target {
+        let toml_for_val = payload_toml.to_string();
+        let val_join = tokio::task::spawn_blocking(move || match target {
             ConfigTarget::Config => validator.validate_and_compile_auth(&toml_for_val).map(|_| ()),
             ConfigTarget::UiUsers => validator.validate_and_parse_ui_users(&toml_for_val).map(|_| ()),
         })
-        .await
-        .map_err(|e| ConfigStoreError::Io(format!("validation task panicked: {e}")))?;
+        .await;
+
+        let val_res = match val_join {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    rejected_push_resp(
+                        "io_error",
+                        format!("validation task panicked: {e}"),
+                        cur_ver,
+                        cur_sha,
+                    ),
+                    false,
+                );
+            }
+        };
 
         if let Err(err) = val_res {
             telemetry::record_config_store_sync("quic", "validation_rejected");
-            return Ok(ConfigPushResponse {
-                ok: false,
-                applied: false,
-                conflict: false,
-                code: Some("invalid_config".to_string()),
-                error: Some(err.to_string()),
-                current_version: target_version(&ps.meta(), target),
-                current_sha256: target_sha256(&ps.meta(), target),
-            });
+            return (
+                rejected_push_resp("invalid_config", err.to_string(), cur_ver, cur_sha),
+                false,
+            );
         }
 
         let incoming_tuple = ConfigVersionTuple {
@@ -1181,14 +1301,17 @@ impl ConfigStore {
             origin_node: req.origin_node,
         };
         let now_unix = unix_now_secs();
-        let req_bytes = req.payload_toml.as_bytes().to_vec();
+        let req_bytes = raw_bytes.to_vec();
         let payload_sha = req.payload_sha256;
         let prev_sha = req.prev_sha256;
         let base_sha = req.base_sha256;
-        let sender_node_id = req.sender_node_id;
 
         enum ApplyPlan {
             AlreadyCurrent {
+                version: u64,
+                sha: [u8; 32],
+            },
+            AlreadySuperseded {
                 version: u64,
                 sha: [u8; 32],
             },
@@ -1205,22 +1328,27 @@ impl ConfigStore {
             },
         }
 
-        let plan = {
+        let plan_res: Result<ApplyPlan, String> = async {
             let _guard = self.write_lock.lock().await;
-            let meta_snap = ps.meta();
+            let meta_snap = ps.node_meta();
             let local_node_id = meta_snap.node_id;
+            let peer_synced_sha = ps
+                .get_peer_config_sync(sender_node_id)
+                .map_err(|e| e.to_string())?
+                .map(|s| target_peer_synced_sha(&s, target))
+                .unwrap_or([0u8; 32]);
             let local_path_rw = local_path.clone();
 
-            let disk_state = tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>, String> {
-                match fs::read(&local_path_rw) {
-                    Ok(b) => Ok(Some(b)),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                    Err(e) => Err(format!("read {}: {e}", local_path_rw.display())),
-                }
-            })
-            .await
-            .map_err(|e| ConfigStoreError::Io(format!("read task panicked: {e}")))?
-            .map_err(ConfigStoreError::Io)?;
+            let disk_state =
+                tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>, String> {
+                    match fs::read(&local_path_rw) {
+                        Ok(b) => Ok(Some(b)),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                        Err(e) => Err(format!("read {}: {e}", local_path_rw.display())),
+                    }
+                })
+                .await
+                .map_err(|e| format!("read task panicked: {e}"))??;
 
             match disk_state {
                 None => {
@@ -1230,10 +1358,9 @@ impl ConfigStore {
                         atomic_write_file(&write_path, &write_bytes, DEFAULT_FILE_MODE)
                     })
                     .await
-                    .map_err(|e| ConfigStoreError::Io(format!("write task panicked: {e}")))?
-                    .map_err(ConfigStoreError::Io)?;
+                    .map_err(|e| format!("write task panicked: {e}"))??;
 
-                    ps.update_meta(|m| {
+                    ps.update_node_meta(|m| {
                         set_target_fields(
                             m,
                             target,
@@ -1242,67 +1369,101 @@ impl ConfigStore {
                             req.origin_node,
                             payload_sha,
                         );
-                        set_target_synced_sha256(m, target, payload_sha);
+                        let recent = target_recent_sha256s_mut(m, target);
+                        merge_recent_sha256s(recent, &req.recent_sha256s);
+                        push_recent_sha256(recent, payload_sha);
                         Ok(())
                     })
-                    .map_err(|e| ConfigStoreError::Io(e.to_string()))?;
+                    .map_err(|e| e.to_string())?;
+                    update_peer_config_sync(ps, sender_node_id, target, payload_sha, now_unix)?;
 
-                    ApplyPlan::Applied {
+                    Ok(ApplyPlan::Applied {
                         conflict: false,
                         version: req.version,
                         sha: payload_sha,
                         conflict_path: None,
-                    }
+                    })
                 }
                 Some(local_bytes) => {
                     let local_sha = sha256_bytes(&local_bytes);
                     if local_sha == payload_sha {
-                        ps.update_meta(|m| {
-                            set_target_synced_sha256(m, target, payload_sha);
-                            if target_version(m, target) < req.version {
-                                set_target_fields(
-                                    m,
-                                    target,
-                                    req.version,
-                                    req.updated_unix,
-                                    req.origin_node,
+                        let needs_meta_update = target_version(&meta_snap, target) < req.version
+                            || !target_recent_sha256s(&meta_snap, target).contains(&payload_sha);
+                        if needs_meta_update {
+                            ps.update_node_meta(|m| {
+                                if target_version(m, target) < req.version {
+                                    set_target_fields(
+                                        m,
+                                        target,
+                                        req.version,
+                                        req.updated_unix,
+                                        req.origin_node,
+                                        payload_sha,
+                                    );
+                                }
+                                push_recent_sha256(
+                                    target_recent_sha256s_mut(m, target),
                                     payload_sha,
                                 );
-                            }
-                            Ok(())
-                        })
-                        .map_err(|e| ConfigStoreError::Io(e.to_string()))?;
-                        let updated_m = ps.meta();
-                        ApplyPlan::AlreadyCurrent {
+                                Ok(())
+                            })
+                            .map_err(|e| e.to_string())?;
+                        }
+                        update_peer_config_sync(
+                            ps,
+                            sender_node_id,
+                            target,
+                            payload_sha,
+                            now_unix,
+                        )?;
+                        let updated_m = ps.node_meta();
+                        Ok(ApplyPlan::AlreadyCurrent {
                             version: target_version(&updated_m, target),
                             sha: local_sha,
-                        }
+                        })
+                    } else if target_recent_sha256s(&meta_snap, target).contains(&payload_sha) {
+                        // Delayed hop carrying a SHA we already applied and moved past:
+                        // record what the sender currently holds (NOT local_sha) and suppress conflict.
+                        update_peer_config_sync(
+                            ps,
+                            sender_node_id,
+                            target,
+                            payload_sha,
+                            now_unix,
+                        )?;
+                        Ok(ApplyPlan::AlreadySuperseded {
+                            version: target_version(&meta_snap, target),
+                            sha: local_sha,
+                        })
                     } else {
                         let is_clean_fast_forward = local_sha == prev_sha
-                            || (base_sha != [0u8; 32] && local_sha == base_sha);
+                            || (base_sha != [0u8; 32] && local_sha == base_sha)
+                            || (peer_synced_sha != [0u8; 32] && local_sha == peer_synced_sha)
+                            || req.recent_sha256s.contains(&local_sha);
 
                         let local_text = std::str::from_utf8(&local_bytes).unwrap_or("");
                         let local_doc_meta = extract_meta(target, local_text);
-                        let local_tuple = if target_version(&meta_snap, target) > local_doc_meta.version {
-                            ConfigVersionTuple {
-                                version: target_version(&meta_snap, target),
-                                updated_unix: target_updated_unix(&meta_snap, target),
-                                origin_node: target_origin_node(&meta_snap, target),
-                            }
-                        } else {
-                            let doc_origin =
-                                origin_node_to_bytes(local_doc_meta.origin_node.as_deref());
-                            let fallback_origin = if doc_origin == [0u8; 16] {
-                                target_origin_node(&meta_snap, target)
+                        let local_tuple =
+                            if target_version(&meta_snap, target) > local_doc_meta.version {
+                                ConfigVersionTuple {
+                                    version: target_version(&meta_snap, target),
+                                    updated_unix: target_updated_unix(&meta_snap, target),
+                                    origin_node: target_origin_node(&meta_snap, target),
+                                }
                             } else {
-                                doc_origin
+                                let doc_origin =
+                                    origin_node_to_bytes(local_doc_meta.origin_node.as_deref());
+                                let fallback_origin = if doc_origin == [0u8; 16] {
+                                    target_origin_node(&meta_snap, target)
+                                } else {
+                                    doc_origin
+                                };
+                                ConfigVersionTuple {
+                                    version: local_doc_meta.version,
+                                    updated_unix: local_doc_meta.updated_unix,
+                                    origin_node: fallback_origin,
+                                }
                             };
-                            ConfigVersionTuple {
-                                version: local_doc_meta.version,
-                                updated_unix: local_doc_meta.updated_unix,
-                                origin_node: fallback_origin,
-                            }
-                        };
 
                         let incoming_wins = is_clean_fast_forward
                             || incoming_tuple > local_tuple
@@ -1327,10 +1488,9 @@ impl ConfigStore {
                                 Ok::<Option<PathBuf>, String>(conflict_path)
                             })
                             .await
-                            .map_err(|e| ConfigStoreError::Io(format!("write task panicked: {e}")))?
-                            .map_err(ConfigStoreError::Io)?;
+                            .map_err(|e| format!("write task panicked: {e}"))??;
 
-                            ps.update_meta(|m| {
+                            ps.update_node_meta(|m| {
                                 set_target_fields(
                                     m,
                                     target,
@@ -1339,58 +1499,103 @@ impl ConfigStore {
                                     req.origin_node,
                                     payload_sha,
                                 );
-                                set_target_synced_sha256(m, target, payload_sha);
+                                let recent = target_recent_sha256s_mut(m, target);
+                                merge_recent_sha256s(recent, &req.recent_sha256s);
+                                push_recent_sha256(recent, local_sha);
+                                push_recent_sha256(recent, payload_sha);
                                 if is_conflict {
                                     set_target_conflict(m, target, true);
                                 }
                                 Ok(())
                             })
-                            .map_err(|e| ConfigStoreError::Io(e.to_string()))?;
+                            .map_err(|e| e.to_string())?;
+                            update_peer_config_sync(
+                                ps,
+                                sender_node_id,
+                                target,
+                                payload_sha,
+                                now_unix,
+                            )?;
 
-                            ApplyPlan::Applied {
+                            Ok(ApplyPlan::Applied {
                                 conflict: is_conflict,
                                 version: req.version,
                                 sha: payload_sha,
                                 conflict_path: backup_path,
-                            }
+                            })
                         } else {
                             // Local wins concurrent edit conflict: preserve remote displaced copy and raise conflict flag.
+                            // Do not record the losing SHA in recent_*_sha256s or peer_config_sync.
                             let write_path = local_path.clone();
                             let displaced_remote = req_bytes;
                             let backup_path = tokio::task::spawn_blocking(move || {
                                 write_conflict_backup(&write_path, &displaced_remote, now_unix)
                             })
                             .await
-                            .map_err(|e| ConfigStoreError::Io(format!("conflict task panicked: {e}")))?
-                            .map_err(ConfigStoreError::Io)?;
+                            .map_err(|e| format!("conflict task panicked: {e}"))??;
 
-                            ps.update_meta(|m| {
+                            ps.update_node_meta(|m| {
                                 set_target_conflict(m, target, true);
                                 Ok(())
                             })
-                            .map_err(|e| ConfigStoreError::Io(e.to_string()))?;
+                            .map_err(|e| e.to_string())?;
 
-                            ApplyPlan::RejectedConflictLocalWins {
+                            Ok(ApplyPlan::RejectedConflictLocalWins {
                                 version: local_tuple.version,
                                 sha: local_sha,
                                 conflict_path: Some(backup_path),
-                            }
+                            })
                         }
                     }
                 }
             }
+        }
+        .await;
+
+        let plan = match plan_res {
+            Ok(p) => p,
+            Err(err) => {
+                let latest = ps.node_meta();
+                return (
+                    rejected_push_resp(
+                        "io_error",
+                        err,
+                        target_version(&latest, target),
+                        target_sha256(&latest, target),
+                    ),
+                    false,
+                );
+            }
         };
 
         match plan {
-            ApplyPlan::AlreadyCurrent { version, sha } => Ok(ConfigPushResponse {
-                ok: true,
-                applied: false,
-                conflict: false,
-                code: None,
-                error: None,
-                current_version: version,
-                current_sha256: sha,
-            }),
+            ApplyPlan::AlreadyCurrent { version, sha } => (
+                ConfigPushResponse {
+                    ok: true,
+                    applied: false,
+                    conflict: false,
+                    code: None,
+                    error: None,
+                    current_version: version,
+                    current_sha256: sha,
+                },
+                false,
+            ),
+            ApplyPlan::AlreadySuperseded { version, sha } => {
+                telemetry::record_config_store_sync("quic", "superseded");
+                (
+                    ConfigPushResponse {
+                        ok: true,
+                        applied: false,
+                        conflict: false,
+                        code: Some("already_superseded".to_string()),
+                        error: None,
+                        current_version: version,
+                        current_sha256: sha,
+                    },
+                    false,
+                )
+            }
             ApplyPlan::Applied {
                 conflict,
                 version,
@@ -1402,6 +1607,7 @@ impl ConfigStore {
                         target = target.as_str(),
                         backup = ?conflict_path,
                         winner_version = version,
+                        sender = %sender_peer_name,
                         "concurrent config edit conflict resolved by LWW; saved displaced file"
                     );
                 }
@@ -1410,15 +1616,18 @@ impl ConfigStore {
                     "quic",
                     if conflict { "conflict" } else { "ok" },
                 );
-                Ok(ConfigPushResponse {
-                    ok: true,
-                    applied: true,
-                    conflict,
-                    code: None,
-                    error: None,
-                    current_version: version,
-                    current_sha256: sha,
-                })
+                (
+                    ConfigPushResponse {
+                        ok: true,
+                        applied: true,
+                        conflict,
+                        code: None,
+                        error: None,
+                        current_version: version,
+                        current_sha256: sha,
+                    },
+                    true,
+                )
             }
             ApplyPlan::RejectedConflictLocalWins {
                 version,
@@ -1429,23 +1638,27 @@ impl ConfigStore {
                     target = target.as_str(),
                     backup = ?conflict_path,
                     local_version = version,
+                    sender = %sender_peer_name,
                     "concurrent config edit conflict detected; local version retained"
                 );
                 telemetry::record_config_store_sync("quic", "conflict");
-                Ok(ConfigPushResponse {
-                    ok: false,
-                    applied: false,
-                    conflict: true,
-                    code: Some("conflict_local_newer".to_string()),
-                    error: Some(format!(
-                        "remote {} v{} lost LWW tie-break against local v{}",
-                        target.filename(),
-                        req.version,
-                        version
-                    )),
-                    current_version: version,
-                    current_sha256: sha,
-                })
+                (
+                    ConfigPushResponse {
+                        ok: false,
+                        applied: false,
+                        conflict: true,
+                        code: Some("conflict_local_newer".to_string()),
+                        error: Some(format!(
+                            "remote {} v{} lost LWW tie-break against local v{}",
+                            target.filename(),
+                            req.version,
+                            version
+                        )),
+                        current_version: version,
+                        current_sha256: sha,
+                    },
+                    false,
+                )
             }
         }
     }
@@ -1583,36 +1796,101 @@ fn trim_secret_bytes(raw: &[u8]) -> Vec<u8> {
     raw[..end].to_vec()
 }
 
-fn target_version(meta: &ClusterMeta, target: ConfigTarget) -> u64 {
+fn rejected_push_resp(
+    code: &str,
+    error: String,
+    current_version: u64,
+    current_sha256: [u8; 32],
+) -> ConfigPushResponse {
+    ConfigPushResponse {
+        ok: false,
+        applied: false,
+        conflict: false,
+        code: Some(code.to_string()),
+        error: Some(error),
+        current_version,
+        current_sha256,
+    }
+}
+
+fn target_version(meta: &NodeMeta, target: ConfigTarget) -> u64 {
     match target {
         ConfigTarget::Config => meta.config_version,
         ConfigTarget::UiUsers => meta.ui_users_version,
     }
 }
 
-fn target_updated_unix(meta: &ClusterMeta, target: ConfigTarget) -> u64 {
+fn target_updated_unix(meta: &NodeMeta, target: ConfigTarget) -> u64 {
     match target {
         ConfigTarget::Config => meta.config_updated_unix,
         ConfigTarget::UiUsers => meta.ui_users_updated_unix,
     }
 }
 
-fn target_origin_node(meta: &ClusterMeta, target: ConfigTarget) -> [u8; 16] {
+fn target_origin_node(meta: &NodeMeta, target: ConfigTarget) -> [u8; 16] {
     match target {
         ConfigTarget::Config => meta.config_origin_node,
         ConfigTarget::UiUsers => meta.ui_users_origin_node,
     }
 }
 
-fn target_sha256(meta: &ClusterMeta, target: ConfigTarget) -> [u8; 32] {
+fn target_sha256(meta: &NodeMeta, target: ConfigTarget) -> [u8; 32] {
     match target {
         ConfigTarget::Config => meta.config_sha256,
         ConfigTarget::UiUsers => meta.ui_users_sha256,
     }
 }
 
+fn target_recent_sha256s(meta: &NodeMeta, target: ConfigTarget) -> &[[u8; 32]] {
+    match target {
+        ConfigTarget::Config => &meta.recent_config_sha256s,
+        ConfigTarget::UiUsers => &meta.recent_ui_users_sha256s,
+    }
+}
+
+fn target_recent_sha256s_mut(meta: &mut NodeMeta, target: ConfigTarget) -> &mut Vec<[u8; 32]> {
+    match target {
+        ConfigTarget::Config => &mut meta.recent_config_sha256s,
+        ConfigTarget::UiUsers => &mut meta.recent_ui_users_sha256s,
+    }
+}
+
+fn merge_recent_sha256s(dst: &mut Vec<[u8; 32]>, incoming: &[[u8; 32]]) {
+    let skip = incoming.len().saturating_sub(RECENT_SHA256_CAP);
+    for &sha in &incoming[skip..] {
+        push_recent_sha256(dst, sha);
+    }
+}
+
+fn target_peer_synced_sha(sync: &PeerConfigSync, target: ConfigTarget) -> [u8; 32] {
+    match target {
+        ConfigTarget::Config => sync.config_synced_sha256,
+        ConfigTarget::UiUsers => sync.ui_users_synced_sha256,
+    }
+}
+
+fn update_peer_config_sync(
+    ps: &PeerStateStore,
+    sender_node_id: [u8; 16],
+    target: ConfigTarget,
+    synced_sha: [u8; 32],
+    now_unix: u64,
+) -> Result<(), String> {
+    let mut sync = ps
+        .get_peer_config_sync(sender_node_id)
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    match target {
+        ConfigTarget::Config => sync.config_synced_sha256 = synced_sha,
+        ConfigTarget::UiUsers => sync.ui_users_synced_sha256 = synced_sha,
+    }
+    sync.last_push_unix = now_unix;
+    ps.set_peer_config_sync(sender_node_id, &sync)
+        .map_err(|e| e.to_string())
+}
+
 fn set_target_fields(
-    meta: &mut ClusterMeta,
+    meta: &mut NodeMeta,
     target: ConfigTarget,
     version: u64,
     updated_unix: u64,
@@ -1635,14 +1913,7 @@ fn set_target_fields(
     }
 }
 
-fn set_target_synced_sha256(meta: &mut ClusterMeta, target: ConfigTarget, synced_sha256: [u8; 32]) {
-    match target {
-        ConfigTarget::Config => meta.config_synced_sha256 = synced_sha256,
-        ConfigTarget::UiUsers => meta.ui_users_synced_sha256 = synced_sha256,
-    }
-}
-
-fn set_target_conflict(meta: &mut ClusterMeta, target: ConfigTarget, conflict: bool) {
+fn set_target_conflict(meta: &mut NodeMeta, target: ConfigTarget, conflict: bool) {
     match target {
         ConfigTarget::Config => meta.config_conflict = conflict,
         ConfigTarget::UiUsers => meta.ui_users_conflict = conflict,
@@ -1653,10 +1924,11 @@ fn update_peer_meta_local_write(
     ps: &PeerStateStore,
     target: ConfigTarget,
     parsed_meta: &ConfigMeta,
+    prev_sha: [u8; 32],
     new_sha: [u8; 32],
 ) -> Result<(), ConfigStoreError> {
     let now = unix_now_secs();
-    ps.update_meta(|meta| {
+    ps.update_node_meta(|meta| {
         let cur_ver = target_version(meta, target);
         let ver = if parsed_meta.version > cur_ver {
             parsed_meta.version
@@ -1677,6 +1949,9 @@ fn update_peer_meta_local_write(
             .filter(|b| *b != [0u8; 16])
             .unwrap_or(meta.node_id);
         set_target_fields(meta, target, ver, ts, origin, new_sha);
+        let recent = target_recent_sha256s_mut(meta, target);
+        push_recent_sha256(recent, prev_sha);
+        push_recent_sha256(recent, new_sha);
         Ok(())
     })
     .map_err(|e| ConfigStoreError::Io(e.to_string()))?;
@@ -2358,5 +2633,206 @@ mod tests {
         let _ = http_handle.await;
         storage_a.shutdown().await;
         storage_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn quic_read_only_gating_trust_roles_ancestor_ff_superseded_and_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_path = dir.path().join("data");
+        std::fs::create_dir_all(&base_path).unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let ui_path = dir.path().join("ui-users.toml");
+
+        let h1 = bcrypt::hash("pw-v1", 4).unwrap();
+        let v1_toml = format!(
+            "[meta]\nversion = 1\nupdated_unix = 100\norigin_node = \"{}\"\n\n[[users]]\nname = \"alice\"\npassword_hash = \"{h1}\"\n\n[groups.hosts]\n",
+            hex::encode([0xAAu8; 16])
+        );
+        let v1_sha = sha256_bytes(v1_toml.as_bytes());
+        std::fs::write(&cfg_path, &v1_toml).unwrap();
+
+        let pin_a = "11".repeat(32);
+        let pin_b = "22".repeat(32);
+        let pin_p = "33".repeat(32);
+        let peers_pull_only = PeersConfig::from_toml_str(&format!(
+            "node_name = \"node-c\"\n\
+             [[peers]]\nname = \"node-a\"\ncert_sha256 = \"{pin_a}\"\nsync_config = \"pull\"\n\
+             [[peers]]\nname = \"node-b\"\ncert_sha256 = \"{pin_b}\"\nsync_config = \"pull\"\n\
+             [[peers]]\nname = \"node-p\"\ncert_sha256 = \"{pin_p}\"\nsync_config = \"push\"\n"
+        ))
+        .unwrap();
+        let peers_read_only = PeersConfig::from_toml_str(&format!(
+            "node_name = \"node-c\"\n\
+             [[peers]]\nname = \"node-a\"\ncert_sha256 = \"{pin_a}\"\nsync_config = \"pull\"\n"
+        ))
+        .unwrap();
+
+        let peers_swap = Arc::new(ArcSwap::from_pointee(Some(peers_read_only)));
+        let ps = Arc::new(PeerStateStore::init_on_base_path(&base_path).unwrap());
+        let validator = ConfigValidator::new(base_path.clone(), 1024 * 1024, None)
+            .with_peers_config(Some("node-c".to_string()), Arc::clone(&peers_swap));
+        let cs = ConfigStore::local_with_peer(
+            cfg_path.clone(),
+            ui_path.clone(),
+            Arc::clone(&ps),
+            validator,
+        );
+
+        let snap_v1 = cs.load(ConfigTarget::Config).await.unwrap();
+        cs.sync_startup_peer_meta(ConfigTarget::Config, Some(&snap_v1))
+            .unwrap();
+        assert!(ps.node_meta().recent_config_sha256s.contains(&v1_sha));
+
+        // Follower with only `sync_config = "pull"` rejects all local write entry points.
+        assert!(cs.is_read_only());
+        assert!(matches!(
+            cs.update_auth_config(0, |_| Ok(())).await,
+            Err(ConfigStoreError::ReadOnly(_))
+        ));
+        assert!(matches!(
+            cs.update_ui_users(0, |_| Ok(())).await,
+            Err(ConfigStoreError::ReadOnly(_))
+        ));
+        assert!(matches!(
+            cs.save_raw_cas(ConfigTarget::Config, v1_toml.clone(), None)
+                .await,
+            Err(ConfigStoreError::ReadOnly(_))
+        ));
+
+        // Local ConfigStore without peer state is never read-only.
+        let cs_local = ConfigStore::local(
+            cfg_path.clone(),
+            ui_path.clone(),
+            ConfigValidator::new(base_path.clone(), 1024 * 1024, None)
+                .with_peers_config(Some("node-c".to_string()), Arc::clone(&peers_swap)),
+        );
+        assert!(!cs_local.is_read_only());
+
+        // Switch peers.toml to include a `push` peer (`node-p`) so we can test trust rejection too.
+        peers_swap.store(Arc::new(Some(peers_pull_only)));
+        assert!(!cs.is_read_only());
+
+        let node_a_id = [0xAAu8; 16];
+        let node_b_id = [0xBBu8; 16];
+        let node_p_id = [0xCCu8; 16];
+
+        let h2 = bcrypt::hash("pw-v2", 4).unwrap();
+        let v2_toml = format!(
+            "[meta]\nversion = 2\nupdated_unix = 200\norigin_node = \"{}\"\n\n[[users]]\nname = \"alice\"\npassword_hash = \"{h2}\"\n\n[groups.hosts]\n",
+            hex::encode(node_a_id)
+        );
+        let v2_sha = sha256_bytes(v2_toml.as_bytes());
+        let h3 = bcrypt::hash("pw-v3", 4).unwrap();
+        let v3_toml = format!(
+            "[meta]\nversion = 3\nupdated_unix = 300\norigin_node = \"{}\"\n\n[[users]]\nname = \"alice\"\npassword_hash = \"{h3}\"\n\n[groups.hosts]\n",
+            hex::encode(node_b_id)
+        );
+        let v3_sha = sha256_bytes(v3_toml.as_bytes());
+
+        // 1. Push from `sync_config = "push"` peer (or unknown peer) is rejected with config_sync_forbidden.
+        let req_v2 = ConfigPushRequest {
+            target: "config".to_string(),
+            version: 2,
+            updated_unix: 200,
+            origin_node: node_a_id,
+            sender_node_id: node_p_id,
+            prev_sha256: v1_sha,
+            base_sha256: v1_sha,
+            recent_sha256s: vec![v1_sha, v2_sha],
+            payload_sha256: v2_sha,
+            payload_toml: v2_toml.clone(),
+        };
+        let (resp_forb, fwd_forb) = cs
+            .apply_remote_push("node-p", node_p_id, &req_v2, v2_toml.as_bytes())
+            .await;
+        assert!(!resp_forb.ok);
+        assert_eq!(resp_forb.code.as_deref(), Some("config_sync_forbidden"));
+        assert!(!fwd_forb);
+
+        // 2. Multi-hop clean fast-forward via recent_sha256s: node-c jumps v1 -> v3 via node-b.
+        let req_v3 = ConfigPushRequest {
+            target: "config".to_string(),
+            version: 3,
+            updated_unix: 300,
+            origin_node: node_b_id,
+            sender_node_id: node_b_id,
+            prev_sha256: v2_sha, // does NOT match local v1_sha!
+            base_sha256: [0u8; 32],
+            recent_sha256s: vec![v1_sha, v2_sha, v3_sha],
+            payload_sha256: v3_sha,
+            payload_toml: v3_toml.clone(),
+        };
+        let (resp_v3, fwd_v3) = cs
+            .apply_remote_push("node-b", node_b_id, &req_v3, v3_toml.as_bytes())
+            .await;
+        assert!(resp_v3.ok);
+        assert!(resp_v3.applied);
+        assert!(!resp_v3.conflict);
+        assert!(fwd_v3);
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), v3_toml);
+        assert_eq!(
+            ps.get_peer_config_sync(node_b_id)
+                .unwrap()
+                .unwrap()
+                .config_synced_sha256,
+            v3_sha
+        );
+
+        // 3. Delayed hop A -> C delivering v2 is suppressed as already_superseded with ZERO conflict!
+        let (resp_sup, fwd_sup) = cs
+            .apply_remote_push("node-a", node_a_id, &req_v2, v2_toml.as_bytes())
+            .await;
+        assert!(resp_sup.ok);
+        assert!(!resp_sup.applied);
+        assert!(!resp_sup.conflict);
+        assert_eq!(resp_sup.code.as_deref(), Some("already_superseded"));
+        assert!(!fwd_sup);
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), v3_toml);
+        assert!(!ps.node_meta().config_conflict);
+        // Records what sender A currently holds (v2_sha), NOT local v3_sha.
+        assert_eq!(
+            ps.get_peer_config_sync(node_a_id)
+                .unwrap()
+                .unwrap()
+                .config_synced_sha256,
+            v2_sha
+        );
+
+        // 4. Genuine concurrent edit losing LWW keeps local v3, flags conflict, does not pollute recent_sha256s.
+        let h_lose = bcrypt::hash("pw-lose", 4).unwrap();
+        let lose_toml = format!(
+            "[meta]\nversion = 2\nupdated_unix = 250\norigin_node = \"{}\"\n\n[[users]]\nname = \"mallory\"\npassword_hash = \"{h_lose}\"\n\n[groups.hosts]\n",
+            hex::encode(node_a_id)
+        );
+        let lose_sha = sha256_bytes(lose_toml.as_bytes());
+        let req_lose = ConfigPushRequest {
+            target: "config".to_string(),
+            version: 2,
+            updated_unix: 250,
+            origin_node: node_a_id,
+            sender_node_id: node_a_id,
+            prev_sha256: [0x99; 32],
+            base_sha256: [0u8; 32],
+            recent_sha256s: vec![lose_sha],
+            payload_sha256: lose_sha,
+            payload_toml: lose_toml.clone(),
+        };
+        let (resp_lose, fwd_lose) = cs
+            .apply_remote_push("node-a", node_a_id, &req_lose, lose_toml.as_bytes())
+            .await;
+        assert!(!resp_lose.ok);
+        assert!(!resp_lose.applied);
+        assert!(resp_lose.conflict);
+        assert_eq!(resp_lose.code.as_deref(), Some("conflict_local_newer"));
+        assert!(!fwd_lose);
+        assert!(ps.node_meta().config_conflict);
+        assert!(!ps.node_meta().recent_config_sha256s.contains(&lose_sha));
+        assert_eq!(
+            ps.get_peer_config_sync(node_a_id)
+                .unwrap()
+                .unwrap()
+                .config_synced_sha256,
+            v2_sha
+        );
     }
 }

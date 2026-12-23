@@ -885,7 +885,7 @@ impl PeerUiNode {
             .map(|ep| format!("endpoint = {ep:?}\n"))
             .unwrap_or_default();
         let peers_toml = format!(
-            "node_name = {node_name:?}\n\n[[peers]]\nname = {peer_name:?}\ncert_sha256 = {peer_sha_hex:?}\n{ep_line}"
+            "node_name = {node_name:?}\n\n[[peers]]\nname = {peer_name:?}\ncert_sha256 = {peer_sha_hex:?}\nsync_config = \"bidirectional\"\n{ep_line}"
         );
         let peers_cfg = crate::peer::PeersConfig::from_toml_str(&peers_toml).unwrap();
         let peers_handle = Arc::new(arc_swap::ArcSwap::from_pointee(Some(peers_cfg)));
@@ -929,11 +929,10 @@ impl PeerUiNode {
         bind_udp.set_nonblocking(true).unwrap();
         let peer_cfg = PeerConfig {
             enabled: true,
+            peers_file: None,
             listen_quic: Vec::new(),
-            endpoint,
             tls_cert_file: Some(cert_dir.join("peer.crt")),
             tls_key_file: Some(cert_dir.join("peer.key")),
-            cert_sha256: Some(peer_sha),
             concurrency: 2,
             max_bandwidth_bytes_per_sec: 0,
             sync_timeout: Duration::from_secs(5),
@@ -969,34 +968,34 @@ impl PeerUiNode {
         config_store.attach_reloader(&reloader);
 
         let repl = PeerReplicationEngine::new(
+            peer_cfg.clone(),
+            Arc::clone(&peers_handle),
+            Arc::clone(&peer_state),
             Arc::clone(&storage),
             Arc::clone(&auth),
-            Arc::clone(&peer_state),
-            peer_cfg.clone(),
-            cancel.child_token(),
         );
-        repl.attach_config_sync(&config_store, &reloader);
+        repl.attach_config_sync(Arc::clone(&config_store), Arc::clone(&reloader));
         config_store.attach_peer_replicator(&repl);
 
         let free_st = Arc::clone(&storage);
-        let grp_auth = Arc::clone(&auth);
+        let repl_weak = Arc::downgrade(&repl);
+        let group_hellos_fn = Arc::new(move |peer_name: &str| {
+            repl_weak
+                .upgrade()
+                .map(|r| r.build_group_hellos_for_peer(peer_name))
+                .unwrap_or_default()
+        });
         let transport = PeerTransport::start(
             peer_cfg,
+            peers_handle,
             Arc::clone(&peer_state),
             vec![bind_udp],
             Arc::new(move || free_st.cached_free_bytes()),
-            Arc::new(move || {
-                grp_auth
-                    .snapshot()
-                    .groups
-                    .values()
-                    .filter(|g| g.is_hosted() && g.has_any_replication())
-                    .map(|g| g.name.clone())
-                    .collect()
-            }),
+            group_hellos_fn,
             Arc::clone(&repl) as Arc<dyn PeerRpcHandler>,
             cancel.child_token(),
         )
+        .await
         .unwrap();
         repl.attach_transport(&transport);
         repl.spawn_background_tasks().await;
@@ -1205,8 +1204,20 @@ async fn ui_two_node_peer_actions_in_ui_config_tokens_portal_ui_users_and_quic_p
     .await;
 
     // Wait for PQC mTLS QUIC connection to establish
-    assert!(node_a.transport.wait_connected(Duration::from_secs(5)).await);
-    assert!(node_b.transport.wait_connected(Duration::from_secs(5)).await);
+    assert!(
+        node_a
+            .transport
+            .wait_connected("node-b", Duration::from_secs(5))
+            .await
+            .is_ok()
+    );
+    assert!(
+        node_b
+            .transport
+            .wait_connected("node-a", Duration::from_secs(5))
+            .await
+            .is_ok()
+    );
 
     let cookie_a = ui_login(node_a.ui_addr, "op", "ui-pass-123").await.unwrap();
     let cookie_b = ui_login(node_b.ui_addr, "op", "ui-pass-123").await.unwrap();
@@ -1246,7 +1257,7 @@ async fn ui_two_node_peer_actions_in_ui_config_tokens_portal_ui_users_and_quic_p
     // 2. Conflict flag visibility + typed confirmation clearing
     node_a
         .peer_state
-        .update_meta(|m| {
+        .update_node_meta(|m| {
             m.config_conflict = true;
             Ok(())
         })
@@ -1275,7 +1286,7 @@ async fn ui_two_node_peer_actions_in_ui_config_tokens_portal_ui_users_and_quic_p
     )
     .await;
     assert_eq!(st, StatusCode::SEE_OTHER);
-    assert!(!node_a.peer_state.meta().config_conflict);
+    assert!(!node_a.peer_state.node_meta().config_conflict);
 
     // 3. In-UI Group Create, Settings, Group Users, Capability Tokens & QUIC ConfigPush convergence
     let (st, _, _) = send(
@@ -1724,8 +1735,8 @@ async fn ui_two_node_peer_actions_in_ui_config_tokens_portal_ui_users_and_quic_p
     )
     .await;
     assert_eq!(st, StatusCode::SEE_OTHER);
-    assert_eq!(node_a.peer_state.meta().cluster_epoch, 2);
-    assert!(node_a.peer_state.meta().standalone_mode);
+    assert_eq!(node_a.repl.group_epoch_state("seedgrp").group_epoch, 2);
+    assert!(node_a.repl.group_epoch_state("seedgrp").standalone_mode);
 
     // Wrong confirm 400 on Node B rebootstrap
     let (st, _, _) = send(
@@ -1741,7 +1752,7 @@ async fn ui_two_node_peer_actions_in_ui_config_tokens_portal_ui_users_and_quic_p
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
     // Clear standalone_mode on Node A cleanly so QUIC reconnects at epoch 2, then rebootstrap Node B!
-    node_a.repl.exit_standalone_mode().unwrap();
+    node_a.repl.exit_group_standalone_mode("seedgrp").unwrap();
     let (st, _, rb_json) = send(
         node_b.ui_addr,
         Request::builder()
@@ -1755,7 +1766,7 @@ async fn ui_two_node_peer_actions_in_ui_config_tokens_portal_ui_users_and_quic_p
     )
     .await;
     assert_eq!(st, StatusCode::OK, "body={}", String::from_utf8_lossy(&rb_json));
-    assert_eq!(node_b.peer_state.meta().cluster_epoch, 2);
+    assert_eq!(node_b.repl.group_epoch_state("seedgrp").group_epoch, 2);
 
     node_a.shutdown().await;
     node_b.shutdown().await;

@@ -283,25 +283,82 @@ pub fn build_peer_view(state: &AppState, proxy: &ProxyMeta) -> PeerView {
         };
     };
 
-    let meta = repl.peer_state().meta();
+    let node_meta = repl.peer_state().node_meta();
+    let replicated_groups = repl.replicated_group_names();
+    let group_states: Vec<_> = replicated_groups
+        .iter()
+        .map(|g| repl.group_epoch_state(g))
+        .collect();
+    let (cluster_epoch, standalone_mode) = if group_states.is_empty() {
+        let all = repl.peer_state().list_group_epochs().unwrap_or_default();
+        if all.is_empty() {
+            (1, false)
+        } else {
+            (
+                all.iter().map(|(_, s)| s.group_epoch).max().unwrap_or(1),
+                all.iter().any(|(_, s)| s.standalone_mode),
+            )
+        }
+    } else {
+        (
+            group_states
+                .iter()
+                .map(|s| s.group_epoch)
+                .max()
+                .unwrap_or(1),
+            group_states.iter().any(|s| s.standalone_mode),
+        )
+    };
+
     let transport = repl.transport();
-    let link_opt = transport.as_ref().map(|t| t.status());
+    let link_opt = transport
+        .as_ref()
+        .and_then(|t| t.all_statuses().into_iter().next());
     let active_sync_repos = transport
         .as_ref()
-        .map(|t| t.active_sync_repos_counter().load(Ordering::Relaxed))
+        .map(|t| {
+            t.peer_names()
+                .into_iter()
+                .filter_map(|p| t.active_sync_repos_counter(&p))
+                .map(|c| c.load(Ordering::Relaxed))
+                .sum::<usize>()
+        })
         .unwrap_or(0);
 
-    let cursors = repl.peer_state().list_cursors().unwrap_or_default();
+    let cursors = repl
+        .peer_state()
+        .list_all_peer_cursors()
+        .unwrap_or_default();
     let metrics = repl.metrics_snapshot();
 
     let mut merged: BTreeMap<(String, String), (Option<PeerRepoCursor>, Option<RepoReplicationMetrics>)> =
         BTreeMap::new();
-    for (g, r, c) in cursors {
+    for (_peer_node_id, g, r, c) in cursors {
         merged.entry((g, r)).or_default().0 = Some(c);
     }
     for m in metrics.repos {
         let key = (m.group.clone(), m.repo.clone());
-        merged.entry(key).or_default().1 = Some(m);
+        let entry = merged.entry(key).or_default();
+        match entry.1.as_mut() {
+            None => entry.1 = Some(m),
+            Some(existing) => {
+                existing.peer_pulled_seq = existing.peer_pulled_seq.min(m.peer_pulled_seq);
+                existing.peer_acked_seq = existing.peer_acked_seq.min(m.peer_acked_seq);
+                existing.peer_known_max_local_seq = existing
+                    .peer_known_max_local_seq
+                    .max(m.peer_known_max_local_seq);
+                existing.lag_seqs = existing.lag_seqs.max(m.lag_seqs);
+                existing.unsynced_bytes = existing.unsynced_bytes.max(m.unsynced_bytes);
+                if matches!(m.state, RepoSyncState::NeedsRebootstrap)
+                    || (matches!(m.state, RepoSyncState::Bootstrapping)
+                        && !matches!(existing.state, RepoSyncState::NeedsRebootstrap))
+                    || (matches!(m.state, RepoSyncState::CatchingUp)
+                        && matches!(existing.state, RepoSyncState::Synced))
+                {
+                    existing.state = m.state;
+                }
+            }
+        }
     }
 
     let mut total_lag_ops = 0u64;
@@ -359,7 +416,7 @@ pub fn build_peer_view(state: &AppState, proxy: &ProxyMeta) -> PeerView {
         });
     }
 
-    let role = if meta.standalone_mode {
+    let role = if standalone_mode {
         "standalone"
     } else {
         "peer"
@@ -370,6 +427,11 @@ pub fn build_peer_view(state: &AppState, proxy: &ProxyMeta) -> PeerView {
     let pipeline_in_summary = fmt_pipeline_in(&pipeline_stats);
 
     if let Some(link) = link_opt {
+        let peer_epoch = link
+            .peer_group_hellos
+            .iter()
+            .map(|gh| gh.group_epoch)
+            .max();
         let socket_buf_human = link
             .socket_stats
             .map(|s| format!("rcv {} / snd {}", human_bytes(s.rcvbuf_bytes), human_bytes(s.sndbuf_bytes)))
@@ -387,10 +449,10 @@ pub fn build_peer_view(state: &AppState, proxy: &ProxyMeta) -> PeerView {
         PeerView {
             replication_enabled: true,
             role: role.to_string(),
-            standalone_mode: meta.standalone_mode,
-            cluster_epoch: meta.cluster_epoch,
-            peer_epoch: link.peer_cluster_epoch,
-            node_id_hex: link.node_id_hex,
+            standalone_mode,
+            cluster_epoch,
+            peer_epoch,
+            node_id_hex: link.local_node_id_hex,
             peer_node_id_hex: link.peer_node_id_hex,
             peer_url: link.configured_endpoint,
             connection_state: conn_state_str(link.state).to_string(),
@@ -474,31 +536,38 @@ pub fn build_peer_view(state: &AppState, proxy: &ProxyMeta) -> PeerView {
             total_lag_ops,
             total_lag_bytes,
             total_lag_human: human_bytes(total_lag_bytes),
-            config_epoch: meta.config_version,
+            config_epoch: node_meta.config_version,
             peer_config_epoch: link.peer_config_meta.map(|m| m.version),
-            config_conflict: meta.config_conflict,
-            ui_users_epoch: meta.ui_users_version,
+            config_conflict: node_meta.config_conflict,
+            ui_users_epoch: node_meta.ui_users_version,
             peer_ui_users_epoch: link.peer_ui_users_meta.map(|m| m.version),
-            ui_users_conflict: meta.ui_users_conflict,
+            ui_users_conflict: node_meta.ui_users_conflict,
             active_sync_repos,
             resync_action,
             repos,
         }
     } else {
+        let (local_cert_subject, local_cert_expires) = transport
+            .as_ref()
+            .map(|t| {
+                let c = t.local_cert_info();
+                (c.subject.clone(), c.not_after_rfc3339.clone())
+            })
+            .unwrap_or_else(|| ("-".to_string(), "-".to_string()));
         PeerView {
             replication_enabled: true,
             role: role.to_string(),
-            standalone_mode: meta.standalone_mode,
-            cluster_epoch: meta.cluster_epoch,
+            standalone_mode,
+            cluster_epoch,
             peer_epoch: None,
-            node_id_hex: hex::encode(meta.node_id),
+            node_id_hex: hex::encode(node_meta.node_id),
             peer_node_id_hex: None,
             peer_url: None,
             connection_state: "disconnected".to_string(),
             local_addrs: Vec::new(),
             remote_addr: None,
-            local_cert_subject: "-".to_string(),
-            local_cert_expires: "-".to_string(),
+            local_cert_subject,
+            local_cert_expires,
             peer_cert_subject: None,
             peer_cert_expires: None,
             connected_since_rfc3339: "-".to_string(),
@@ -533,12 +602,12 @@ pub fn build_peer_view(state: &AppState, proxy: &ProxyMeta) -> PeerView {
             total_lag_ops,
             total_lag_bytes,
             total_lag_human: human_bytes(total_lag_bytes),
-            config_epoch: meta.config_version,
+            config_epoch: node_meta.config_version,
             peer_config_epoch: None,
-            config_conflict: meta.config_conflict,
-            ui_users_epoch: meta.ui_users_version,
+            config_conflict: node_meta.config_conflict,
+            ui_users_epoch: node_meta.ui_users_version,
             peer_ui_users_epoch: None,
-            ui_users_conflict: meta.ui_users_conflict,
+            ui_users_conflict: node_meta.ui_users_conflict,
             active_sync_repos,
             resync_action,
             repos,
@@ -766,42 +835,93 @@ impl UiHandlerRef {
             );
         };
 
+        let group_opt = form_first(&form, "group")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let peer_opt = form_first(&form, "peer")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(g) = group_opt
+            && let Err(e) = crate::storage::validate_repo_or_group_name(g)
+        {
+            return error_response(method, StatusCode::BAD_REQUEST, is_json, &e);
+        }
+
+        let target_groups = match group_opt {
+            Some(g) => vec![g.to_string()],
+            None => repl.replicated_group_names(),
+        };
+
         tracing::warn!(
             actor = %session.username,
             client_ip = %proxy.client_ip,
             action = "peer_break_glass",
-            "Admin UI enabled break-glass standalone mode"
+            groups = ?target_groups,
+            fence_peer = ?peer_opt,
+            "Admin UI enabled break-glass fencing"
         );
 
-        match repl.enable_break_glass_standalone().await {
-            Ok(meta) => {
-                self.notify_ui();
-                if is_json {
-                    return json_response(
+        let mut max_epoch = 0u64;
+        let mut any_standalone = false;
+        let mut updated_groups = Vec::with_capacity(target_groups.len());
+        for g in &target_groups {
+            let res = match peer_opt {
+                Some(p) => repl.enable_group_break_glass_fence_peer(g, p).await,
+                None => repl.enable_group_break_glass_standalone(g).await,
+            };
+            match res {
+                Ok(st) => {
+                    max_epoch = max_epoch.max(st.group_epoch);
+                    any_standalone |= st.standalone_mode;
+                    updated_groups.push(serde_json::json!({
+                        "group": g,
+                        "group_epoch": st.group_epoch,
+                        "standalone_mode": st.standalone_mode,
+                        "fenced_peers": st.fenced_peers,
+                    }));
+                }
+                Err(e) => {
+                    return error_response(
                         method,
-                        StatusCode::OK,
-                        &serde_json::json!({
-                            "ok": true,
-                            "cluster_epoch": meta.cluster_epoch,
-                            "standalone_mode": meta.standalone_mode,
-                        }),
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        is_json,
+                        &e,
                     );
                 }
-                redirect_peer_with_flash(
-                    proxy,
-                    "warning",
-                    &format!(
-                        "Break-glass standalone mode enabled (cluster_epoch={}).",
-                        meta.cluster_epoch
-                    ),
-                )
             }
-            Err(e) => error_response(
+        }
+
+        self.notify_ui();
+        if is_json {
+            return json_response(
                 method,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                is_json,
-                &e.to_string(),
-            ),
+                StatusCode::OK,
+                &serde_json::json!({
+                    "ok": true,
+                    "cluster_epoch": max_epoch,
+                    "standalone_mode": any_standalone,
+                    "groups": updated_groups,
+                }),
+            );
+        }
+        if let Some(p) = peer_opt {
+            redirect_peer_with_flash(
+                proxy,
+                "warning",
+                &format!(
+                    "Fenced peer {p} across {} group(s) (max group_epoch={max_epoch}).",
+                    updated_groups.len()
+                ),
+            )
+        } else {
+            redirect_peer_with_flash(
+                proxy,
+                "warning",
+                &format!(
+                    "Break-glass standalone mode enabled across {} group(s) (cluster_epoch={max_epoch}).",
+                    updated_groups.len()
+                ),
+            )
         }
     }
 
@@ -857,39 +977,128 @@ impl UiHandlerRef {
             );
         };
 
+        let group_opt = form_first(&form, "group")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let peer_opt = form_first(&form, "peer")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if let Some(g) = group_opt
+            && let Err(e) = crate::storage::validate_repo_or_group_name(g)
+        {
+            return error_response(method, StatusCode::BAD_REQUEST, is_json, &e);
+        }
+
+        let Some(transport) = repl.transport() else {
+            let msg = "peer transport is not active";
+            if is_json {
+                return error_response(method, StatusCode::BAD_GATEWAY, true, msg);
+            }
+            return redirect_peer_with_flash(proxy, "danger", &format!("Rebootstrap failed: {msg}"));
+        };
+
+        let target_groups = match group_opt {
+            Some(g) => vec![g.to_string()],
+            None => repl.replicated_group_names(),
+        };
+
         tracing::warn!(
             actor = %session.username,
             client_ip = %proxy.client_ip,
             action = "peer_rebootstrap",
+            groups = ?target_groups,
+            peer = ?peer_opt,
             target_epoch = ?epoch,
             "Admin UI triggered peer rebootstrap"
         );
 
-        match repl.rebootstrap_from_peer(epoch).await {
-            Ok(rep) => {
-                self.notify_ui();
-                if is_json {
-                    return json_response(method, StatusCode::OK, &rep);
+        let mut max_epoch = 0u64;
+        let mut results = Vec::with_capacity(target_groups.len());
+        let connected = transport.connected_peers();
+        let all_peers = transport.peer_names();
+        let auth_snap = state.auth.snapshot();
+
+        for g in &target_groups {
+            let peer_for_group = if let Some(ref p) = peer_opt {
+                p.clone()
+            } else {
+                match auth_snap
+                    .groups
+                    .get(g)
+                    .and_then(|cg| {
+                        cg.peer_assignments
+                            .iter()
+                            .find(|a| connected.contains(&a.peer_name))
+                            .or_else(|| cg.peer_assignments.first())
+                            .map(|a| a.peer_name.clone())
+                    })
+                    .or_else(|| connected.first().cloned())
+                    .or_else(|| all_peers.first().cloned())
+                {
+                    Some(p) => p,
+                    None => {
+                        let msg = "no peer configured or connected";
+                        return if is_json {
+                            error_response(method, StatusCode::BAD_GATEWAY, true, msg)
+                        } else {
+                            redirect_peer_with_flash(
+                                proxy,
+                                "danger",
+                                &format!("Rebootstrap failed: {msg}"),
+                            )
+                        };
+                    }
                 }
-                redirect_peer_with_flash(
-                    proxy,
-                    "success",
-                    &format!(
-                        "Rebootstrap complete ({} repos bootstrapped, {} blobs / {}).",
-                        rep.repos_bootstrapped,
-                        rep.blobs_fetched,
-                        human_bytes(rep.bytes_fetched),
-                    ),
-                )
-            }
-            Err(e) => {
-                if is_json {
-                    error_response(method, StatusCode::BAD_GATEWAY, true, &e)
-                } else {
-                    redirect_peer_with_flash(proxy, "danger", &format!("Rebootstrap failed: {e}"))
+            };
+            match repl
+                .rebootstrap_group_from_peer(g, &peer_for_group, epoch)
+                .await
+            {
+                Ok(st) => {
+                    max_epoch = max_epoch.max(st.group_epoch);
+                    results.push(serde_json::json!({
+                        "group": g,
+                        "peer": peer_for_group,
+                        "group_epoch": st.group_epoch,
+                        "standalone_mode": st.standalone_mode,
+                        "needs_rebootstrap": st.needs_rebootstrap,
+                    }));
+                }
+                Err(e) => {
+                    return if is_json {
+                        error_response(method, StatusCode::BAD_GATEWAY, true, &e)
+                    } else {
+                        redirect_peer_with_flash(
+                            proxy,
+                            "danger",
+                            &format!("Rebootstrap failed: {e}"),
+                        )
+                    };
                 }
             }
         }
+
+        self.notify_ui();
+        if is_json {
+            return json_response(
+                method,
+                StatusCode::OK,
+                &serde_json::json!({
+                    "ok": true,
+                    "cluster_epoch": max_epoch,
+                    "groups": results,
+                }),
+            );
+        }
+        redirect_peer_with_flash(
+            proxy,
+            "success",
+            &format!(
+                "Rebootstrap complete ({} group(s), epoch={max_epoch}).",
+                results.len()
+            ),
+        )
     }
 
     pub(super) async fn handle_peer_conflicts_clear(

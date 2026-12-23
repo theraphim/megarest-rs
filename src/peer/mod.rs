@@ -1,4 +1,4 @@
-//! Post-quantum (`ML-DSA` + `ML-KEM`) QUIC peer transport (`megarest-peer-v1`).
+//! Post-quantum (`ML-DSA` + `ML-KEM`) QUIC peer transport (`megarest-peer-v2`).
 
 pub mod bbr;
 pub mod cert;
@@ -18,13 +18,18 @@ pub use config::{
     validate_node_or_peer_name,
 };
 pub use replicator::{
-    PeerPipelineStats, PeerReplicationEngine, ReconcileReport, ReplicationMetricsSnapshot,
-    RepoReplicationMetrics, SyncOpError, VerifyHealReport,
+    PeerAggregateMetrics, PeerPipelineCounters, PeerPipelineStageSnapshot, PeerPipelineStats,
+    PeerReplicationEngine, ReconcileReport, ReplicationMetricsSnapshot, RepoReplicationMetrics,
+    SyncOpError, VerifyHealReport,
 };
-pub use tls::{PEER_ALPN, PEER_SNI, build_peer_quic_configs, peer_pqc_crypto_provider};
+pub use tls::{
+    DynamicPeerCertVerifier, PEER_ALPN, PEER_SNI, SinglePinServerCertVerifier,
+    build_peer_client_config, build_peer_server_config, extract_verified_peer_cert,
+    load_local_peer_identity, peer_pqc_crypto_provider,
+};
 pub use transport::{
-    DefaultPeerRpcHandler, FreeBytesFn, PeerConnectionState, PeerError, PeerLinkStatus,
-    PeerQuicRates, PeerQuicStats, PeerRpcHandler, PeerSocketStats, PeerTransport,
-    ReplicatedGroupsFn, RpcBoxFuture,
+    DefaultPeerRpcHandler, FreeBytesFn, GroupHellosFn, PeerConnEvent, PeerConnectionState,
+    PeerError, PeerLinkStatus, PeerQuicRates, PeerQuicStats, PeerRpcHandler, PeerSocketStats,
+    PeerTargetMeta, PeerTransport, PeersReloadDiff, RpcBoxFuture,
 };
-pub use wire::{PeerOp, WireError};
+pub use wire::{PeerOp, WireError, WireGroupHello};

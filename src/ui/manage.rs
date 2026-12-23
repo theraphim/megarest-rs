@@ -124,6 +124,7 @@ fn map_config_store_error(
         ConfigStoreError::Validation(_) => StatusCode::BAD_REQUEST,
         ConfigStoreError::NotFound(_) => StatusCode::NOT_FOUND,
         ConfigStoreError::PreconditionFailed(_) => StatusCode::CONFLICT,
+        ConfigStoreError::ReadOnly(_) => StatusCode::FORBIDDEN,
         ConfigStoreError::NotSupported(_) => StatusCode::BAD_REQUEST,
         ConfigStoreError::Io(_) | ConfigStoreError::S3(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };

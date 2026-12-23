@@ -1,4 +1,4 @@
-//! `megarest-peer-v1` bidirectional stream wire framing and streaming helpers.
+//! `megarest-peer-v2` bidirectional stream wire framing and streaming helpers.
 
 use bytes::{BufMut, BytesMut};
 use serde::{Deserialize, Serialize};
@@ -7,7 +7,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::hash::Sha256Hasher;
 
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 pub const MAX_HEADER_BYTES: usize = 16 * 1024 * 1024;
 pub const STREAM_CHUNK_BYTES: usize = 256 * 1024;
 pub const MAX_CONFIG_PUSH_TOML_BYTES: usize = 8 * 1024 * 1024;
@@ -22,10 +22,10 @@ pub enum PeerOp {
     ListKindHashes = 0x05,
     FetchBlob = 0x06,
     SeqNotify = 0x07,
-    PeerDelete = 0x10,
-    PeerCreateRepo = 0x11,
-    PeerPutConfig = 0x12,
-    PeerSoftDeleteRepo = 0x13,
+    PrepareMutation = 0x10,
+    CommitMutation = 0x11,
+    AbortMutation = 0x12,
+    QueryTx = 0x13,
     PeerLockPut = 0x20,
     PeerLockDelete = 0x21,
     PeerLockList = 0x22,
@@ -45,10 +45,10 @@ impl TryFrom<u8> for PeerOp {
             0x05 => Ok(Self::ListKindHashes),
             0x06 => Ok(Self::FetchBlob),
             0x07 => Ok(Self::SeqNotify),
-            0x10 => Ok(Self::PeerDelete),
-            0x11 => Ok(Self::PeerCreateRepo),
-            0x12 => Ok(Self::PeerPutConfig),
-            0x13 => Ok(Self::PeerSoftDeleteRepo),
+            0x10 => Ok(Self::PrepareMutation),
+            0x11 => Ok(Self::CommitMutation),
+            0x12 => Ok(Self::AbortMutation),
+            0x13 => Ok(Self::QueryTx),
             0x20 => Ok(Self::PeerLockPut),
             0x21 => Ok(Self::PeerLockDelete),
             0x22 => Ok(Self::PeerLockList),
@@ -84,11 +84,18 @@ pub enum WireError {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WireGroupHello {
+    pub group: String,
+    pub role: String,
+    pub group_epoch: u64,
+    pub fenced: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HelloRequest {
     pub protocol_version: u8,
     pub node_id: [u8; 16],
-    pub cluster_epoch: u64,
-    pub standalone_mode: bool,
+    pub node_name: String,
     pub config_version: u64,
     pub config_updated_unix: u64,
     pub config_origin_node: [u8; 16],
@@ -97,18 +104,16 @@ pub struct HelloRequest {
     pub ui_users_updated_unix: u64,
     pub ui_users_origin_node: [u8; 16],
     pub ui_users_sha256: [u8; 32],
-    pub replicated_groups: Vec<String>,
+    pub groups: Vec<WireGroupHello>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HelloAck {
     pub ok: bool,
-    pub epoch_mismatch: bool,
     pub error: Option<String>,
     pub protocol_version: u8,
     pub node_id: [u8; 16],
-    pub cluster_epoch: u64,
-    pub standalone_mode: bool,
+    pub node_name: String,
     pub config_version: u64,
     pub config_updated_unix: u64,
     pub config_origin_node: [u8; 16],
@@ -117,7 +122,7 @@ pub struct HelloAck {
     pub ui_users_updated_unix: u64,
     pub ui_users_origin_node: [u8; 16],
     pub ui_users_sha256: [u8; 32],
-    pub replicated_groups: Vec<String>,
+    pub groups: Vec<WireGroupHello>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -156,10 +161,23 @@ pub struct RepoHeadInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WireSoftDeletedRepo {
+    pub group: String,
+    pub repo: String,
+    pub deleted_unix: u64,
+    pub group_epoch: u64,
+    pub origin_node: [u8; 16],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ListReposResponse {
     pub ok: bool,
     pub error: Option<String>,
     pub repos: Vec<RepoHeadInfo>,
+    #[serde(default)]
+    pub soft_deleted_repos: Vec<WireSoftDeletedRepo>,
+    #[serde(default)]
+    pub soft_deletes_truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -170,9 +188,17 @@ pub struct ListSeqSinceRequest {
     pub limit: usize,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WireSeqOp {
+    Put,
+    Delete,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WireSeqEntry {
     pub seq: u64,
+    pub op: WireSeqOp,
     pub kind: u8,
     pub sha256_hex: Option<String>,
     pub payload_len: u64,
@@ -185,6 +211,8 @@ pub struct ListSeqSinceResponse {
     pub error: Option<String>,
     pub peer_max_local_seq: u64,
     pub has_more: bool,
+    #[serde(default)]
+    pub tombstones_truncated: bool,
     pub entries: Vec<WireSeqEntry>,
 }
 
@@ -236,6 +264,8 @@ pub struct SeqNotifyMessage {
     pub repo: String,
     pub max_local_seq: u64,
     pub ack_peer_pulled_seq: Option<u64>,
+    #[serde(default)]
+    pub soft_deleted: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -246,64 +276,98 @@ pub struct SeqNotifyAck {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PeerDeleteRequest {
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum WireTxMutation {
+    DeleteBlob {
+        kind: u8,
+        sha256_hex: Option<String>,
+    },
+    CreateRepo,
+    PutConfig {
+        sha256_hex: String,
+        payload_len: u64,
+    },
+    SoftDeleteRepo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrepareMutationRequest {
+    pub tx_id: [u8; 16],
     pub group: String,
     pub repo: String,
-    pub kind: u8,
-    pub sha256_hex: Option<String>,
+    pub group_epoch: u64,
     pub expected_peer_max_seq: u64,
+    pub lease_ms: u64,
+    pub mutation: WireTxMutation,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PrepareMutationStatus {
+    Prepared,
+    Busy,
+    SeqAdvanced,
+    EpochMismatch,
+    Conflict,
+    Error,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PeerDeleteResponse {
+pub struct PrepareMutationResponse {
+    pub ok: bool,
+    pub status: PrepareMutationStatus,
+    pub holder_node_id: Option<[u8; 16]>,
+    pub peer_max_seq: Option<u64>,
+    pub peer_epoch: Option<u64>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommitMutationRequest {
+    pub tx_id: [u8; 16],
+    pub group: String,
+    pub repo: String,
+    pub commit_unix: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommitMutationResponse {
     pub ok: bool,
     pub code: Option<String>,
     pub error: Option<String>,
-    pub deleted: bool,
-    pub peer_max_local_seq: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PeerCreateRepoRequest {
+pub struct AbortMutationRequest {
+    pub tx_id: [u8; 16],
     pub group: String,
     pub repo: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PeerCreateRepoResponse {
-    pub ok: bool,
-    pub code: Option<String>,
-    pub error: Option<String>,
-    pub already_existed_empty: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PeerPutConfigRequest {
-    pub group: String,
-    pub repo: String,
-    pub payload_len: u64,
-    pub sha256_hex: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PeerPutConfigResponse {
+pub struct AbortMutationResponse {
     pub ok: bool,
     pub code: Option<String>,
     pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PeerSoftDeleteRepoRequest {
-    pub group: String,
-    pub repo: String,
+pub struct QueryTxRequest {
+    pub tx_id: [u8; 16],
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WireTxDecision {
+    Committed,
+    Aborted,
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PeerSoftDeleteRepoResponse {
+pub struct QueryTxResponse {
     pub ok: bool,
-    pub code: Option<String>,
-    pub error: Option<String>,
-    pub not_found: bool,
+    pub decision: WireTxDecision,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -374,6 +438,8 @@ pub struct ConfigPushRequest {
     pub prev_sha256: [u8; 32],
     #[serde(default)]
     pub base_sha256: [u8; 32],
+    #[serde(default)]
+    pub recent_sha256s: Vec<[u8; 32]>,
     pub payload_sha256: [u8; 32],
     pub payload_toml: String,
 }
@@ -485,4 +551,397 @@ where
         return Err(WireError::ChecksumMismatch);
     }
     Ok(digest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn protocol_version_and_opcodes_round_trip() {
+        assert_eq!(PROTOCOL_VERSION, 2);
+
+        let ops = [
+            (0x01u8, PeerOp::Hello),
+            (0x02, PeerOp::Ping),
+            (0x03, PeerOp::ListRepos),
+            (0x04, PeerOp::ListSeqSince),
+            (0x05, PeerOp::ListKindHashes),
+            (0x06, PeerOp::FetchBlob),
+            (0x07, PeerOp::SeqNotify),
+            (0x10, PeerOp::PrepareMutation),
+            (0x11, PeerOp::CommitMutation),
+            (0x12, PeerOp::AbortMutation),
+            (0x13, PeerOp::QueryTx),
+            (0x20, PeerOp::PeerLockPut),
+            (0x21, PeerOp::PeerLockDelete),
+            (0x22, PeerOp::PeerLockList),
+            (0x23, PeerOp::PeerLockGet),
+            (0x30, PeerOp::ConfigPush),
+        ];
+        for (tag, op) in ops {
+            assert_eq!(op as u8, tag);
+            assert_eq!(PeerOp::try_from(tag).unwrap(), op);
+        }
+
+        for invalid in [0x00u8, 0x08, 0x0f, 0x14, 0x1f, 0x24, 0x2f, 0x31, 0xff] {
+            assert!(matches!(
+                PeerOp::try_from(invalid),
+                Err(WireError::UnknownOp(v)) if v == invalid
+            ));
+        }
+    }
+
+    #[test]
+    fn v2_hello_and_replication_structs_serde_round_trip() {
+        let hello = HelloRequest {
+            protocol_version: PROTOCOL_VERSION,
+            node_id: [1u8; 16],
+            node_name: "colo".to_string(),
+            config_version: 7,
+            config_updated_unix: 1_700_000_000,
+            config_origin_node: [2u8; 16],
+            config_sha256: [3u8; 32],
+            ui_users_version: 2,
+            ui_users_updated_unix: 1_700_000_100,
+            ui_users_origin_node: [4u8; 16],
+            ui_users_sha256: [5u8; 32],
+            groups: vec![WireGroupHello {
+                group: "photos".to_string(),
+                role: "active".to_string(),
+                group_epoch: 3,
+                fenced: false,
+            }],
+        };
+        let hello_json = serde_json::to_vec(&hello).unwrap();
+        assert_eq!(serde_json::from_slice::<HelloRequest>(&hello_json).unwrap(), hello);
+
+        let ack = HelloAck {
+            ok: true,
+            error: None,
+            protocol_version: PROTOCOL_VERSION,
+            node_id: [6u8; 16],
+            node_name: "home".to_string(),
+            config_version: 7,
+            config_updated_unix: 1_700_000_000,
+            config_origin_node: [2u8; 16],
+            config_sha256: [3u8; 32],
+            ui_users_version: 2,
+            ui_users_updated_unix: 1_700_000_100,
+            ui_users_origin_node: [4u8; 16],
+            ui_users_sha256: [5u8; 32],
+            groups: vec![WireGroupHello {
+                group: "photos".to_string(),
+                role: "passive".to_string(),
+                group_epoch: 3,
+                fenced: true,
+            }],
+        };
+        let ack_json = serde_json::to_vec(&ack).unwrap();
+        assert_eq!(serde_json::from_slice::<HelloAck>(&ack_json).unwrap(), ack);
+
+        let list_repos = ListReposResponse {
+            ok: true,
+            error: None,
+            repos: vec![RepoHeadInfo {
+                group: "photos".to_string(),
+                repo: "main".to_string(),
+                max_local_seq: 42,
+                has_config: true,
+                logical_bytes: 1024,
+            }],
+            soft_deleted_repos: vec![WireSoftDeletedRepo {
+                group: "photos".to_string(),
+                repo: "old".to_string(),
+                deleted_unix: 1_700_000_200,
+                group_epoch: 4,
+                origin_node: [9u8; 16],
+            }],
+            soft_deletes_truncated: true,
+        };
+        let lr_json = serde_json::to_vec(&list_repos).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<ListReposResponse>(&lr_json).unwrap(),
+            list_repos
+        );
+
+        let lr_min: ListReposResponse =
+            serde_json::from_str(r#"{"ok":true,"error":null,"repos":[]}"#).unwrap();
+        assert!(lr_min.soft_deleted_repos.is_empty());
+        assert!(!lr_min.soft_deletes_truncated);
+
+        let seq_resp = ListSeqSinceResponse {
+            ok: true,
+            code: None,
+            error: None,
+            peer_max_local_seq: 101,
+            has_more: false,
+            tombstones_truncated: true,
+            entries: vec![
+                WireSeqEntry {
+                    seq: 100,
+                    op: WireSeqOp::Put,
+                    kind: 1,
+                    sha256_hex: Some("aa".repeat(32)),
+                    payload_len: 512,
+                },
+                WireSeqEntry {
+                    seq: 101,
+                    op: WireSeqOp::Delete,
+                    kind: 1,
+                    sha256_hex: Some("bb".repeat(32)),
+                    payload_len: 0,
+                },
+            ],
+        };
+        let seq_json = serde_json::to_string(&seq_resp).unwrap();
+        assert!(seq_json.contains(r#""op":"put""#));
+        assert!(seq_json.contains(r#""op":"delete""#));
+        assert_eq!(
+            serde_json::from_str::<ListSeqSinceResponse>(&seq_json).unwrap(),
+            seq_resp
+        );
+
+        let seq_min: ListSeqSinceResponse = serde_json::from_str(
+            r#"{"ok":true,"code":null,"error":null,"peer_max_local_seq":0,"has_more":false,"entries":[]}"#,
+        )
+        .unwrap();
+        assert!(!seq_min.tombstones_truncated);
+
+        let notify = SeqNotifyMessage {
+            group: "photos".to_string(),
+            repo: "main".to_string(),
+            max_local_seq: 101,
+            ack_peer_pulled_seq: Some(99),
+            soft_deleted: Some(true),
+        };
+        let notify_json = serde_json::to_vec(&notify).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<SeqNotifyMessage>(&notify_json).unwrap(),
+            notify
+        );
+        let notify_min: SeqNotifyMessage = serde_json::from_str(
+            r#"{"group":"photos","repo":"main","max_local_seq":1,"ack_peer_pulled_seq":null}"#,
+        )
+        .unwrap();
+        assert_eq!(notify_min.soft_deleted, None);
+    }
+
+    #[test]
+    fn v2_two_pc_and_config_push_structs_serde_round_trip() {
+        let mutations = [
+            (
+                WireTxMutation::DeleteBlob {
+                    kind: 1,
+                    sha256_hex: Some("cc".repeat(32)),
+                },
+                r#""op":"delete_blob""#,
+            ),
+            (WireTxMutation::CreateRepo, r#""op":"create_repo""#),
+            (
+                WireTxMutation::PutConfig {
+                    sha256_hex: "dd".repeat(32),
+                    payload_len: 155,
+                },
+                r#""op":"put_config""#,
+            ),
+            (WireTxMutation::SoftDeleteRepo, r#""op":"soft_delete_repo""#),
+        ];
+        for (mutation, tag_snippet) in mutations {
+            let req = PrepareMutationRequest {
+                tx_id: [0x11; 16],
+                group: "photos".to_string(),
+                repo: "main".to_string(),
+                group_epoch: 5,
+                expected_peer_max_seq: 200,
+                lease_ms: 10_000,
+                mutation,
+            };
+            let json = serde_json::to_string(&req).unwrap();
+            assert!(json.contains(tag_snippet), "missing {tag_snippet} in {json}");
+            assert_eq!(
+                serde_json::from_str::<PrepareMutationRequest>(&json).unwrap(),
+                req
+            );
+        }
+
+        for (status, expected_str) in [
+            (PrepareMutationStatus::Prepared, r#""prepared""#),
+            (PrepareMutationStatus::Busy, r#""busy""#),
+            (PrepareMutationStatus::SeqAdvanced, r#""seq_advanced""#),
+            (PrepareMutationStatus::EpochMismatch, r#""epoch_mismatch""#),
+            (PrepareMutationStatus::Conflict, r#""conflict""#),
+            (PrepareMutationStatus::Error, r#""error""#),
+        ] {
+            let s = serde_json::to_string(&status).unwrap();
+            assert_eq!(s, expected_str);
+            assert_eq!(
+                serde_json::from_str::<PrepareMutationStatus>(&s).unwrap(),
+                status
+            );
+        }
+
+        let prep_resp = PrepareMutationResponse {
+            ok: false,
+            status: PrepareMutationStatus::Busy,
+            holder_node_id: Some([0x22; 16]),
+            peer_max_seq: Some(201),
+            peer_epoch: Some(5),
+            message: Some("locked".to_string()),
+        };
+        let pr_json = serde_json::to_vec(&prep_resp).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<PrepareMutationResponse>(&pr_json).unwrap(),
+            prep_resp
+        );
+
+        let commit_req = CommitMutationRequest {
+            tx_id: [0x11; 16],
+            group: "photos".to_string(),
+            repo: "main".to_string(),
+            commit_unix: 1_700_000_500,
+        };
+        assert_eq!(
+            serde_json::from_slice::<CommitMutationRequest>(
+                &serde_json::to_vec(&commit_req).unwrap()
+            )
+            .unwrap(),
+            commit_req
+        );
+        let commit_resp = CommitMutationResponse {
+            ok: true,
+            code: None,
+            error: None,
+        };
+        assert_eq!(
+            serde_json::from_slice::<CommitMutationResponse>(
+                &serde_json::to_vec(&commit_resp).unwrap()
+            )
+            .unwrap(),
+            commit_resp
+        );
+
+        let abort_req = AbortMutationRequest {
+            tx_id: [0x11; 16],
+            group: "photos".to_string(),
+            repo: "main".to_string(),
+        };
+        assert_eq!(
+            serde_json::from_slice::<AbortMutationRequest>(
+                &serde_json::to_vec(&abort_req).unwrap()
+            )
+            .unwrap(),
+            abort_req
+        );
+        let abort_resp = AbortMutationResponse {
+            ok: true,
+            code: Some("aborted".to_string()),
+            error: None,
+        };
+        assert_eq!(
+            serde_json::from_slice::<AbortMutationResponse>(
+                &serde_json::to_vec(&abort_resp).unwrap()
+            )
+            .unwrap(),
+            abort_resp
+        );
+
+        let query_req = QueryTxRequest { tx_id: [0x33; 16] };
+        assert_eq!(
+            serde_json::from_slice::<QueryTxRequest>(&serde_json::to_vec(&query_req).unwrap())
+                .unwrap(),
+            query_req
+        );
+        for (decision, expected_str) in [
+            (WireTxDecision::Committed, r#""committed""#),
+            (WireTxDecision::Aborted, r#""aborted""#),
+            (WireTxDecision::Unknown, r#""unknown""#),
+        ] {
+            let resp = QueryTxResponse { ok: true, decision };
+            let s = serde_json::to_string(&resp).unwrap();
+            assert!(s.contains(expected_str));
+            assert_eq!(serde_json::from_str::<QueryTxResponse>(&s).unwrap(), resp);
+        }
+
+        let push = ConfigPushRequest {
+            target: "config.toml".to_string(),
+            version: 10,
+            updated_unix: 1_700_000_999,
+            origin_node: [1u8; 16],
+            sender_node_id: [2u8; 16],
+            prev_sha256: [3u8; 32],
+            base_sha256: [4u8; 32],
+            recent_sha256s: vec![[5u8; 32], [6u8; 32]],
+            payload_sha256: [7u8; 32],
+            payload_toml: "[default]\n".to_string(),
+        };
+        assert_eq!(
+            serde_json::from_slice::<ConfigPushRequest>(&serde_json::to_vec(&push).unwrap())
+                .unwrap(),
+            push
+        );
+
+        let mut push_map = serde_json::to_value(&push).unwrap();
+        push_map.as_object_mut().unwrap().remove("recent_sha256s");
+        let push_defaulted: ConfigPushRequest = serde_json::from_value(push_map).unwrap();
+        assert!(push_defaulted.recent_sha256s.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stream_copy_with_sha256_validates_digest_and_length() {
+        let payload = b"megarest-peer-v2-payload";
+        let mut expected_hasher = Sha256Hasher::new();
+        expected_hasher.update(payload);
+        let expected_digest = expected_hasher.finalize();
+
+        let mut out = Vec::new();
+        let got = stream_copy_with_sha256(
+            &mut Cursor::new(payload.as_slice()),
+            &mut out,
+            payload.len() as u64,
+            Some(&expected_digest),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, expected_digest);
+        assert_eq!(out, payload);
+
+        let wrong_digest = [0u8; 32];
+        let mut out2 = Vec::new();
+        assert!(matches!(
+            stream_copy_with_sha256(
+                &mut Cursor::new(payload.as_slice()),
+                &mut out2,
+                payload.len() as u64,
+                Some(&wrong_digest),
+            )
+            .await,
+            Err(WireError::ChecksumMismatch)
+        ));
+
+        let mut out3 = Vec::new();
+        assert!(matches!(
+            stream_copy_with_sha256(
+                &mut Cursor::new(payload.as_slice()),
+                &mut out3,
+                payload.len() as u64 + 1,
+                None,
+            )
+            .await,
+            Err(WireError::PayloadLengthMismatch { .. })
+        ));
+
+        let mut out4 = Vec::new();
+        assert!(matches!(
+            stream_copy_with_sha256(
+                &mut Cursor::new(payload.as_slice()),
+                &mut out4,
+                payload.len() as u64 - 1,
+                None,
+            )
+            .await,
+            Err(WireError::PayloadLengthMismatch { .. })
+        ));
+    }
 }

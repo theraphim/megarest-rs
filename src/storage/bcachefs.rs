@@ -2161,7 +2161,7 @@ impl SnapshotManager {
 
         let peer_notified = if group_replicated && (max_local_seq > 0 || max_seq > 0) {
             if let Some(repl) = replicator {
-                repl.notify_local_write(target_key.clone(), max_local_seq.max(max_seq));
+                repl.notify_local_write(&target_key, max_local_seq.max(max_seq));
                 true
             } else {
                 false
@@ -2330,8 +2330,8 @@ pub(crate) mod tests {
     use crate::config::{DEFAULT_PACK_TARGET_SIZE, PeerConfig, StorageConfig};
     use crate::config_store::{ConfigStore, ConfigTarget, ConfigValidator};
     use crate::peer::{
-        PeerKeyAlg, PeerRpcHandler, PeerTransport, PeersConfig, generate_self_signed_peer_cert,
-        write_peer_cert_files,
+        GroupHellosFn, PeerKeyAlg, PeerRpcHandler, PeerTransport, PeersConfig,
+        generate_self_signed_peer_cert, write_peer_cert_files,
     };
     use crate::reload::Reloader;
     use crate::storage::peer_state::PeerStateStore;
@@ -3275,8 +3275,6 @@ snapshot_retention = "2h:2"
 
     async fn spawn_mini_peer_node(
         cert_dir: &Path,
-        peer_sha: [u8; 32],
-        endpoint: Option<String>,
         bind_udp: Option<std::net::UdpSocket>,
         config_toml: &str,
         peers_toml: &str,
@@ -3290,12 +3288,11 @@ snapshot_retention = "2h:2"
         fs::write(&cfg_path, config_toml).unwrap();
 
         let peers_cfg = PeersConfig::from_toml_str(peers_toml).unwrap();
+        let local_node_name = peers_cfg.node_name.clone();
+        let peers_handle = Arc::new(ArcSwap::from_pointee(Some(peers_cfg)));
         let peer_state = Arc::new(PeerStateStore::init_on_base_path(&data_dir).unwrap());
         let validator = ConfigValidator::new(data_dir.clone(), 1024 * 1024, None)
-            .with_peers_config(
-                Some(peers_cfg.node_name.clone()),
-                Arc::new(ArcSwap::from_pointee(Some(peers_cfg))),
-            );
+            .with_peers_config(Some(local_node_name), Arc::clone(&peers_handle));
         let config_store = Arc::new(ConfigStore::local_with_peer(
             cfg_path,
             ui_path,
@@ -3344,10 +3341,8 @@ snapshot_retention = "2h:2"
         let peer_cfg = PeerConfig {
             enabled: true,
             listen_quic: Vec::new(),
-            endpoint,
             tls_cert_file: Some(cert_dir.join("peer.crt")),
             tls_key_file: Some(cert_dir.join("peer.key")),
-            cert_sha256: Some(peer_sha),
             concurrency: 4,
             max_bandwidth_bytes_per_sec: 0,
             sync_timeout: Duration::from_secs(5),
@@ -3364,37 +3359,36 @@ snapshot_retention = "2h:2"
         config_store.attach_reloader(&reloader);
 
         let repl = PeerReplicationEngine::new(
+            peer_cfg.clone(),
+            Arc::clone(&peers_handle),
+            Arc::clone(&peer_state),
             Arc::clone(&storage),
             Arc::clone(&auth),
-            Arc::clone(&peer_state),
-            peer_cfg.clone(),
-            CancellationToken::new(),
         );
-        repl.attach_config_sync(&config_store, &reloader);
+        repl.attach_config_sync(Arc::clone(&config_store), Arc::clone(&reloader));
         config_store.attach_peer_replicator(&repl);
 
         let free_storage = Arc::clone(&storage);
         let free_fn = Arc::new(move || free_storage.cached_free_bytes());
-        let groups_auth = Arc::clone(&auth);
-        let groups_fn = Arc::new(move || {
-            groups_auth
-                .snapshot()
-                .groups
-                .values()
-                .filter(|g| g.is_hosted() && g.has_any_replication())
-                .map(|g| g.name.clone())
-                .collect()
+        let repl_weak = Arc::downgrade(&repl);
+        let group_hellos_fn: GroupHellosFn = Arc::new(move |peer_name: &str| {
+            repl_weak
+                .upgrade()
+                .map(|r| r.build_group_hellos_for_peer(peer_name))
+                .unwrap_or_default()
         });
 
         let pt = PeerTransport::start(
             peer_cfg,
+            peers_handle,
             peer_state,
             udp,
             free_fn,
-            groups_fn,
+            group_hellos_fn,
             Arc::clone(&repl) as Arc<dyn PeerRpcHandler>,
             CancellationToken::new(),
         )
+        .await
         .unwrap();
         repl.attach_transport(&pt);
         repl.spawn_background_tasks().await;
@@ -3413,10 +3407,8 @@ snapshot_retention = "2h:2"
         let cert_dir_b = TempDir::new().unwrap();
         let cert_a = generate_self_signed_peer_cert(PeerKeyAlg::MlDsa65, "node-a", 365).unwrap();
         write_peer_cert_files(cert_dir_a.path(), &cert_a, true).unwrap();
-        let sha_a = crate::storage::parse_hex_sha256(&cert_a.sha256_hex).unwrap();
         let cert_b = generate_self_signed_peer_cert(PeerKeyAlg::MlDsa65, "node-b", 365).unwrap();
         write_peer_cert_files(cert_dir_b.path(), &cert_b, true).unwrap();
-        let sha_b = crate::storage::parse_hex_sha256(&cert_b.sha256_hex).unwrap();
 
         let sock_b = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr_b = sock_b.local_addr().unwrap();
@@ -3444,29 +3436,13 @@ backend = "local"
             cert_b.sha256_hex
         );
         let mock_a = MockBcachefsBackend::new(true, Some(100 * 1024 * 1024 * 1024));
-        let node_b = spawn_mini_peer_node(
-            cert_dir_b.path(),
-            sha_a,
-            None,
-            Some(sock_b),
-            toml_cfg,
-            &peers_b,
-            None,
-        )
-        .await;
-        let node_a = spawn_mini_peer_node(
-            cert_dir_a.path(),
-            sha_b,
-            Some(addr_b.to_string()),
-            None,
-            toml_cfg,
-            &peers_a,
-            Some(mock_a),
-        )
-        .await;
+        let node_b = spawn_mini_peer_node(cert_dir_b.path(), Some(sock_b), toml_cfg, &peers_b, None)
+            .await;
+        let node_a =
+            spawn_mini_peer_node(cert_dir_a.path(), None, toml_cfg, &peers_a, Some(mock_a)).await;
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while !node_a.pt.is_connected() || !node_b.pt.is_connected() {
+        while !node_a.pt.is_connected("node-b") || !node_b.pt.is_connected("node-a") {
             assert!(tokio::time::Instant::now() < deadline, "peers failed to connect");
             tokio::time::sleep(Duration::from_millis(25)).await;
         }

@@ -38,6 +38,7 @@ const MIN_PORTAL_PASSWORD_LEN: usize = 8;
 
 pub enum InviteRedeemError {
     Gone,
+    ReadOnly(String),
     ConflictOrError(String),
 }
 
@@ -306,6 +307,11 @@ pub async fn handle_invite_request(
             attach_no_referrer(&mut resp);
             resp
         }
+        Err(err @ ConfigStoreError::ReadOnly(_)) => {
+            let mut resp = error_response(method, StatusCode::FORBIDDEN, false, &err.to_string());
+            attach_no_referrer(&mut resp);
+            resp
+        }
         Err(e) => {
             let mut resp = error_response(
                 method,
@@ -382,6 +388,9 @@ pub async fn redeem_invite_with_sso(
             Ok((guard.0.clone(), guard.1.clone(), guard.2))
         }
         Err(ConfigStoreError::NotFound(_)) => Err(InviteRedeemError::Gone),
+        Err(err @ ConfigStoreError::ReadOnly(_)) => {
+            Err(InviteRedeemError::ReadOnly(err.to_string()))
+        }
         Err(e) => Err(InviteRedeemError::ConflictOrError(e.to_string())),
     }
 }
