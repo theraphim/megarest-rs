@@ -1103,6 +1103,72 @@ async fn config_cli_group_settings_tokens_portal_and_s3_config_store_parity() {
         Ok(String::from_utf8(out).unwrap())
     };
 
+    // Manage replication profiles (`megarest config profile {list, add, set, remove}`)
+    run_local(
+        &[
+            "config",
+            "--file",
+            cfg_s,
+            "profile",
+            "add",
+            "pair",
+            "--active",
+            "node-a,node-b",
+        ],
+        b"",
+    )
+    .unwrap();
+    run_local(
+        &[
+            "config",
+            "--file",
+            cfg_s,
+            "profile",
+            "add",
+            "temp",
+            "--active",
+            "node-a,node-b",
+            "--passive",
+            "node-c",
+        ],
+        b"",
+    )
+    .unwrap();
+    run_local(
+        &[
+            "config",
+            "--file",
+            cfg_s,
+            "profile",
+            "set",
+            "temp",
+            "--passive",
+            "none",
+            "--archive",
+            "node-d",
+        ],
+        b"",
+    )
+    .unwrap();
+    let prof_json: serde_json::Value = serde_json::from_str(
+        &run_local(&["config", "--file", cfg_s, "--json", "profile", "list"], b"").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(prof_json.as_array().unwrap().len(), 2);
+    let temp_prof = prof_json
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "temp")
+        .unwrap();
+    assert_eq!(temp_prof["passive"], serde_json::json!([]));
+    assert_eq!(temp_prof["archive"], serde_json::json!(["node-d"]));
+    run_local(
+        &["config", "--file", cfg_s, "profile", "remove", "temp"],
+        b"",
+    )
+    .unwrap();
+
     // Create + update group settings
     run_local(
         &[
@@ -1112,8 +1178,8 @@ async fn config_cli_group_settings_tokens_portal_and_s3_config_store_parity() {
             "group",
             "create",
             "friends",
-            "--replicate",
-            "true",
+            "--profile",
+            "pair",
             "--quota",
             "2TiB",
             "--snapshot-schedule",
@@ -1124,6 +1190,31 @@ async fn config_cli_group_settings_tokens_portal_and_s3_config_store_parity() {
         b"",
     )
     .unwrap();
+    assert!(
+        run_local(
+            &[
+                "config",
+                "--file",
+                cfg_s,
+                "group",
+                "set",
+                "friends",
+                "--profile",
+                "pair",
+                "--active",
+                "node-a",
+            ],
+            b"",
+        )
+        .is_err()
+    );
+    assert!(
+        run_local(
+            &["config", "--file", cfg_s, "profile", "remove", "pair"],
+            b"",
+        )
+        .is_err()
+    );
     run_local(
         &[
             "config",
@@ -1140,6 +1231,19 @@ async fn config_cli_group_settings_tokens_portal_and_s3_config_store_parity() {
         b"",
     )
     .unwrap();
+    let grp_list_json: serde_json::Value = serde_json::from_str(
+        &run_local(&["config", "--file", cfg_s, "--json", "group", "list"], b"").unwrap(),
+    )
+    .unwrap();
+    let friends_json = grp_list_json
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "friends")
+        .unwrap();
+    assert_eq!(friends_json["replication_profile"], "pair");
+    assert!(friends_json.get("replicate").is_none());
+    assert!(friends_json.get("local_role").is_some());
 
     // Group capability token add + list (secret shown once on add, never in list or config.toml)
     let tok_out = run_local(
@@ -1272,7 +1376,14 @@ async fn config_cli_group_settings_tokens_portal_and_s3_config_store_parity() {
     // Verify compiled config is 100% valid
     let doc = AuthConfigFile::load(&cfg_path).unwrap();
     let compiled = CompiledAuth::from_file_doc(&doc, dir.path(), 1024 * 1024).unwrap();
-    assert!(compiled.groups["friends"].replicate);
+    assert_eq!(
+        compiled.groups["friends"].replication_profile.as_deref(),
+        Some("pair")
+    );
+    assert_eq!(
+        compiled.groups["friends"].active_nodes,
+        vec!["node-a", "node-b"]
+    );
     assert_eq!(compiled.groups["friends"].quota_bytes, Some(4 * (1u64 << 40)));
     assert_eq!(compiled.groups["friends"].tokens.len(), 1);
     assert!(compiled.portal_providers.contains_key("authentik"));
@@ -1316,7 +1427,34 @@ async fn config_cli_group_settings_tokens_portal_and_s3_config_store_parity() {
     let mut out_s3 = Vec::new();
     let mut err_s3 = Vec::new();
     run_config_with_store(
-        parse_cfg_cli(&["config", "group", "create", "cloudgrp", "--replicate", "false"]),
+        parse_cfg_cli(&[
+            "config",
+            "profile",
+            "add",
+            "s3pair",
+            "--active",
+            "node-a,node-b",
+        ]),
+        &store,
+        false,
+        false,
+        &mut r_empty,
+        &mut out_s3,
+        &mut err_s3,
+    )
+    .await
+    .unwrap();
+    run_config_with_store(
+        parse_cfg_cli(&[
+            "config",
+            "group",
+            "create",
+            "cloudgrp",
+            "--active",
+            "node-a,node-b",
+            "--passive",
+            "node-c",
+        ]),
         &store,
         false,
         false,

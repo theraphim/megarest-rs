@@ -5,11 +5,21 @@
 # Prefer editing via CLI (`megarest config ...`) or the Admin UI, which automatically
 # sync edits over QUIC in 2-node mode or `If-Match` CAS in stateless S3 mode.
 
+# Named multi-node replication placement profiles (used in peer mode with MEGAREST_PEERS_FILE):
+# [replication_profiles.pair]
+# active = ["home", "colo"]
+# passive = ["nas"]
+# # archive = ["cold"]
+
 [default]
 backend = "local"
 pack_target_size = "1GiB"
 # Optional group defaults (inherited unless overridden per group):
-# replicate = true
+# replication_profile = "pair"
+# # Or specify inline placement (mutually exclusive with replication_profile):
+# # active = ["home", "colo"]
+# # passive = ["nas"]
+# # archive = ["cold"]
 # quota = "500GiB"
 # snapshot_schedule = "6h"
 # snapshot_retention = "7d:14,30d:6"
@@ -32,7 +42,11 @@ backend = "local"
 #
 # [groups.alice]
 # backend = "local"
-# replicate = true
+# replication_profile = "pair"
+# # Or override placement inline:
+# # active = ["home", "colo"]
+# # passive = ["nas"]
+# # archive = ["cold"]
 # quota = "500GiB"
 # snapshot_schedule = "6h"
 # snapshot_retention = "7d:14,30d:6"

@@ -16,7 +16,7 @@ use serde::Serialize;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use crate::auth::EffectiveBackend;
+use crate::auth::{BackendKind, EffectiveBackend};
 use crate::cache::CacheDetailedStats;
 use crate::config::RedactedConfigSummary;
 use crate::http::handlers::{AppState, MegaBody, UiBoxFuture, UiRouter};
@@ -811,31 +811,43 @@ impl UiHandlerRef {
                     Some(s3.bucket.clone()),
                     Some(s3.prefix.clone()),
                 ),
+                EffectiveBackend::NotHosted { configured } => {
+                    let label = match configured {
+                        BackendKind::Local => "not-hosted (local)",
+                        BackendKind::S3 => "not-hosted (s3)",
+                    };
+                    (label, 0, None, None)
+                }
             };
+            let is_hosted = g.is_hosted();
             let mut repo_count = 0usize;
             let mut logical = 0u64;
             let mut allocated = 0u64;
             let mut reclaimable = 0u64;
             let mut snaps = 0u64;
-            if let Some(repos) = by_group.get(name) {
-                repo_count = repos.len();
-                for (_, st) in repos {
-                    logical = logical.saturating_add(st.logical_bytes);
-                    allocated = allocated.saturating_add(st.allocated_bytes);
-                    reclaimable = reclaimable.saturating_add(st.reclaimable_bytes());
-                    snaps = snaps.saturating_add(st.snapshot_count);
+            if is_hosted {
+                if let Some(repos) = by_group.get(name) {
+                    repo_count = repos.len();
+                    for (_, st) in repos {
+                        logical = logical.saturating_add(st.logical_bytes);
+                        allocated = allocated.saturating_add(st.allocated_bytes);
+                        reclaimable = reclaimable.saturating_add(st.reclaimable_bytes());
+                        snaps = snaps.saturating_add(st.snapshot_count);
+                    }
                 }
-            }
-            if matches!(g.backend, EffectiveBackend::Local { .. }) {
-                let on_disk = self.discover_local_group_repos(state, name).await;
-                repo_count = repo_count.max(on_disk.len());
+                if matches!(g.backend, EffectiveBackend::Local { .. }) {
+                    let on_disk = self.discover_local_group_repos(state, name).await;
+                    repo_count = repo_count.max(on_disk.len());
+                }
             }
             rows.push(GroupSummaryView {
                 name: name.clone(),
                 detail_url: proxy.prefixed(&format!("/groups/{name}")),
                 backend: backend_str.to_string(),
                 pack_target_bytes,
-                pack_target_human: if pack_target_bytes > 0 {
+                pack_target_human: if !is_hosted {
+                    "N/A (not hosted)".to_string()
+                } else if pack_target_bytes > 0 {
                     human_bytes(pack_target_bytes)
                 } else {
                     "N/A (S3)".to_string()
@@ -898,6 +910,7 @@ impl UiHandlerRef {
             return json_response(method, StatusCode::OK, &groups);
         }
         let policies = super::manage::build_groups_policy_view(state, proxy);
+        let available_profiles = super::manage::load_available_profiles(state).await;
         let mut layout = build_layout(proxy, session, "Groups", "groups", None, "", false);
         let mut temp_resp = Response::new(MegaBody::empty());
         layout.flash = FlashStore::pop(req_headers, temp_resp.headers_mut(), proxy);
@@ -908,6 +921,7 @@ impl UiHandlerRef {
                 layout,
                 groups,
                 policies,
+                available_profiles,
             },
         );
         resp.headers_mut().extend(temp_resp.headers().clone());
@@ -1126,6 +1140,7 @@ impl UiHandlerRef {
             return match &g.backend {
                 EffectiveBackend::Local { pack_target_size } => Some((false, *pack_target_size)),
                 EffectiveBackend::S3(_) => Some((true, 0)),
+                EffectiveBackend::NotHosted { .. } => None,
             };
         }
         let gdir = state.storage.local().base_path().join(group);
@@ -1206,10 +1221,25 @@ impl UiHandlerRef {
         if *method != Method::GET && *method != Method::HEAD {
             return method_not_allowed("GET, HEAD");
         }
-        let Some((is_s3, pack_target)) = self.resolve_group_kind(state, group).await else {
-            return error_response(method, StatusCode::NOT_FOUND, is_json, "group not found");
+        let (is_s3, pack_target, is_hosted) = match self.resolve_group_kind(state, group).await {
+            Some((is_s3, pt)) => (is_s3, pt, true),
+            None => {
+                let auth_snap = state.auth.snapshot();
+                match auth_snap.groups.get(group).map(|g| &g.backend) {
+                    Some(EffectiveBackend::NotHosted { configured }) => {
+                        (matches!(configured, BackendKind::S3), 0, false)
+                    }
+                    _ => {
+                        return error_response(method, StatusCode::NOT_FOUND, is_json, "group not found");
+                    }
+                }
+            }
         };
-        let repos = self.build_group_body(state, group, is_s3, proxy).await;
+        let repos = if is_hosted {
+            self.build_group_body(state, group, is_s3, proxy).await
+        } else {
+            Vec::new()
+        };
         if is_json {
             return json_response(method, StatusCode::OK, &repos);
         }
@@ -2861,6 +2891,7 @@ struct GroupsTemplate {
     layout: LayoutData,
     groups: Vec<GroupSummaryView>,
     policies: Vec<super::manage::GroupPolicyRowView>,
+    available_profiles: Vec<String>,
 }
 
 #[derive(Serialize)]

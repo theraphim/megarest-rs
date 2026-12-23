@@ -8,6 +8,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use sd_notify::NotifyState;
 use socket2::{Socket, Type};
 use tokio::net::{TcpListener, UnixListener};
@@ -27,7 +28,7 @@ use crate::http::{
     spawn_plain_tcp_listener_with_policy, spawn_tls_tcp_listener_with_policy,
     spawn_unix_listener_with_policy,
 };
-use crate::peer::{PeerReplicationEngine, PeerRpcHandler, PeerTransport};
+use crate::peer::{PeerReplicationEngine, PeerRpcHandler, PeerTransport, PeersConfig};
 use crate::reload::{AsyncReloadHookFn, ReloadTrigger, Reloader};
 use crate::storage::fd_cache::statvfs;
 use crate::storage::multi_repo::StorageManager;
@@ -428,7 +429,7 @@ pub async fn serve(
     ]);
 
     let peer_state = open_peer_state_if_enabled(&cfg)?;
-    let validator = ConfigValidator::new(
+    let mut validator = ConfigValidator::new(
         cfg.storage.base_path.clone(),
         cfg.storage.pack_target_size,
         cfg.config_s3.clone(),
@@ -437,6 +438,21 @@ pub async fn serve(
         cfg.storage.bcachefs_default_schedule,
         cfg.storage.bcachefs_default_retention.clone(),
     );
+    if cfg.peer.enabled
+        && let Some(ref peers_path) = cfg.peer.peers_file
+    {
+        let peers_cfg = PeersConfig::load_from_file(peers_path).map_err(|e| {
+            format!(
+                "failed to load MEGAREST_PEERS_FILE {}: {e}",
+                peers_path.display()
+            )
+        })?;
+        let local_node_name = peers_cfg.node_name.clone();
+        validator = validator.with_peers_config(
+            Some(local_node_name),
+            Arc::new(ArcSwap::from_pointee(Some(peers_cfg))),
+        );
+    }
     let config_store = if let Some(ref s3_cfg) = cfg.config_s3 {
         ConfigStore::s3_from_config(s3_cfg, validator)?
     } else if let Some(ref ps) = peer_state {
@@ -569,7 +585,7 @@ pub async fn serve(
                 .snapshot()
                 .groups
                 .values()
-                .filter(|g| g.replicate)
+                .filter(|g| g.is_hosted() && g.has_any_replication())
                 .map(|g| g.name.clone())
                 .collect()
         });

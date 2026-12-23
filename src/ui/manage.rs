@@ -10,11 +10,11 @@ use http::{Method, Request, Response, StatusCode};
 use serde::Serialize;
 
 use crate::auth::{
-    AuthConfigFile, BackendKind, CapabilityTokenConfig, GroupConfig, MAX_PORTAL_INVITE_TTL,
-    PortalInviteConfig, PortalProviderConfig, PortalProviderKind, PortalSecretSource,
-    PortalUserConfig, UserConfig, generate_capability_token, generate_portal_invite_secret,
-    normalize_pinned_identity, normalize_portal_identity, normalize_portal_username,
-    validate_portal_provider_id,
+    AuthConfigFile, BackendKind, CapabilityTokenConfig, CompiledGroup, EffectiveBackend,
+    GroupConfig, MAX_PORTAL_INVITE_TTL, PortalInviteConfig, PortalProviderConfig,
+    PortalProviderKind, PortalSecretSource, PortalUserConfig, UserConfig,
+    generate_capability_token, generate_portal_invite_secret, normalize_pinned_identity,
+    normalize_portal_identity, normalize_portal_username, validate_portal_provider_id,
 };
 use crate::cli::hash::{DEFAULT_BCRYPT_COST, hash_password_str};
 use crate::config::{
@@ -46,21 +46,6 @@ fn parse_form_bool(form: &std::collections::HashMap<String, Vec<String>>, key: &
         form_first(form, key).map(|s| s.trim().to_ascii_lowercase()).as_deref(),
         Some("1" | "true" | "on" | "yes")
     )
-}
-
-fn parse_opt_tri_bool(
-    form: &std::collections::HashMap<String, Vec<String>>,
-    key: &str,
-) -> Result<Option<bool>, String> {
-    let raw = form_first(form, key).unwrap_or("").trim();
-    match raw.to_ascii_lowercase().as_str() {
-        "" | "inherit" | "default" => Ok(None),
-        "1" | "true" | "on" | "yes" => Ok(Some(true)),
-        "0" | "false" | "off" | "no" => Ok(Some(false)),
-        other => Err(format!(
-            "invalid boolean value {other:?} for {key} (expected inherit, true, or false)"
-        )),
-    }
 }
 
 fn parse_csv_list(raw: Option<&str>) -> Vec<String> {
@@ -197,10 +182,16 @@ pub struct SnapshotRowView {
 #[derive(Debug, Clone)]
 pub struct GroupManageView {
     pub configured: bool,
+    pub is_hosted: bool,
     pub backend_label: String,
     pub pack_target_size_raw: String,
-    pub replicate_setting: String,
-    pub replicate_effective: bool,
+    pub local_role: String,
+    pub replication_profile: String,
+    pub active_nodes_csv: String,
+    pub passive_nodes_csv: String,
+    pub archive_nodes_csv: String,
+    pub placement_summary: String,
+    pub available_profiles: Vec<String>,
     pub quota_raw: String,
     pub quota_effective_human: String,
     pub logical_used_human: String,
@@ -250,11 +241,58 @@ pub struct GroupPolicyRowView {
     pub group: String,
     pub detail_url: String,
     pub backend: String,
-    pub replicate: bool,
+    pub local_role: String,
+    pub replication_profile: String,
+    pub active_nodes_csv: String,
+    pub passive_nodes_csv: String,
+    pub archive_nodes_csv: String,
+    pub placement_summary: String,
     pub used_human: String,
     pub quota_human: String,
     pub snapshot_schedule: String,
     pub snapshot_retention: String,
+}
+
+fn not_hosted_backend_label(configured: BackendKind) -> String {
+    match configured {
+        BackendKind::Local => "not-hosted (local)".to_string(),
+        BackendKind::S3 => "not-hosted (s3)".to_string(),
+    }
+}
+
+fn format_placement_summary(g: &CompiledGroup) -> String {
+    if !g.is_hosted() {
+        return "not hosted".to_string();
+    }
+    if let Some(ref prof) = g.replication_profile {
+        return format!("profile: {prof}");
+    }
+    let mut parts = Vec::new();
+    if !g.active_nodes.is_empty() {
+        parts.push(format!("active: {}", g.active_nodes.join(", ")));
+    }
+    if !g.passive_nodes.is_empty() {
+        parts.push(format!("passive: {}", g.passive_nodes.join(", ")));
+    }
+    if !g.archive_nodes.is_empty() {
+        parts.push(format!("archive: {}", g.archive_nodes.join(", ")));
+    }
+    if parts.is_empty() {
+        "local-only".to_string()
+    } else {
+        parts.join(" | ")
+    }
+}
+
+pub async fn load_available_profiles(state: &AppState) -> Vec<String> {
+    state
+        .config_store()
+        .load(ConfigTarget::Config)
+        .await
+        .ok()
+        .and_then(|s| AuthConfigFile::parse(&s.raw_toml).ok())
+        .map(|doc| doc.replication_profiles.into_keys().collect())
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Clone)]
@@ -275,8 +313,9 @@ pub fn build_groups_policy_view(state: &AppState, proxy: &ProxyMeta) -> Vec<Grou
         .values()
         .map(|g| {
             let backend = match g.backend {
-                crate::auth::EffectiveBackend::Local { .. } => "local".to_string(),
-                crate::auth::EffectiveBackend::S3(_) => "s3".to_string(),
+                EffectiveBackend::Local { .. } => "local".to_string(),
+                EffectiveBackend::S3(_) => "s3".to_string(),
+                EffectiveBackend::NotHosted { configured } => not_hosted_backend_label(configured),
             };
             let sched = g
                 .snapshot_schedule
@@ -286,12 +325,22 @@ pub fn build_groups_policy_view(state: &AppState, proxy: &ProxyMeta) -> Vec<Grou
                 .snapshot_retention
                 .clone()
                 .unwrap_or_else(|| "-".to_string());
+            let used_human = if g.is_hosted() {
+                human_bytes(state.storage.group_logical_bytes(&g.name))
+            } else {
+                "-".to_string()
+            };
             GroupPolicyRowView {
                 detail_url: proxy.prefixed(&format!("/groups/{}", encode_query_value(&g.name))),
                 group: g.name.clone(),
                 backend,
-                replicate: g.replicate,
-                used_human: human_bytes(state.storage.group_logical_bytes(&g.name)),
+                local_role: g.local_role.as_str().to_string(),
+                replication_profile: g.replication_profile.clone().unwrap_or_default(),
+                active_nodes_csv: g.active_nodes.join(","),
+                passive_nodes_csv: g.passive_nodes.join(","),
+                archive_nodes_csv: g.archive_nodes.join(","),
+                placement_summary: format_placement_summary(g),
+                used_human,
                 quota_human: g
                     .quota_bytes
                     .map(human_bytes)
@@ -323,19 +372,36 @@ pub async fn build_group_manage_view(
     let now = unix_now_secs();
 
     let configured = compiled_group.is_some();
-    let backend_label = if is_s3 {
-        "s3".to_string()
-    } else if raw_group.and_then(|g| g.backend).is_some() {
-        "local".to_string()
-    } else {
-        "default(local)".to_string()
+    let is_hosted = compiled_group.map(|g| g.is_hosted()).unwrap_or(true);
+    let backend_label = match compiled_group.map(|g| &g.backend) {
+        Some(EffectiveBackend::NotHosted { configured }) => not_hosted_backend_label(*configured),
+        _ if is_s3 => "s3".to_string(),
+        _ if raw_group.and_then(|g| g.backend).is_some() => "local".to_string(),
+        _ => "default(local)".to_string(),
     };
-    let replicate_setting = match raw_group.and_then(|g| g.replicate) {
-        Some(true) => "true".to_string(),
-        Some(false) => "false".to_string(),
-        None => "inherit".to_string(),
-    };
-    let replicate_effective = compiled_group.map(|g| g.replicate).unwrap_or(false);
+    let local_role = compiled_group
+        .map(|g| g.local_role.as_str())
+        .unwrap_or("active")
+        .to_string();
+    let replication_profile = raw_group
+        .and_then(|g| g.replication_profile.clone())
+        .unwrap_or_default();
+    let active_nodes_csv = raw_group
+        .and_then(|g| g.active.as_ref())
+        .map(|v| v.join(","))
+        .unwrap_or_default();
+    let passive_nodes_csv = raw_group
+        .and_then(|g| g.passive.as_ref())
+        .map(|v| v.join(","))
+        .unwrap_or_default();
+    let archive_nodes_csv = raw_group
+        .and_then(|g| g.archive.as_ref())
+        .map(|v| v.join(","))
+        .unwrap_or_default();
+    let placement_summary = compiled_group
+        .map(format_placement_summary)
+        .unwrap_or_else(|| "local-only".to_string());
+    let available_profiles: Vec<String> = raw_file.replication_profiles.keys().cloned().collect();
     let quota_raw = raw_group
         .and_then(|g| g.quota.clone())
         .unwrap_or_default();
@@ -343,7 +409,11 @@ pub async fn build_group_manage_view(
         .and_then(|g| g.quota_bytes)
         .map(human_bytes)
         .unwrap_or_else(|| "unlimited".to_string());
-    let logical_used_human = human_bytes(state.storage.group_logical_bytes(group));
+    let logical_used_human = if is_hosted {
+        human_bytes(state.storage.group_logical_bytes(group))
+    } else {
+        "-".to_string()
+    };
     let pack_target_size_raw = raw_group
         .and_then(|g| g.pack_target_size.clone())
         .unwrap_or_else(|| human_bytes(pack_target_bytes));
@@ -402,7 +472,7 @@ pub async fn build_group_manage_view(
     tokens.sort_by(|a, b| a.id.cmp(&b.id));
 
     let snaps_mgr = state.storage.snapshots();
-    let snapshots_enabled = snaps_mgr.is_enabled() && !is_s3;
+    let snapshots_enabled = snaps_mgr.is_enabled() && !is_s3 && is_hosted;
     let cached_snap = if snapshots_enabled {
         snaps_mgr.list_group_snapshots(group).await.ok()
     } else {
@@ -451,10 +521,16 @@ pub async fn build_group_manage_view(
 
     GroupManageView {
         configured,
+        is_hosted,
         backend_label,
         pack_target_size_raw,
-        replicate_setting,
-        replicate_effective,
+        local_role,
+        replication_profile,
+        active_nodes_csv,
+        passive_nodes_csv,
+        archive_nodes_csv,
+        placement_summary,
+        available_profiles,
         quota_raw,
         quota_effective_human,
         logical_used_human,
@@ -544,10 +620,14 @@ pub fn build_tools_manage_view(state: &AppState) -> ToolsManageView {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_group_fields(
     g: &mut GroupConfig,
     pack_target_size: Option<Option<String>>,
-    replicate: Option<Option<bool>>,
+    replication_profile: Option<Option<String>>,
+    active: Option<Option<Vec<String>>>,
+    passive: Option<Option<Vec<String>>>,
+    archive: Option<Option<Vec<String>>>,
     quota: Option<Option<String>>,
     snapshot_schedule: Option<Option<String>>,
     snapshot_retention: Option<Option<String>>,
@@ -559,8 +639,33 @@ fn apply_group_fields(
         }
         g.pack_target_size = pts;
     }
-    if let Some(rep) = replicate {
-        g.replicate = rep;
+    let setting_profile = matches!(&replication_profile, Some(Some(_)));
+    let setting_inline = matches!(&active, Some(Some(_)))
+        || matches!(&passive, Some(Some(_)))
+        || matches!(&archive, Some(Some(_)));
+    if setting_profile && setting_inline {
+        return Err(ConfigStoreError::Validation(
+            "replication_profile and inline active/passive/archive are mutually exclusive".into(),
+        ));
+    }
+    if let Some(prof) = replication_profile {
+        g.replication_profile = prof;
+    }
+    if let Some(a) = active {
+        g.active = a;
+    }
+    if let Some(p) = passive {
+        g.passive = p;
+    }
+    if let Some(ar) = archive {
+        g.archive = ar;
+    }
+    if g.replication_profile.is_some()
+        && (g.active.is_some() || g.passive.is_some() || g.archive.is_some())
+    {
+        return Err(ConfigStoreError::Validation(
+            "replication_profile and inline active/passive/archive are mutually exclusive".into(),
+        ));
     }
     if let Some(q) = quota {
         if let Some(ref s) = q {
@@ -601,6 +706,22 @@ fn opt_clearable_field(
             None
         } else {
             Some(trimmed.to_string())
+        }
+    })
+}
+
+fn opt_clearable_csv_field(
+    form: &std::collections::HashMap<String, Vec<String>>,
+    key: &str,
+    clear_words: &[&str],
+) -> Option<Option<Vec<String>>> {
+    form_first(form, key).map(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || clear_words.iter().any(|w| trimmed.eq_ignore_ascii_case(w)) {
+            None
+        } else {
+            let items = parse_csv_list(Some(trimmed));
+            if items.is_empty() { None } else { Some(items) }
         }
     })
 }
@@ -677,14 +798,11 @@ impl UiHandlerRef {
                 );
             }
         };
-        let replicate = if form.contains_key("replicate") {
-            match parse_opt_tri_bool(&form, "replicate") {
-                Ok(v) => Some(v),
-                Err(e) => return error_response(method, StatusCode::BAD_REQUEST, is_json, &e),
-            }
-        } else {
-            None
-        };
+        let replication_profile =
+            opt_clearable_field(&form, "replication_profile", &["none", "inherit", "default"]);
+        let active = opt_clearable_csv_field(&form, "active", &["none", "inherit", "default"]);
+        let passive = opt_clearable_csv_field(&form, "passive", &["none", "inherit", "default"]);
+        let archive = opt_clearable_csv_field(&form, "archive", &["none", "inherit", "default"]);
         let pack_target_size = opt_clearable_field(&form, "pack_target_size", &["inherit", "default"]);
         let quota = opt_clearable_field(&form, "quota", &["none", "unlimited", "off"]);
         let snapshot_schedule = opt_clearable_field(&form, "snapshot_schedule", &["inherit"]);
@@ -718,7 +836,10 @@ impl UiHandlerRef {
                 apply_group_fields(
                     &mut g,
                     pack_target_size.clone(),
-                    replicate,
+                    replication_profile.clone(),
+                    active.clone(),
+                    passive.clone(),
+                    archive.clone(),
                     quota.clone(),
                     snapshot_schedule.clone(),
                     snapshot_retention.clone(),
@@ -778,14 +899,11 @@ impl UiHandlerRef {
             return method_not_allowed("POST");
         }
         let form = parse_form_urlencoded(req.body());
-        let replicate = if form.contains_key("replicate") {
-            match parse_opt_tri_bool(&form, "replicate") {
-                Ok(v) => Some(v),
-                Err(e) => return error_response(method, StatusCode::BAD_REQUEST, is_json, &e),
-            }
-        } else {
-            None
-        };
+        let replication_profile =
+            opt_clearable_field(&form, "replication_profile", &["none", "inherit", "default"]);
+        let active = opt_clearable_csv_field(&form, "active", &["none", "inherit", "default"]);
+        let passive = opt_clearable_csv_field(&form, "passive", &["none", "inherit", "default"]);
+        let archive = opt_clearable_csv_field(&form, "archive", &["none", "inherit", "default"]);
         let pack_target_size = opt_clearable_field(&form, "pack_target_size", &["inherit", "default"]);
         let quota = opt_clearable_field(&form, "quota", &["none", "unlimited", "off"]);
         let snapshot_schedule = opt_clearable_field(&form, "snapshot_schedule", &["inherit"]);
@@ -803,7 +921,10 @@ impl UiHandlerRef {
                 apply_group_fields(
                     g,
                     pack_target_size.clone(),
-                    replicate,
+                    replication_profile.clone(),
+                    active.clone(),
+                    passive.clone(),
+                    archive.clone(),
                     quota.clone(),
                     snapshot_schedule.clone(),
                     snapshot_retention.clone(),
@@ -1714,7 +1835,7 @@ impl UiHandlerRef {
             .snapshot()
             .groups
             .get(group)
-            .map(|g| (g.quota_bytes, g.replicate))
+            .map(|g| (g.quota_bytes, g.has_any_replication() && g.is_writable()))
             .unwrap_or((None, false));
 
         tracing::warn!(

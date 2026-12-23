@@ -14,8 +14,8 @@ use percent_encoding::percent_decode_str;
 use serde::Serialize;
 use tokio::sync::Notify;
 use crate::auth::{
-    CapabilityTokenConfig, CompiledAuth, EffectiveBackend, UserConfig, generate_capability_token,
-    normalize_portal_username,
+    CapabilityTokenConfig, CompiledAuth, EffectiveBackend, GroupLocalRole, UserConfig,
+    generate_capability_token, normalize_portal_username,
 };
 use crate::cli::hash::{DEFAULT_BCRYPT_COST, hash_password_str};
 use crate::config::{human_bytes, parse_bytes, parse_duration, validate_pack_target_size};
@@ -480,6 +480,16 @@ impl PortalHandlerRef {
         if *method != Method::GET && *method != Method::HEAD {
             return method_not_allowed("GET, HEAD");
         }
+        let hosted_groups: Vec<&String> = session
+            .groups
+            .iter()
+            .filter(|g| {
+                auth_snap
+                    .groups
+                    .get(*g)
+                    .is_some_and(|cg| cg.is_hosted())
+            })
+            .collect();
         if is_json {
             return json_response(
                 method,
@@ -489,26 +499,32 @@ impl PortalHandlerRef {
                     "auth_mode": session.auth_mode,
                     "can_change_password": session.can_change_password,
                     "is_proxy_auth": session.is_proxy_auth,
-                    "groups": session.groups,
+                    "groups": hosted_groups,
                 }),
             );
         }
-        if session.groups.len() == 1 {
-            let g = &session.groups[0];
+        if hosted_groups.len() == 1 {
+            let g = hosted_groups[0];
             return redirect_see_other(
                 &proxy.prefixed(&format!("/portal/groups/{}", encode_query_value(g))),
             );
         }
 
-        let mut cards = Vec::with_capacity(session.groups.len());
-        for g in &session.groups {
+        let mut cards = Vec::with_capacity(hosted_groups.len());
+        for g in hosted_groups {
             if let Some(cg) = auth_snap.groups.get(g) {
                 let used = state.storage.group_logical_bytes(g);
                 let quota = cg.quota_bytes;
                 let pct = quota_percent(used, quota);
                 let is_s3 = matches!(cg.backend, EffectiveBackend::S3(_));
                 let repos = self.collect_group_repos(state, g, is_s3).await;
-                let repl_badge = simplified_replication_badge(state, g, is_s3, cg.replicate);
+                let repl_badge = simplified_replication_badge(
+                    state,
+                    g,
+                    is_s3,
+                    cg.local_role,
+                    cg.has_any_replication(),
+                );
                 cards.push(PortalGroupCardView {
                     name: g.clone(),
                     detail_url: proxy.prefixed(&format!("/portal/groups/{}", encode_query_value(g))),
@@ -774,11 +790,18 @@ impl PortalHandlerRef {
         let Some(compiled_group) = auth_snap.groups.get(group) else {
             return error_response(method, StatusCode::NOT_FOUND, is_json, "not found");
         };
+        if !compiled_group.is_hosted() {
+            return error_response(method, StatusCode::NOT_FOUND, is_json, "not found");
+        }
         let is_s3 = matches!(compiled_group.backend, EffectiveBackend::S3(_));
         let pack_target_size = match compiled_group.backend {
             EffectiveBackend::Local { pack_target_size } => pack_target_size,
-            EffectiveBackend::S3(_) => state.storage.storage_cfg().pack_target_size,
+            EffectiveBackend::S3(_) | EffectiveBackend::NotHosted { .. } => {
+                state.storage.storage_cfg().pack_target_size
+            }
         };
+        let local_role = compiled_group.local_role;
+        let has_replication = compiled_group.has_any_replication();
 
         let second = segs.next();
         if second.is_none() || second == Some("") {
@@ -790,7 +813,8 @@ impl PortalHandlerRef {
                     group,
                     is_s3,
                     compiled_group.quota_bytes,
-                    compiled_group.replicate,
+                    local_role,
+                    has_replication,
                     is_json,
                     proxy,
                     session,
@@ -806,7 +830,8 @@ impl PortalHandlerRef {
                     group,
                     is_s3,
                     compiled_group.quota_bytes,
-                    compiled_group.replicate,
+                    local_role,
+                    has_replication,
                     proxy,
                     peer,
                     policy,
@@ -859,7 +884,8 @@ impl PortalHandlerRef {
                         group,
                         &repo,
                         is_s3,
-                        compiled_group.replicate,
+                        local_role,
+                        has_replication,
                         is_json,
                         proxy,
                         session,
@@ -887,7 +913,8 @@ impl PortalHandlerRef {
                             &trash_name,
                             is_s3,
                             pack_target_size,
-                            compiled_group.replicate,
+                            local_role,
+                            has_replication,
                             is_json,
                             proxy,
                             session,
@@ -916,7 +943,8 @@ impl PortalHandlerRef {
                             is_s3,
                             pack_target_size,
                             compiled_group.quota_bytes,
-                            compiled_group.replicate,
+                            local_role,
+                            has_replication,
                             is_json,
                             proxy,
                             session,
@@ -990,13 +1018,15 @@ impl PortalHandlerRef {
         group: &str,
         is_s3: bool,
         quota_bytes: Option<u64>,
-        replicate: bool,
+        local_role: GroupLocalRole,
+        has_replication: bool,
         proxy: &ProxyMeta,
     ) -> PortalGroupBodyData {
         let repos = self.collect_group_repos(state, group, is_s3).await;
         let used_bytes = state.storage.group_logical_bytes(group);
         let pct = quota_percent(used_bytes, quota_bytes);
-        let repl_badge = simplified_replication_badge(state, group, is_s3, replicate);
+        let repl_badge =
+            simplified_replication_badge(state, group, is_s3, local_role, has_replication);
         let g_enc = encode_query_value(group);
 
         PortalGroupBodyData {
@@ -1024,7 +1054,8 @@ impl PortalHandlerRef {
         group: &str,
         is_s3: bool,
         quota_bytes: Option<u64>,
-        replicate: bool,
+        local_role: GroupLocalRole,
+        has_replication: bool,
         is_json: bool,
         proxy: &ProxyMeta,
         session: &PortalSession,
@@ -1033,7 +1064,15 @@ impl PortalHandlerRef {
             return method_not_allowed("GET, HEAD");
         }
         let body = self
-            .build_group_body_data(state, group, is_s3, quota_bytes, replicate, proxy)
+            .build_group_body_data(
+                state,
+                group,
+                is_s3,
+                quota_bytes,
+                local_role,
+                has_replication,
+                proxy,
+            )
             .await;
         let public_url = effective_public_url(state, req_headers, proxy);
         let base_url = public_url.trim_end_matches('/');
@@ -1104,7 +1143,8 @@ impl PortalHandlerRef {
         group: &str,
         is_s3: bool,
         quota_bytes: Option<u64>,
-        replicate: bool,
+        local_role: GroupLocalRole,
+        has_replication: bool,
         proxy: &ProxyMeta,
         peer: PeerInfo,
         policy: ListenerPolicy,
@@ -1133,7 +1173,15 @@ impl PortalHandlerRef {
                 let p = p.clone();
                 async move {
                     let body = me
-                        .build_group_body_data(&st, &g, is_s3, quota_bytes, replicate, &p)
+                        .build_group_body_data(
+                            &st,
+                            &g,
+                            is_s3,
+                            quota_bytes,
+                            local_role,
+                            has_replication,
+                            &p,
+                        )
                         .await;
                     PortalGroupBodyTemplate { body }
                         .render()
@@ -1772,13 +1820,22 @@ impl PortalHandlerRef {
         group: &str,
         repo: &str,
         is_s3: bool,
-        replicate: bool,
+        local_role: GroupLocalRole,
+        has_replication: bool,
         is_json: bool,
         proxy: &ProxyMeta,
         session: &PortalSession,
     ) -> Response<MegaBody> {
         if *method != Method::POST {
             return method_not_allowed("POST");
+        }
+        if matches!(local_role, GroupLocalRole::Passive | GroupLocalRole::Archive) {
+            return error_response(
+                method,
+                StatusCode::FORBIDDEN,
+                is_json,
+                "repository is read-only on this replica node",
+            );
         }
         if let Err(e) = validate_repo_or_group_name(repo) {
             return error_response(method, StatusCode::BAD_REQUEST, is_json, &e);
@@ -1819,7 +1876,7 @@ impl PortalHandlerRef {
             "Portal user triggered repository soft-delete"
         );
 
-        let res = if replicate && let Some(ref repl) = state.peer_replicator {
+        let res = if has_replication && let Some(ref repl) = state.peer_replicator {
             repl.sync_soft_delete_repo(&rk).await.map(|()| None)
         } else {
             state
@@ -1978,13 +2035,22 @@ impl PortalHandlerRef {
         trash_name: &str,
         is_s3: bool,
         pack_target_size: u64,
-        replicate: bool,
+        local_role: GroupLocalRole,
+        has_replication: bool,
         is_json: bool,
         proxy: &ProxyMeta,
         session: &PortalSession,
     ) -> Response<MegaBody> {
         if *method != Method::POST {
             return method_not_allowed("POST");
+        }
+        if matches!(local_role, GroupLocalRole::Passive | GroupLocalRole::Archive) {
+            return error_response(
+                method,
+                StatusCode::FORBIDDEN,
+                is_json,
+                "repository is read-only on this replica node",
+            );
         }
         if is_s3 {
             return error_response(
@@ -2017,7 +2083,7 @@ impl PortalHandlerRef {
             .await
         {
             Ok(rk) => {
-                if replicate
+                if has_replication
                     && let Some(ref repl) = state.peer_replicator
                     && let Ok(guard) = state.storage.local().open_repo(&rk, pack_target_size).await
                 {
@@ -2150,13 +2216,22 @@ impl PortalHandlerRef {
         is_s3: bool,
         pack_target_size: u64,
         quota_bytes: Option<u64>,
-        replicate: bool,
+        local_role: GroupLocalRole,
+        has_replication: bool,
         is_json: bool,
         proxy: &ProxyMeta,
         session: &PortalSession,
     ) -> Response<MegaBody> {
         if *method != Method::POST {
             return method_not_allowed("POST");
+        }
+        if matches!(local_role, GroupLocalRole::Passive | GroupLocalRole::Archive) {
+            return error_response(
+                method,
+                StatusCode::FORBIDDEN,
+                is_json,
+                "repository is read-only on this replica node",
+            );
         }
         if is_s3 {
             return error_response(
@@ -2230,7 +2305,7 @@ impl PortalHandlerRef {
                 &target_repo,
                 eff_pts,
                 quota_bytes,
-                replicate,
+                has_replication,
                 state.peer_replicator.as_deref(),
             )
             .await
@@ -2261,12 +2336,16 @@ fn simplified_replication_badge(
     state: &AppState,
     group: &str,
     is_s3: bool,
-    replicate: bool,
+    local_role: GroupLocalRole,
+    has_replication: bool,
 ) -> &'static str {
     if is_s3 {
         return "S3";
     }
-    if !replicate {
+    if matches!(local_role, GroupLocalRole::Passive | GroupLocalRole::Archive) {
+        return "Read-only replica";
+    }
+    if !has_replication {
         return "Local only";
     }
     let Some(ref repl) = state.peer_replicator else {

@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use bytes::Bytes;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, PutMode, PutOptions, PutPayload, UpdateVersion};
@@ -21,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 use crate::auth::{AuthCompileDefaults, AuthConfigFile, CompiledAuth, ConfigMeta};
 use crate::config::ConfigS3Config;
 use crate::peer::PeerReplicationEngine;
+use crate::peer::config::PeersConfig;
 use crate::peer::wire::{ConfigPushRequest, ConfigPushResponse, MAX_CONFIG_PUSH_TOML_BYTES};
 use crate::reload::{ReloadTrigger, Reloader};
 use crate::storage::fd_cache::sync_dir;
@@ -152,6 +154,8 @@ pub struct ConfigValidator {
     pub config_s3: Option<ConfigS3Config>,
     pub bcachefs_default_schedule: Option<Duration>,
     pub bcachefs_default_retention: Option<String>,
+    pub local_node_name: Option<String>,
+    pub peers_config: Arc<ArcSwap<Option<PeersConfig>>>,
 }
 
 impl ConfigValidator {
@@ -166,6 +170,8 @@ impl ConfigValidator {
             config_s3,
             bcachefs_default_schedule: None,
             bcachefs_default_retention: None,
+            local_node_name: None,
+            peers_config: Arc::new(ArcSwap::from_pointee(None)),
         }
     }
 
@@ -179,12 +185,32 @@ impl ConfigValidator {
         self
     }
 
+    pub fn with_peers_config(
+        mut self,
+        local_node_name: Option<String>,
+        peers_config: Arc<ArcSwap<Option<PeersConfig>>>,
+    ) -> Self {
+        self.local_node_name = local_node_name;
+        self.peers_config = peers_config;
+        self
+    }
+
+    pub fn peers_config_handle(&self) -> Arc<ArcSwap<Option<PeersConfig>>> {
+        Arc::clone(&self.peers_config)
+    }
+
     pub fn validate_and_compile_auth(
         &self,
         toml_text: &str,
     ) -> Result<(AuthConfigFile, CompiledAuth), ConfigStoreError> {
         let doc = AuthConfigFile::parse(toml_text).map_err(ConfigStoreError::Validation)?;
-        let compiled = CompiledAuth::from_file_doc_with_defaults(
+        let peers_snap = self.peers_config.load();
+        let peers_ref: Option<&PeersConfig> = (**peers_snap).as_ref();
+        let local_node_name = self
+            .local_node_name
+            .as_deref()
+            .or_else(|| peers_ref.map(|p| p.node_name.as_str()));
+        let compiled = CompiledAuth::from_file_doc_with_local_node(
             &doc,
             &self.base_path,
             self.default_pack_target_size,
@@ -192,7 +218,10 @@ impl ConfigValidator {
                 config_s3: self.config_s3.as_ref(),
                 bcachefs_default_schedule: self.bcachefs_default_schedule,
                 bcachefs_default_retention: self.bcachefs_default_retention.as_deref(),
+                ..AuthCompileDefaults::default()
             },
+            local_node_name,
+            peers_ref,
         )
         .map_err(ConfigStoreError::Validation)?;
         Ok((doc, compiled))

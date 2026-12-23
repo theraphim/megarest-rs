@@ -8,10 +8,11 @@
         <li class="breadcrumb-item active">{{ group }}</li>
       </ol>
     </nav>
-    <h1 id="main-content" class="h3 mb-0" tabindex="-1">Group: {{ group }} {% if is_s3 %}<span class="badge text-bg-info">S3</span>{% else %}<span class="badge text-bg-secondary">Local</span>{% endif %}</h1>
+    <h1 id="main-content" class="h3 mb-0" tabindex="-1">Group: {{ group }} {% if !manage.is_hosted %}<span class="badge text-bg-warning">Not Hosted</span>{% else if is_s3 %}<span class="badge text-bg-info">S3</span>{% else %}<span class="badge text-bg-secondary">Local</span>{% endif %}</h1>
   </div>
   <a class="btn btn-sm btn-outline-secondary" href="{{ json_url }}">JSON</a>
 </div>
+{% if manage.is_hosted %}
 <div
   id="group-live-body"
   data-sse-url="{{ events_url }}"
@@ -20,6 +21,11 @@
 >
   {% include "group_body.html" %}
 </div>
+{% else %}
+<div class="alert alert-secondary small mb-0">
+  This group is not hosted on this node (<code>{{ manage.backend_label }}</code>). Local storage stats and snapshots are skipped.
+</div>
+{% endif %}
 <hr class="my-4">
 
 <div class="row g-3" id="group-settings">
@@ -37,16 +43,28 @@
         {% else %}
         <div class="small text-body-secondary mb-2 tabular-nums">
           Used: <strong>{{ manage.logical_used_human }}</strong> / Quota: <strong>{{ manage.quota_effective_human }}</strong> |
-          Effective Replicate: <strong>{{ manage.replicate_effective }}</strong>
+          Role:
+          {% if manage.local_role == "active" %}
+          <span class="badge text-bg-success">{{ manage.local_role }}</span>
+          {% else if manage.local_role == "passive" || manage.local_role == "archive" %}
+          <span class="badge text-bg-info">{{ manage.local_role }}</span>
+          {% else %}
+          <span class="badge text-bg-warning">{{ manage.local_role }}</span>
+          {% endif %}
+          | Placement: <span class="badge text-bg-light text-dark border">{{ manage.placement_summary }}</span>
         </div>
+        {% if !manage.available_profiles.is_empty() %}
+        <div class="small text-body-secondary mb-2">
+          Available profiles: {% for prof in manage.available_profiles %}<code>{{ prof }}</code>{% if !loop.last %}, {% endif %}{% endfor %}
+        </div>
+        {% endif %}
         <form method="post" action="{{ layout.p("/groups") }}/{{ group }}/settings" class="row g-2">
           <div class="col-sm-4">
-            <label class="form-label small" for="gs-replicate">Replicate</label>
-            <select id="gs-replicate" name="replicate" class="form-select form-select-sm">
-              <option value="inherit"{% if manage.replicate_setting == "inherit" %} selected{% endif %}>inherit</option>
-              <option value="true"{% if manage.replicate_setting == "true" %} selected{% endif %}>true</option>
-              <option value="false"{% if manage.replicate_setting == "false" %} selected{% endif %}>false</option>
-            </select>
+            <label class="form-label small" for="gs-profile">Replication Profile</label>
+            <input id="gs-profile" name="replication_profile" class="form-control form-control-sm" list="detail-replication-profiles" value="{{ manage.replication_profile }}" placeholder="none / inherit">
+            <datalist id="detail-replication-profiles">
+              {% for prof in manage.available_profiles %}<option value="{{ prof }}">{% endfor %}
+            </datalist>
           </div>
           <div class="col-sm-4">
             <label class="form-label small" for="gs-quota">Quota</label>
@@ -55,6 +73,21 @@
           <div class="col-sm-4">
             <label class="form-label small" for="gs-pts">Pack Target</label>
             <input id="gs-pts" name="pack_target_size" class="form-control form-control-sm" value="{{ manage.pack_target_size_raw }}">
+          </div>
+          <div class="col-sm-4">
+            <label class="form-label small" for="gs-active">Active Nodes (CSV)</label>
+            <input id="gs-active" name="active" class="form-control form-control-sm" value="{{ manage.active_nodes_csv }}" placeholder="none">
+          </div>
+          <div class="col-sm-4">
+            <label class="form-label small" for="gs-passive">Passive Nodes (CSV)</label>
+            <input id="gs-passive" name="passive" class="form-control form-control-sm" value="{{ manage.passive_nodes_csv }}" placeholder="none">
+          </div>
+          <div class="col-sm-4">
+            <label class="form-label small" for="gs-archive">Archive Nodes (CSV)</label>
+            <input id="gs-archive" name="archive" class="form-control form-control-sm" value="{{ manage.archive_nodes_csv }}" placeholder="none">
+          </div>
+          <div class="col-12">
+            <div class="form-text mt-0">Leave blank to clear. Specify either a replication profile or inline active/passive/archive nodes (not both).</div>
           </div>
           <div class="col-sm-6">
             <label class="form-label small" for="gs-sched">Snapshot Schedule</label>

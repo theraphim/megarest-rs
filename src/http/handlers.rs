@@ -20,7 +20,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
-use crate::auth::{AuthError, AuthStore, EffectiveBackend, RequiredPerm, TokenAuthError};
+use crate::auth::{
+    AuthError, AuthStore, EffectiveBackend, GroupLocalRole, RequiredPerm, TokenAuthError,
+};
 use crate::config::{PortalConfig, RedactedConfigSummary, UiConfig};
 use crate::config_store::ConfigStore;
 use crate::peer::{PeerReplicationEngine, SyncOpError};
@@ -994,6 +996,19 @@ async fn handle_token_request(
     .await
 }
 
+fn is_allowed_on_readonly_group(target: BackupTarget, method: &Method) -> bool {
+    match target {
+        BackupTarget::KindList(_) => *method == Method::GET,
+        BackupTarget::ConfigSingleton => matches!(*method, Method::HEAD | Method::GET),
+        BackupTarget::BlobObject(id) => {
+            matches!(*method, Method::HEAD | Method::GET)
+                || (id.kind == ObjectKind::Locks
+                    && matches!(*method, Method::POST | Method::DELETE))
+        }
+        BackupTarget::RepoRoot => false,
+    }
+}
+
 async fn execute_authenticated_repo_request(
     state: &Arc<AppState>,
     group: String,
@@ -1008,6 +1023,30 @@ async fn execute_authenticated_repo_request(
         return HandlerOutcome::simple(op, status_text(StatusCode::NOT_FOUND, "group not found"));
     };
 
+    if group_cfg.local_role == GroupLocalRole::NotHosted
+        || matches!(group_cfg.backend, EffectiveBackend::NotHosted { .. })
+    {
+        return HandlerOutcome::simple(op, status_text(StatusCode::NOT_FOUND, "group not found"));
+    }
+
+    if matches!(
+        group_cfg.local_role,
+        GroupLocalRole::Passive | GroupLocalRole::Archive
+    ) && !is_allowed_on_readonly_group(target, method)
+    {
+        let msg = "group is read-only on this node";
+        return HandlerOutcome {
+            resp: status_text(StatusCode::FORBIDDEN, msg),
+            op,
+            post_auth_group: group,
+            post_auth_repo: repo,
+            bytes_in: 0,
+            bytes_out: msg.len() as u64,
+            error_detail: Some(msg.to_string()),
+            timings: RequestPhaseTimings::default(),
+        };
+    }
+
     let repo_key = ObjectRepo {
         group: group.clone(),
         repo: repo.clone(),
@@ -1015,12 +1054,20 @@ async fn execute_authenticated_repo_request(
 
     let mut timings = RequestPhaseTimings::default();
     let (resp, bytes_in, bytes_out, err_detail) = match &group_cfg.backend {
+        EffectiveBackend::NotHosted { .. } => {
+            return HandlerOutcome::simple(
+                op,
+                status_text(StatusCode::NOT_FOUND, "group not found"),
+            );
+        }
         EffectiveBackend::Local { pack_target_size } => {
             dispatch_local(
                 state,
                 &repo_key,
                 *pack_target_size,
-                group_cfg.replicate,
+                group_cfg.local_role,
+                group_cfg.has_active_replication(),
+                group_cfg.has_any_replication(),
                 group_cfg.quota_bytes,
                 method,
                 target,
@@ -1077,7 +1124,9 @@ async fn dispatch_local(
     state: &Arc<AppState>,
     repo_key: &ObjectRepo,
     pack_target_size: u64,
-    replicate: bool,
+    local_role: GroupLocalRole,
+    has_active_replication: bool,
+    has_any_replication: bool,
     quota_bytes: Option<u64>,
     method: &Method,
     target: BackupTarget,
@@ -1085,7 +1134,20 @@ async fn dispatch_local(
     timings: &mut RequestPhaseTimings,
 ) -> (Response<MegaBody>, u64, u64, Option<String>) {
     let local = state.storage.local();
-    let repl = if replicate {
+    // Phase 14 transition: Active+active keeps sync/lock RPCs on `write_repl`, Active with any
+    // peer (including passive/archive targets) still emits `notify_local_write`, and all hosted
+    // roles with any peer keep read-time `heal_blob_from_peer`. Passive/Archive skip lock RPCs.
+    let write_repl = if local_role == GroupLocalRole::Active && has_active_replication {
+        state.peer_replicator.as_deref()
+    } else {
+        None
+    };
+    let notify_repl = if local_role == GroupLocalRole::Active && has_any_replication {
+        state.peer_replicator.as_deref()
+    } else {
+        None
+    };
+    let heal_repl = if has_any_replication {
         state.peer_replicator.as_deref()
     } else {
         None
@@ -1094,7 +1156,7 @@ async fn dispatch_local(
     match target {
         BackupTarget::RepoRoot => match *method {
             Method::POST => {
-                let res = if let Some(r) = repl {
+                let res = if let Some(r) = write_repl {
                     r.sync_create_repo(repo_key, pack_target_size).await
                 } else {
                     local
@@ -1117,7 +1179,7 @@ async fn dispatch_local(
                 }
             }
             Method::DELETE => {
-                let res = if let Some(r) = repl {
+                let res = if let Some(r) = write_repl {
                     r.sync_soft_delete_repo(repo_key).await
                 } else {
                     local
@@ -1161,7 +1223,7 @@ async fn dispatch_local(
             };
             drop(guard);
             let entries = if kind == ObjectKind::Locks
-                && let Some(r) = repl
+                && let Some(r) = write_repl
             {
                 r.union_lock_list(repo_key, entries).await
             } else {
@@ -1196,7 +1258,7 @@ async fn dispatch_local(
                     Err(e @ StorageError::NotFound(_))
                         if obj_id.kind == ObjectKind::Locks =>
                     {
-                        if let Some(r) = repl
+                        if let Some(r) = write_repl
                             && let Some(digest) = obj_id.id
                             && let Some(bytes) = r.fallback_lock_get(repo_key, digest).await
                         {
@@ -1223,7 +1285,7 @@ async fn dispatch_local(
                         Err(e @ StorageError::NotFound(_))
                             if obj_id.kind == ObjectKind::Locks =>
                         {
-                            if let Some(r) = repl
+                            if let Some(r) = write_repl
                                 && let Some(digest) = obj_id.id
                                 && let Some(bytes) = r.fallback_lock_get(repo_key, digest).await
                             {
@@ -1265,7 +1327,7 @@ async fn dispatch_local(
                     serve_local_blob_get(
                         repo_key,
                         pack_target_size,
-                        repl,
+                        heal_repl,
                         guard,
                         obj_id,
                         size,
@@ -1296,7 +1358,7 @@ async fn dispatch_local(
                     }
                     let bytes_counter = Arc::new(AtomicU64::new(0));
 
-                    if let Some(r) = repl
+                    if let Some(r) = write_repl
                         && matches!(obj_id.kind, ObjectKind::Config | ObjectKind::Locks)
                     {
                         drop(guard);
@@ -1398,7 +1460,7 @@ async fn dispatch_local(
                         Ok(()) => {
                             state.storage.note_local_bytes_written(bytes_in);
                             if obj_id.kind != ObjectKind::Locks
-                                && let Some(r) = repl
+                                && let Some(r) = notify_repl
                             {
                                 let max_local = guard.max_local_seq().unwrap_or(0);
                                 r.notify_local_write(repo_key.clone(), max_local);
@@ -1421,7 +1483,7 @@ async fn dispatch_local(
                     }
                 }
                 Method::DELETE => {
-                    if let Some(r) = repl {
+                    if let Some(r) = write_repl {
                         if obj_id.kind == ObjectKind::Locks {
                             let t_store = Instant::now();
                             let local_res = guard.delete_blob(&obj_id).await;

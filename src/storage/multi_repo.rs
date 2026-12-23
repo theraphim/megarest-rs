@@ -1183,7 +1183,11 @@ impl StorageManager {
         let old_s3 = self.s3_groups.load_full();
 
         for (group_name, group_cfg) in &auth.groups {
+            if !group_cfg.is_hosted() {
+                continue;
+            }
             match &group_cfg.backend {
+                EffectiveBackend::NotHosted { .. } => continue,
                 EffectiveBackend::Local { .. } => {
                     local_groups.push(group_name.clone());
                 }
@@ -1331,7 +1335,9 @@ impl StorageManager {
                     .snapshot()
                     .groups
                     .iter()
-                    .filter(|(_, g)| matches!(g.backend, EffectiveBackend::Local { .. }))
+                    .filter(|(_, g)| {
+                        matches!(g.backend, EffectiveBackend::Local { .. }) && g.is_hosted()
+                    })
                     .map(|(k, _)| k.clone())
                     .collect()
             };

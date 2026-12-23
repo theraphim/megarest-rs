@@ -12,8 +12,9 @@ use clap::{Args, Subcommand, ValueEnum};
 use crate::auth::{
     AuthConfigFile, BackendKind, CapabilityTokenConfig, CompiledAuth, DEFAULT_PORTAL_INVITE_TTL,
     GroupConfig, MAX_PORTAL_INVITE_TTL, PortalInviteConfig, PortalProviderConfig, PortalProviderKind,
-    PortalUserConfig, UserConfig, generate_capability_token, generate_portal_invite_secret,
-    normalize_portal_identity, normalize_portal_username, validate_portal_provider_id,
+    PortalUserConfig, ReplicationProfileConfig, UserConfig, generate_capability_token,
+    generate_portal_invite_secret, normalize_portal_identity, normalize_portal_username,
+    validate_portal_provider_id,
 };
 use crate::config::{
     Config, DEFAULT_PACK_TARGET_SIZE, parse_bytes, parse_duration, parse_snapshot_retention_spec,
@@ -51,6 +52,8 @@ pub struct ConfigArgs {
 pub enum ConfigSubcommand {
     /// Manage global users
     User(UserCmd),
+    /// Manage named replication profiles (`[replication_profiles.*]`)
+    Profile(ProfileCmd),
     /// Manage groups, settings, group users, and capability tokens
     Group(GroupCmd),
     /// Manage human User Portal accounts (`[[portal_users]]`)
@@ -59,6 +62,40 @@ pub enum ConfigSubcommand {
     PortalProvider(PortalProviderCmd),
     /// Manage single-use friend invite links (`[[portal_invites]]`)
     PortalInvite(PortalInviteCmd),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ProfileCmd {
+    #[command(subcommand)]
+    pub command: ProfileSubcommand,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum ProfileSubcommand {
+    /// List configured replication profiles
+    List,
+    /// Add a replication profile
+    Add {
+        name: String,
+        #[arg(long, help = "Comma-separated active node names")]
+        active: Option<String>,
+        #[arg(long, help = "Comma-separated passive node names")]
+        passive: Option<String>,
+        #[arg(long, help = "Comma-separated archive node names")]
+        archive: Option<String>,
+    },
+    /// Update a replication profile
+    Set {
+        name: String,
+        #[arg(long, help = "Comma-separated active node names (or 'none' to clear)")]
+        active: Option<String>,
+        #[arg(long, help = "Comma-separated passive node names (or 'none' to clear)")]
+        passive: Option<String>,
+        #[arg(long, help = "Comma-separated archive node names (or 'none' to clear)")]
+        archive: Option<String>,
+    },
+    /// Remove a replication profile
+    Remove { name: String },
 }
 
 #[derive(Debug, Clone, Args)]
@@ -131,8 +168,14 @@ pub enum GroupSubcommand {
         backend: Option<BackendArg>,
         #[arg(long, help = "Per-group pack target size (e.g. 1GiB, 16GiB)")]
         pack_target_size: Option<String>,
-        #[arg(long, help = "Enable or disable peer replication (true or false)")]
-        replicate: Option<bool>,
+        #[arg(long, help = "Replication profile name (or 'none' to clear)")]
+        profile: Option<String>,
+        #[arg(long, help = "Comma-separated active node names (or 'none' to clear)")]
+        active: Option<String>,
+        #[arg(long, help = "Comma-separated passive node names (or 'none' to clear)")]
+        passive: Option<String>,
+        #[arg(long, help = "Comma-separated archive node names (or 'none' to clear)")]
+        archive: Option<String>,
         #[arg(long, help = "Per-group logical quota (e.g. 2TiB or 'none')")]
         quota: Option<String>,
         #[arg(long, help = "Managed bcachefs snapshot interval (e.g. 6h or 'off')")]
@@ -147,8 +190,14 @@ pub enum GroupSubcommand {
         backend: Option<BackendArg>,
         #[arg(long, help = "Per-group pack target size (e.g. 1GiB, 16GiB)")]
         pack_target_size: Option<String>,
-        #[arg(long, help = "Enable or disable peer replication (true or false)")]
-        replicate: Option<bool>,
+        #[arg(long, help = "Replication profile name (or 'none' to clear)")]
+        profile: Option<String>,
+        #[arg(long, help = "Comma-separated active node names (or 'none' to clear)")]
+        active: Option<String>,
+        #[arg(long, help = "Comma-separated passive node names (or 'none' to clear)")]
+        passive: Option<String>,
+        #[arg(long, help = "Comma-separated archive node names (or 'none' to clear)")]
+        archive: Option<String>,
         #[arg(long, help = "Per-group logical quota (e.g. 2TiB or 'none')")]
         quota: Option<String>,
         #[arg(long, help = "Managed bcachefs snapshot interval (e.g. 6h or 'off')")]
@@ -716,7 +765,7 @@ fn prepare_command_inputs(
                 token_hash: None,
             }),
         },
-        ConfigSubcommand::PortalProvider(_) => Ok(PreparedInputs {
+        ConfigSubcommand::Profile(_) | ConfigSubcommand::PortalProvider(_) => Ok(PreparedInputs {
             password_hash: None,
             secret: None,
             token_hash: None,
@@ -724,10 +773,173 @@ fn prepare_command_inputs(
     }
 }
 
+fn parse_csv_nodes(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("inherit")
+    {
+        return Vec::new();
+    }
+    trimmed
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn parse_opt_csv_nodes(raw: &str) -> Option<Vec<String>> {
+    let items = parse_csv_nodes(raw);
+    if items.is_empty() { None } else { Some(items) }
+}
+
+fn group_placement_summary(grp: &GroupConfig) -> String {
+    if let Some(ref p) = grp.replication_profile {
+        return format!("profile:{p}");
+    }
+    let mut parts = Vec::new();
+    if let Some(ref a) = grp.active {
+        parts.push(format!("active:{}", a.join(",")));
+    }
+    if let Some(ref p) = grp.passive {
+        parts.push(format!("passive:{}", p.join(",")));
+    }
+    if let Some(ref ar) = grp.archive {
+        parts.push(format!("archive:{}", ar.join(",")));
+    }
+    if parts.is_empty() {
+        "-".to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn run_profile_ops(
+    cfg: &mut AuthConfigFile,
+    cmd: &ProfileSubcommand,
+    json_mode: bool,
+    ansi_color: bool,
+    out: &mut dyn Write,
+) -> anyhow::Result<bool> {
+    match cmd {
+        ProfileSubcommand::List => {
+            if json_mode {
+                let items: Vec<serde_json::Value> = cfg
+                    .replication_profiles
+                    .iter()
+                    .map(|(name, prof)| {
+                        serde_json::json!({
+                            "name": name,
+                            "active": prof.active,
+                            "passive": prof.passive,
+                            "archive": prof.archive,
+                        })
+                    })
+                    .collect();
+                serde_json::to_writer_pretty(&mut *out, &items)?;
+                writeln!(out)?;
+            } else {
+                let rows: Vec<Vec<String>> = cfg
+                    .replication_profiles
+                    .iter()
+                    .map(|(name, prof)| {
+                        let fmt_list = |v: &[String]| {
+                            if v.is_empty() {
+                                "-".to_string()
+                            } else {
+                                v.join(",")
+                            }
+                        };
+                        vec![
+                            name.clone(),
+                            fmt_list(&prof.active),
+                            fmt_list(&prof.passive),
+                            fmt_list(&prof.archive),
+                        ]
+                    })
+                    .collect();
+                write_table(&["Name", "Active", "Passive", "Archive"], &rows, ansi_color, out)?;
+            }
+            Ok(false)
+        }
+        ProfileSubcommand::Add {
+            name,
+            active,
+            passive,
+            archive,
+        } => {
+            if cfg.replication_profiles.contains_key(name) {
+                bail!("replication profile {name:?} already exists");
+            }
+            let prof = ReplicationProfileConfig {
+                active: active.as_deref().map(parse_csv_nodes).unwrap_or_default(),
+                passive: passive.as_deref().map(parse_csv_nodes).unwrap_or_default(),
+                archive: archive.as_deref().map(parse_csv_nodes).unwrap_or_default(),
+            };
+            cfg.replication_profiles.insert(name.clone(), prof);
+            writeln!(out, "Created replication profile {name:?}")?;
+            Ok(true)
+        }
+        ProfileSubcommand::Set {
+            name,
+            active,
+            passive,
+            archive,
+        } => {
+            let Some(prof) = cfg.replication_profiles.get_mut(name) else {
+                bail!("replication profile {name:?} not found");
+            };
+            if active.is_none() && passive.is_none() && archive.is_none() {
+                bail!("specify at least one setting to update");
+            }
+            if let Some(a) = active {
+                prof.active = parse_csv_nodes(a);
+            }
+            if let Some(p) = passive {
+                prof.passive = parse_csv_nodes(p);
+            }
+            if let Some(ar) = archive {
+                prof.archive = parse_csv_nodes(ar);
+            }
+            writeln!(out, "Updated replication profile {name:?}")?;
+            Ok(true)
+        }
+        ProfileSubcommand::Remove { name } => {
+            if cfg
+                .default
+                .as_ref()
+                .and_then(|d| d.replication_profile.as_deref())
+                == Some(name.as_str())
+            {
+                bail!("cannot remove replication profile {name:?}: still referenced by [default]");
+            }
+            if let Some((gname, _)) = cfg
+                .groups
+                .iter()
+                .find(|(_, g)| g.replication_profile.as_deref() == Some(name.as_str()))
+            {
+                bail!(
+                    "cannot remove replication profile {name:?}: still referenced by [groups.{gname}]"
+                );
+            }
+            if cfg.replication_profiles.remove(name).is_none() {
+                bail!("replication profile {name:?} not found");
+            }
+            writeln!(out, "Removed replication profile {name:?}")?;
+            Ok(true)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn validate_and_apply_group_fields(
     grp: &mut GroupConfig,
     pack_target_size: Option<String>,
-    replicate: Option<bool>,
+    profile: Option<String>,
+    active: Option<String>,
+    passive: Option<String>,
+    archive: Option<String>,
     quota: Option<String>,
     snapshot_schedule: Option<String>,
     snapshot_retention: Option<String>,
@@ -737,8 +949,40 @@ fn validate_and_apply_group_fields(
         validate_pack_target_size(bytes).map_err(anyhow::Error::msg)?;
         grp.pack_target_size = Some(sz);
     }
-    if let Some(rep) = replicate {
-        grp.replicate = Some(rep);
+    let parsed_profile = profile.map(|raw| {
+        let t = raw.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("inherit") {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    });
+    let parsed_active = active.map(|raw| parse_opt_csv_nodes(&raw));
+    let parsed_passive = passive.map(|raw| parse_opt_csv_nodes(&raw));
+    let parsed_archive = archive.map(|raw| parse_opt_csv_nodes(&raw));
+    let setting_profile = matches!(&parsed_profile, Some(Some(_)));
+    let setting_inline = matches!(&parsed_active, Some(Some(_)))
+        || matches!(&parsed_passive, Some(Some(_)))
+        || matches!(&parsed_archive, Some(Some(_)));
+    if setting_profile && setting_inline {
+        bail!("replication_profile and inline active/passive/archive are mutually exclusive");
+    }
+    if let Some(p) = parsed_profile {
+        grp.replication_profile = p;
+    }
+    if let Some(a) = parsed_active {
+        grp.active = a;
+    }
+    if let Some(p) = parsed_passive {
+        grp.passive = p;
+    }
+    if let Some(ar) = parsed_archive {
+        grp.archive = ar;
+    }
+    if grp.replication_profile.is_some()
+        && (grp.active.is_some() || grp.passive.is_some() || grp.archive.is_some())
+    {
+        bail!("replication_profile and inline active/passive/archive are mutually exclusive");
     }
     if let Some(q) = quota {
         let qt = q.trim();
@@ -775,6 +1019,8 @@ fn command_creates_if_missing(cmd: &ConfigSubcommand) -> bool {
         cmd,
         ConfigSubcommand::User(UserCmd {
             command: UserSubcommand::Add { .. }
+        }) | ConfigSubcommand::Profile(ProfileCmd {
+            command: ProfileSubcommand::Add { .. }
         }) | ConfigSubcommand::Group(GroupCmd {
             command: GroupSubcommand::Create { .. }
         }) | ConfigSubcommand::PortalProvider(PortalProviderCmd {
@@ -788,6 +1034,8 @@ fn command_mutates(cmd: &ConfigSubcommand) -> bool {
         cmd,
         ConfigSubcommand::User(UserCmd {
             command: UserSubcommand::List
+        }) | ConfigSubcommand::Profile(ProfileCmd {
+            command: ProfileSubcommand::List
         }) | ConfigSubcommand::Group(GroupCmd {
             command: GroupSubcommand::List
                 | GroupSubcommand::User(GroupUserCmd {
@@ -833,9 +1081,18 @@ fn apply_config_command(
             &mut hash_fn,
             out,
         )?,
+        ConfigSubcommand::Profile(p) => {
+            run_profile_ops(cfg, &p.command, json_mode, ansi_color, out)?
+        }
         ConfigSubcommand::Group(g) => match &g.command {
             GroupSubcommand::List => {
                 if json_mode {
+                    let compiled = CompiledAuth::from_file_doc(
+                        cfg,
+                        Path::new("/nonexistent-cli-check"),
+                        DEFAULT_PACK_TARGET_SIZE,
+                    )
+                    .ok();
                     let items: Vec<serde_json::Value> = cfg
                         .groups
                         .iter()
@@ -843,7 +1100,14 @@ fn apply_config_command(
                             serde_json::json!({
                                 "name": name,
                                 "backend": backend_label(cfg, grp),
-                                "replicate": grp.replicate,
+                                "local_role": compiled
+                                    .as_ref()
+                                    .and_then(|c| c.groups.get(name))
+                                    .map(|g| g.local_role.as_str()),
+                                "replication_profile": grp.replication_profile,
+                                "active": grp.active,
+                                "passive": grp.passive,
+                                "archive": grp.archive,
                                 "quota": grp.quota,
                                 "snapshot_schedule": grp.snapshot_schedule,
                                 "snapshot_retention": grp.snapshot_retention,
@@ -862,6 +1126,7 @@ fn apply_config_command(
                             vec![
                                 name.clone(),
                                 backend_label(cfg, grp),
+                                group_placement_summary(grp),
                                 grp.quota.clone().unwrap_or_else(|| "-".to_string()),
                                 grp.snapshot_schedule
                                     .clone()
@@ -872,7 +1137,7 @@ fn apply_config_command(
                         })
                         .collect();
                     write_table(
-                        &["Name", "Backend", "Quota", "Snapshots", "Users", "Tokens"],
+                        &["Name", "Backend", "Placement", "Quota", "Snapshots", "Users", "Tokens"],
                         &rows,
                         ansi_color,
                         out,
@@ -884,7 +1149,10 @@ fn apply_config_command(
                 name,
                 backend,
                 pack_target_size,
-                replicate,
+                profile,
+                active,
+                passive,
+                archive,
                 quota,
                 snapshot_schedule,
                 snapshot_retention,
@@ -900,7 +1168,10 @@ fn apply_config_command(
                 validate_and_apply_group_fields(
                     &mut grp,
                     pack_target_size.clone(),
-                    *replicate,
+                    profile.clone(),
+                    active.clone(),
+                    passive.clone(),
+                    archive.clone(),
                     quota.clone(),
                     snapshot_schedule.clone(),
                     snapshot_retention.clone(),
@@ -913,7 +1184,10 @@ fn apply_config_command(
                 name,
                 backend,
                 pack_target_size,
-                replicate,
+                profile,
+                active,
+                passive,
+                archive,
                 quota,
                 snapshot_schedule,
                 snapshot_retention,
@@ -923,7 +1197,10 @@ fn apply_config_command(
                 };
                 if backend.is_none()
                     && pack_target_size.is_none()
-                    && replicate.is_none()
+                    && profile.is_none()
+                    && active.is_none()
+                    && passive.is_none()
+                    && archive.is_none()
                     && quota.is_none()
                     && snapshot_schedule.is_none()
                     && snapshot_retention.is_none()
@@ -936,7 +1213,10 @@ fn apply_config_command(
                 validate_and_apply_group_fields(
                     grp,
                     pack_target_size.clone(),
-                    *replicate,
+                    profile.clone(),
+                    active.clone(),
+                    passive.clone(),
+                    archive.clone(),
                     quota.clone(),
                     snapshot_schedule.clone(),
                     snapshot_retention.clone(),

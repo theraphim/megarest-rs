@@ -741,7 +741,11 @@ impl PeerReplicationEngine {
             .snapshot()
             .groups
             .values()
-            .filter(|g| g.replicate && matches!(g.backend, EffectiveBackend::Local { .. }))
+            .filter(|g| {
+                g.is_hosted()
+                    && g.has_any_replication()
+                    && matches!(g.backend, EffectiveBackend::Local { .. })
+            })
             .map(|g| g.name.clone())
             .collect()
     }
@@ -761,7 +765,13 @@ impl PeerReplicationEngine {
         let Some(gcfg) = snap.groups.get(group) else {
             return Err(("not_replicated", format!("group {group:?} not found")));
         };
-        if !gcfg.replicate {
+        if !gcfg.is_hosted() {
+            return Err((
+                "not_replicated",
+                format!("group {group:?} is not hosted on this node"),
+            ));
+        }
+        if !gcfg.has_any_replication() {
             return Err((
                 "not_replicated",
                 format!("group {group:?} does not have replication enabled"),
@@ -772,6 +782,10 @@ impl PeerReplicationEngine {
             EffectiveBackend::S3(_) => Err((
                 "not_replicated",
                 format!("group {group:?} uses S3 backend, not local replication"),
+            )),
+            EffectiveBackend::NotHosted { .. } => Err((
+                "not_replicated",
+                format!("group {group:?} is not hosted on this node"),
             )),
         }
     }
@@ -4548,13 +4562,16 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::watch;
 
-    use crate::auth::{AuthConfigFile, CompiledAuth, RequiredPerm};
+    use arc_swap::ArcSwap;
+    use crate::auth::{AuthCompileDefaults, AuthConfigFile, CompiledAuth, RequiredPerm};
     use crate::config::{StorageConfig, UiConfig};
     use crate::config_store::{ConfigStoreError, ConfigTarget, ConfigValidator};
     use crate::http::handlers::AppState;
     use crate::http::spawn_plain_tcp_listener_with_policy;
     use crate::http::telemetry::{HttpTelemetry, ListenerKind, ListenerPolicy};
-    use crate::peer::{PeerKeyAlg, generate_self_signed_peer_cert, write_peer_cert_files};
+    use crate::peer::{
+        PeerKeyAlg, PeersConfig, generate_self_signed_peer_cert, write_peer_cert_files,
+    };
     use crate::reload::Reloader;
     use crate::storage::pack_format::NEEDLE_HEADER_LEN_V2;
     use crate::ui::users::{UiUserFileEntry, UiUsersStore, UiUsersTable};
@@ -4660,7 +4677,26 @@ mod tests {
                 Arc::new(PeerStateStore::init_on_base_path(&data_dir).unwrap())
             };
 
-            let validator = ConfigValidator::new(data_dir.clone(), 1024 * 1024, None);
+            let (local_node_name, peer_node_name) = match name {
+                "a" | "a_iso" | "a2" | "node-a" => ("node-a", "node-b"),
+                "b" | "b-iso" | "b-reconn" | "b2" | "b-empty" | "b-stale" | "node-b" => {
+                    ("node-b", "node-a")
+                }
+                other => panic!("unexpected test ClusterNode name {other:?}"),
+            };
+            let endpoint_line = endpoint
+                .as_deref()
+                .map(|ep| format!("endpoint = {ep:?}\n"))
+                .unwrap_or_default();
+            let peers_toml = format!(
+                "node_name = \"{local_node_name}\"\n\n[[peers]]\nname = \"{peer_node_name}\"\ncert_sha256 = \"{}\"\n{endpoint_line}sync_config = \"bidirectional\"\n",
+                hex::encode(peer_sha),
+            );
+            let peers_cfg = PeersConfig::from_toml_str(&peers_toml).unwrap();
+            let peers_handle = Arc::new(ArcSwap::from_pointee(Some(peers_cfg.clone())));
+
+            let validator = ConfigValidator::new(data_dir.clone(), 1024 * 1024, None)
+                .with_peers_config(Some(local_node_name.to_string()), peers_handle);
             let config_store = ConfigStore::local_with_peer(
                 cfg_path.clone(),
                 ui_users_path.clone(),
@@ -4681,7 +4717,15 @@ mod tests {
                 .unwrap();
 
             let doc = AuthConfigFile::parse(&cfg_snap.raw_toml).unwrap();
-            let compiled = CompiledAuth::from_file_doc(&doc, &data_dir, 1024 * 1024).unwrap();
+            let compiled = CompiledAuth::from_file_doc_with_local_node(
+                &doc,
+                &data_dir,
+                1024 * 1024,
+                AuthCompileDefaults::default(),
+                Some(local_node_name),
+                Some(&peers_cfg),
+            )
+            .unwrap();
             let auth = Arc::new(AuthStore::new(compiled, Duration::from_secs(60)));
             let ui_table = match &ui_snap_opt {
                 Some(s) => UiUsersTable::parse(&s.raw_toml).unwrap(),
@@ -4730,7 +4774,7 @@ mod tests {
                     .snapshot()
                     .groups
                     .values()
-                    .filter(|g| g.replicate)
+                    .filter(|g| g.is_hosted() && g.has_any_replication())
                     .map(|g| g.name.clone())
                     .collect()
             });
@@ -4922,9 +4966,14 @@ mod tests {
             .unwrap_or_default();
         let toml = format!(
             r#"
+[replication_profiles.pair]
+active = ["node-a", "node-b"]
+
+[default]
+replication_profile = "pair"
+
 [groups.friends]
 backend = "local"
-replicate = true
 {quota_line}
 [[groups.friends.users]]
 name = "alice"
@@ -4934,7 +4983,7 @@ can_delete_repo = true
 
 [groups.localonly]
 backend = "local"
-replicate = false
+active = ["node-a"]
 
 [[groups.localonly.users]]
 name = "alice"

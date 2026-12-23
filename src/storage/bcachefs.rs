@@ -1897,7 +1897,8 @@ impl SnapshotManager {
         }
         let auth_snap = auth.snapshot();
         for (group_name, group_cfg) in &auth_snap.groups {
-            if !matches!(group_cfg.backend, EffectiveBackend::Local { .. }) {
+            if !matches!(group_cfg.backend, EffectiveBackend::Local { .. }) || !group_cfg.is_hosted()
+            {
                 continue;
             }
             let Some(schedule) = group_cfg.snapshot_schedule else {
@@ -2320,6 +2321,7 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use std::time::Duration;
 
+    use arc_swap::ArcSwap;
     use sha2::{Digest, Sha256};
     use tempfile::TempDir;
     use tokio_util::sync::CancellationToken;
@@ -2328,7 +2330,7 @@ pub(crate) mod tests {
     use crate::config::{DEFAULT_PACK_TARGET_SIZE, PeerConfig, StorageConfig};
     use crate::config_store::{ConfigStore, ConfigTarget, ConfigValidator};
     use crate::peer::{
-        PeerKeyAlg, PeerRpcHandler, PeerTransport, generate_self_signed_peer_cert,
+        PeerKeyAlg, PeerRpcHandler, PeerTransport, PeersConfig, generate_self_signed_peer_cert,
         write_peer_cert_files,
     };
     use crate::reload::Reloader;
@@ -3277,6 +3279,7 @@ snapshot_retention = "2h:2"
         endpoint: Option<String>,
         bind_udp: Option<std::net::UdpSocket>,
         config_toml: &str,
+        peers_toml: &str,
         mock_bch: Option<Arc<dyn BcachefsBackend>>,
     ) -> MiniPeerNode {
         let root = TempDir::new().unwrap();
@@ -3286,8 +3289,13 @@ snapshot_retention = "2h:2"
         let ui_path = root.path().join("ui-users.toml");
         fs::write(&cfg_path, config_toml).unwrap();
 
+        let peers_cfg = PeersConfig::from_toml_str(peers_toml).unwrap();
         let peer_state = Arc::new(PeerStateStore::init_on_base_path(&data_dir).unwrap());
-        let validator = ConfigValidator::new(data_dir.clone(), 1024 * 1024, None);
+        let validator = ConfigValidator::new(data_dir.clone(), 1024 * 1024, None)
+            .with_peers_config(
+                Some(peers_cfg.node_name.clone()),
+                Arc::new(ArcSwap::from_pointee(Some(peers_cfg))),
+            );
         let config_store = Arc::new(ConfigStore::local_with_peer(
             cfg_path,
             ui_path,
@@ -3302,8 +3310,9 @@ snapshot_retention = "2h:2"
             .sync_startup_peer_meta(ConfigTarget::UiUsers, None)
             .unwrap();
 
-        let doc = AuthConfigFile::parse(&cfg_snap.raw_toml).unwrap();
-        let compiled = CompiledAuth::from_file_doc(&doc, &data_dir, 1024 * 1024).unwrap();
+        let compiled = config_store
+            .compile_auth_from_str(&cfg_snap.raw_toml)
+            .unwrap();
         let auth = Arc::new(AuthStore::new(compiled, Duration::from_secs(60)));
 
         let storage_cfg = StorageConfig {
@@ -3372,7 +3381,7 @@ snapshot_retention = "2h:2"
                 .snapshot()
                 .groups
                 .values()
-                .filter(|g| g.replicate)
+                .filter(|g| g.is_hosted() && g.has_any_replication())
                 .map(|g| g.name.clone())
                 .collect()
         });
@@ -3417,10 +3426,23 @@ snapshot_retention = "2h:2"
 version = 1
 updated_unix = 1700000000
 
+[replication_profiles.pair]
+active = ["node-a", "node-b"]
+
+[default]
+replication_profile = "pair"
+
 [groups.alice]
 backend = "local"
-replicate = true
 "#;
+        let peers_b = format!(
+            "node_name = \"node-b\"\n\n[[peers]]\nname = \"node-a\"\ncert_sha256 = \"{}\"\nsync_config = \"bidirectional\"\n",
+            cert_a.sha256_hex
+        );
+        let peers_a = format!(
+            "node_name = \"node-a\"\n\n[[peers]]\nname = \"node-b\"\ncert_sha256 = \"{}\"\nendpoint = \"{addr_b}\"\nsync_config = \"bidirectional\"\n",
+            cert_b.sha256_hex
+        );
         let mock_a = MockBcachefsBackend::new(true, Some(100 * 1024 * 1024 * 1024));
         let node_b = spawn_mini_peer_node(
             cert_dir_b.path(),
@@ -3428,6 +3450,7 @@ replicate = true
             None,
             Some(sock_b),
             toml_cfg,
+            &peers_b,
             None,
         )
         .await;
@@ -3437,6 +3460,7 @@ replicate = true
             Some(addr_b.to_string()),
             None,
             toml_cfg,
+            &peers_a,
             Some(mock_a),
         )
         .await;

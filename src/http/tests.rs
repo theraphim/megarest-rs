@@ -59,6 +59,15 @@ impl TestServer {
         min_free_bytes: u64,
         s3_flip_group: Option<&str>,
     ) -> Self {
+        Self::start_with_options(toml_text, min_free_bytes, s3_flip_group, None).await
+    }
+
+    async fn start_with_options(
+        toml_text: &str,
+        min_free_bytes: u64,
+        s3_flip_group: Option<&str>,
+        local_node_name: Option<&str>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let base_path = dir.path().join("data");
         std::fs::create_dir_all(&base_path).unwrap();
@@ -66,7 +75,16 @@ impl TestServer {
         std::fs::write(&cfg_path, toml_text).unwrap();
 
         let doc = AuthConfigFile::load(&cfg_path).unwrap();
-        let mut compiled = CompiledAuth::from_file_doc(&doc, &base_path, 1024 * 1024).unwrap();
+        let mut compiled = CompiledAuth::from_file_doc_with_defaults(
+            &doc,
+            &base_path,
+            1024 * 1024,
+            crate::auth::AuthCompileDefaults {
+                local_node_name,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         if let Some(s3_name) = s3_flip_group {
             // Flip group in-memory backend to S3 so handler routes to our InMemory S3GroupClient!
             compiled.groups.get_mut(s3_name).unwrap().backend =
@@ -1228,4 +1246,261 @@ password_hash = "{alice_hash}"
     assert!(m2_text.contains("megarest_quota_rejections_total{reason=\"min_free\"}"));
 
     srv_full.shutdown().await;
+}
+
+#[tokio::test]
+async fn not_hosted_and_readonly_group_roles_enforced() {
+    use crate::storage::{ObjectId, ObjectKind, ObjectRepo};
+
+    let admin_hash = bcrypt::hash("admin-pass", 4).unwrap();
+    let nh_local_tok = "mr1_not_hosted_local_tok";
+    let nh_s3_tok = "mr1_not_hosted_s3_tok";
+    let passive_tok = "mr1_passive_full_tok";
+    let archive_tok = "mr1_archive_full_tok";
+
+    let toml_text = format!(
+        r#"
+[[users]]
+name = "admin"
+password_hash = "{admin_hash}"
+can_delete = true
+can_delete_repo = true
+
+[groups.nh_local]
+backend = "local"
+active = ["node-b"]
+
+[[groups.nh_local.tokens]]
+id = "nh-local"
+token_hash = "{nh_local_hash}"
+can_delete = true
+can_delete_repo = true
+
+[groups.nh_s3]
+backend = "s3"
+active = ["node-b"]
+s3_endpoint = "http://127.0.0.1:9000"
+s3_bucket = "unhosted-bucket"
+s3_access_key = "ak"
+s3_secret_key_file = "/nonexistent/megarest-missing-s3-secret.key"
+
+[[groups.nh_s3.tokens]]
+id = "nh-s3"
+token_hash = "{nh_s3_hash}"
+can_delete = true
+can_delete_repo = true
+
+[groups.passivegrp]
+backend = "local"
+active = ["node-b"]
+passive = ["node-a"]
+
+[[groups.passivegrp.tokens]]
+id = "passive-full"
+token_hash = "{passive_hash}"
+can_delete = true
+can_delete_repo = true
+
+[groups.archivegrp]
+backend = "local"
+active = ["node-b"]
+archive = ["node-a"]
+
+[[groups.archivegrp.tokens]]
+id = "archive-full"
+token_hash = "{archive_hash}"
+can_delete = true
+can_delete_repo = true
+"#,
+        nh_local_hash = hex::encode(Sha256::digest(nh_local_tok.as_bytes())),
+        nh_s3_hash = hex::encode(Sha256::digest(nh_s3_tok.as_bytes())),
+        passive_hash = hex::encode(Sha256::digest(passive_tok.as_bytes())),
+        archive_hash = hex::encode(Sha256::digest(archive_tok.as_bytes())),
+    );
+
+    let srv = TestServer::start_with_options(&toml_text, 0, None, Some("node-a")).await;
+    let auth_hdr = basic_auth("admin", "admin-pass");
+
+    let cfg_bytes = Bytes::from_static(br#"{"id":"seed-config"}"#);
+    let data_bytes = Bytes::from_static(b"replica-data-payload");
+    let data_digest: [u8; 32] = Sha256::digest(&data_bytes).into();
+    let data_hex = hex::encode(data_digest);
+    let new_data_bytes = Bytes::from_static(b"rejected-write-payload");
+    let new_data_hex = hex::encode(Sha256::digest(&new_data_bytes));
+    let lock_bytes = Bytes::from_static(b"local-ephemeral-lock");
+    let lock_hex = hex::encode(Sha256::digest(&lock_bytes));
+
+    // 1. NotHosted local & S3 (with missing s3_secret_key_file) return 404 on /backup/ and /t/.
+    for (group, tok) in [("nh_local", nh_local_tok), ("nh_s3", nh_s3_tok)] {
+        for (method, tail, body) in [
+            (Method::POST, "r1/?create=true".to_string(), Bytes::new()),
+            (Method::GET, "r1/config".to_string(), Bytes::new()),
+            (Method::GET, "r1/data/".to_string(), Bytes::new()),
+            (
+                Method::POST,
+                format!("r1/data/{new_data_hex}"),
+                new_data_bytes.clone(),
+            ),
+            (
+                Method::POST,
+                format!("r1/locks/{lock_hex}"),
+                lock_bytes.clone(),
+            ),
+        ] {
+            let (st, _, _) = send_http(
+                srv.addr,
+                Request::builder()
+                    .method(method.clone())
+                    .uri(format!("/backup/{group}/{tail}"))
+                    .header("authorization", &auth_hdr)
+                    .body(Full::new(body.clone()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::NOT_FOUND, "backup {method} {group}/{tail}");
+
+            let (st, hdr, _) = send_http(
+                srv.addr,
+                Request::builder()
+                    .method(method.clone())
+                    .uri(format!("/t/{tok}/{tail}"))
+                    .body(Full::new(body))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::NOT_FOUND, "token {method} {group}/{tail}");
+            assert!(
+                hdr.get("www-authenticate").is_none(),
+                "token 404 must omit WWW-Authenticate"
+            );
+        }
+    }
+
+    // 2. Passive and Archive allow reads + local locks, reject all other mutations with 403.
+    for (group, tok) in [("passivegrp", passive_tok), ("archivegrp", archive_tok)] {
+        let rk = ObjectRepo {
+            group: group.to_string(),
+            repo: "r1".to_string(),
+        };
+        srv.storage
+            .local()
+            .create_repo(&rk, 1024 * 1024)
+            .await
+            .unwrap();
+        {
+            let g = srv
+                .storage
+                .local()
+                .open_repo(&rk, 1024 * 1024)
+                .await
+                .unwrap();
+            g.put_blob_bytes(ObjectId::config(), &cfg_bytes)
+                .await
+                .unwrap();
+            g.put_blob_bytes(
+                ObjectId::with_digest(ObjectKind::Data, data_digest).unwrap(),
+                &data_bytes,
+            )
+            .await
+            .unwrap();
+            g.flush().await.unwrap();
+        }
+
+        // Allowed via /backup/ and /t/: LIST, HEAD, GET.
+        for prefix in [format!("/backup/{group}"), format!("/t/{tok}")] {
+            let auth_opt = if prefix.starts_with("/backup/") {
+                Some(auth_hdr.as_str())
+            } else {
+                None
+            };
+
+            let send = |method: Method, path: String, body: Bytes| {
+                let mut b = Request::builder()
+                    .method(method)
+                    .uri(format!("{prefix}/{path}"));
+                if let Some(a) = auth_opt {
+                    b = b.header("authorization", a);
+                }
+                send_http(srv.addr, b.body(Full::new(body)).unwrap())
+            };
+
+            let (st, _, body) = send(Method::GET, "r1/data/".to_string(), Bytes::new()).await;
+            assert_eq!(st, StatusCode::OK, "{prefix} GET data/");
+            assert!(
+                std::str::from_utf8(&body).unwrap().contains(&data_hex),
+                "{prefix} data listing missing seeded blob"
+            );
+
+            let (st, _, _) = send(Method::HEAD, "r1/config".to_string(), Bytes::new()).await;
+            assert_eq!(st, StatusCode::OK, "{prefix} HEAD config");
+
+            let (st, _, body) = send(Method::GET, "r1/config".to_string(), Bytes::new()).await;
+            assert_eq!(st, StatusCode::OK, "{prefix} GET config");
+            assert_eq!(body, cfg_bytes);
+
+            let (st, _, _) =
+                send(Method::HEAD, format!("r1/data/{data_hex}"), Bytes::new()).await;
+            assert_eq!(st, StatusCode::OK, "{prefix} HEAD data");
+
+            let (st, _, body) =
+                send(Method::GET, format!("r1/data/{data_hex}"), Bytes::new()).await;
+            assert_eq!(st, StatusCode::OK, "{prefix} GET data");
+            assert_eq!(body, data_bytes);
+
+            // Allowed local ephemeral locks: POST -> LIST -> HEAD -> GET -> DELETE.
+            let (st, _, _) = send(
+                Method::POST,
+                format!("r1/locks/{lock_hex}"),
+                lock_bytes.clone(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{prefix} POST lock");
+
+            let (st, _, body) = send(Method::GET, "r1/locks/".to_string(), Bytes::new()).await;
+            assert_eq!(st, StatusCode::OK, "{prefix} GET locks/");
+            assert!(std::str::from_utf8(&body).unwrap().contains(&lock_hex));
+
+            let (st, _, _) =
+                send(Method::HEAD, format!("r1/locks/{lock_hex}"), Bytes::new()).await;
+            assert_eq!(st, StatusCode::OK, "{prefix} HEAD lock");
+
+            let (st, _, body) =
+                send(Method::GET, format!("r1/locks/{lock_hex}"), Bytes::new()).await;
+            assert_eq!(st, StatusCode::OK, "{prefix} GET lock");
+            assert_eq!(body, lock_bytes);
+
+            let (st, _, _) =
+                send(Method::DELETE, format!("r1/locks/{lock_hex}"), Bytes::new()).await;
+            assert_eq!(st, StatusCode::OK, "{prefix} DELETE lock");
+
+            // Forbidden mutations: repo create/delete, config POST/DELETE, data POST/DELETE.
+            for (method, path, body) in [
+                (Method::POST, "rnew/?create=true".to_string(), Bytes::new()),
+                (Method::DELETE, "r1/".to_string(), Bytes::new()),
+                (Method::POST, "r1/config".to_string(), cfg_bytes.clone()),
+                (Method::DELETE, "r1/config".to_string(), Bytes::new()),
+                (
+                    Method::POST,
+                    format!("r1/data/{new_data_hex}"),
+                    new_data_bytes.clone(),
+                ),
+                (Method::DELETE, format!("r1/data/{data_hex}"), Bytes::new()),
+            ] {
+                let (st, _, resp_body) = send(method.clone(), path.clone(), body).await;
+                assert_eq!(
+                    st,
+                    StatusCode::FORBIDDEN,
+                    "{prefix} {method} {path} should be 403"
+                );
+                assert!(
+                    std::str::from_utf8(&resp_body)
+                        .unwrap()
+                        .contains("read-only"),
+                    "{prefix} {method} {path} unexpected body: {resp_body:?}"
+                );
+            }
+        }
+    }
+
+    srv.shutdown().await;
 }

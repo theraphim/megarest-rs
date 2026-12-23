@@ -15,7 +15,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::auth::{AuthConfigFile, AuthStore, CompiledAuth};
+use crate::auth::{AuthConfigFile, AuthStore, CompiledAuth, GroupLocalRole};
 use crate::config::{Config, StorageConfig, UiConfig};
 use crate::http::handlers::AppState;
 use crate::http::spawn_plain_tcp_listener_with_policy;
@@ -860,7 +860,10 @@ struct PeerUiNode {
 }
 
 impl PeerUiNode {
+    #[allow(clippy::too_many_arguments)]
     async fn start(
+        node_name: &str,
+        peer_name: &str,
         cfg_toml: &str,
         ui_toml: &str,
         bind_udp: std::net::UdpSocket,
@@ -876,8 +879,19 @@ impl PeerUiNode {
         std::fs::write(&cfg_path, cfg_toml).unwrap();
         std::fs::write(&ui_users_path, ui_toml).unwrap();
 
+        let peer_sha_hex = hex::encode(peer_sha);
+        let ep_line = endpoint
+            .as_deref()
+            .map(|ep| format!("endpoint = {ep:?}\n"))
+            .unwrap_or_default();
+        let peers_toml = format!(
+            "node_name = {node_name:?}\n\n[[peers]]\nname = {peer_name:?}\ncert_sha256 = {peer_sha_hex:?}\n{ep_line}"
+        );
+        let peers_cfg = crate::peer::PeersConfig::from_toml_str(&peers_toml).unwrap();
+        let peers_handle = Arc::new(arc_swap::ArcSwap::from_pointee(Some(peers_cfg)));
         let peer_state = Arc::new(PeerStateStore::init_on_base_path(&data_dir).unwrap());
-        let validator = ConfigValidator::new(data_dir.clone(), 1024 * 1024, None);
+        let validator = ConfigValidator::new(data_dir.clone(), 1024 * 1024, None)
+            .with_peers_config(Some(node_name.to_string()), Arc::clone(&peers_handle));
         let config_store = ConfigStore::local_with_peer(
             cfg_path.clone(),
             ui_users_path.clone(),
@@ -976,7 +990,7 @@ impl PeerUiNode {
                     .snapshot()
                     .groups
                     .values()
-                    .filter(|g| g.replicate)
+                    .filter(|g| g.is_hosted() && g.has_any_replication())
                     .map(|g| g.name.clone())
                     .collect()
             }),
@@ -1158,15 +1172,29 @@ async fn ui_two_node_peer_actions_in_ui_config_tokens_portal_ui_users_and_quic_p
 
     let base_pw = bcrypt::hash("initial-pw", 4).unwrap();
     let init_cfg = format!(
-        "[[users]]\nname = \"seed\"\npassword_hash = \"{base_pw}\"\n\n[groups.seedgrp]\nreplicate = true\n"
+        "[[users]]\nname = \"seed\"\npassword_hash = \"{base_pw}\"\n\n\
+         [replication_profiles.pair]\nactive = [\"node-a\", \"node-b\"]\n\n\
+         [groups.seedgrp]\nreplication_profile = \"pair\"\n"
     );
     let ui_pw = bcrypt::hash("ui-pass-123", 4).unwrap();
     let init_ui = format!(
         "[[users]]\nusername = \"op\"\npassword_hash = \"{ui_pw}\"\n"
     );
 
-    let node_b = PeerUiNode::start(&init_cfg, &init_ui, sock_b, None, dir_b, sha_a).await;
+    let node_b = PeerUiNode::start(
+        "node-b",
+        "node-a",
+        &init_cfg,
+        &init_ui,
+        sock_b,
+        None,
+        dir_b,
+        sha_a,
+    )
+    .await;
     let node_a = PeerUiNode::start(
+        "node-a",
+        "node-b",
         &init_cfg,
         &init_ui,
         sock_a,
@@ -1257,14 +1285,36 @@ async fn ui_two_node_peer_actions_in_ui_config_tokens_portal_ui_users_and_quic_p
             .uri("/groups/create")
             .header("cookie", &cookie_a)
             .body(Full::new(Bytes::from_static(
-                b"name=friends&backend=local&replicate=true&quota=1GiB&snapshot_schedule=6h&snapshot_retention=7d%3A14",
+                b"name=friends&backend=local&active=node-a%2Cnode-b&quota=1GiB&snapshot_schedule=6h&snapshot_retention=7d%3A14",
             )))
             .unwrap(),
     )
     .await;
     assert_eq!(st, StatusCode::SEE_OTHER);
     assert!(node_a.auth.snapshot().groups.contains_key("friends"));
-    assert!(node_a.auth.snapshot().groups["friends"].replicate);
+    {
+        let snap = node_a.auth.snapshot();
+        let friends = &snap.groups["friends"];
+        assert_eq!(friends.local_role, GroupLocalRole::Active);
+        assert!(friends.has_any_replication());
+        assert_eq!(friends.active_nodes, vec!["node-a", "node-b"]);
+        assert_eq!(friends.replication_profile, None);
+    }
+
+    // Mutually exclusive replication_profile + inline active must return 400
+    let (st, _, _) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/groups/friends/settings")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::from_static(
+                b"replication_profile=pair&active=node-a",
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
 
     let (st, _, _) = send(
         node_a.ui_addr,
@@ -1273,16 +1323,19 @@ async fn ui_two_node_peer_actions_in_ui_config_tokens_portal_ui_users_and_quic_p
             .uri("/groups/friends/settings")
             .header("cookie", &cookie_a)
             .body(Full::new(Bytes::from_static(
-                b"replicate=true&quota=2GiB&snapshot_schedule=12h&snapshot_retention=14d",
+                b"replication_profile=pair&active=&passive=&archive=&quota=2GiB&snapshot_schedule=12h&snapshot_retention=14d",
             )))
             .unwrap(),
     )
     .await;
     assert_eq!(st, StatusCode::SEE_OTHER);
-    assert_eq!(
-        node_a.auth.snapshot().groups["friends"].quota_bytes,
-        Some(2 * 1024 * 1024 * 1024)
-    );
+    {
+        let snap = node_a.auth.snapshot();
+        let friends = &snap.groups["friends"];
+        assert_eq!(friends.replication_profile.as_deref(), Some("pair"));
+        assert!(friends.has_any_replication());
+        assert_eq!(friends.quota_bytes, Some(2 * 1024 * 1024 * 1024));
+    }
 
     // Group user add -> verify HTTP Basic Auth on main storage listener & Node B QUIC ConfigPush!
     let (st, _, _) = send(

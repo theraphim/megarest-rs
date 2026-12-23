@@ -52,7 +52,7 @@
         <tr>
           <th>Group</th>
           <th>Backend</th>
-          <th>Replication</th>
+          <th>Replication &amp; Placement</th>
           <th class="text-end">Logical Used</th>
           <th class="text-end">Quota</th>
           <th>Snapshot Schedule</th>
@@ -68,11 +68,14 @@
           <td><a href="{{ p.detail_url }}"><code>{{ p.group }}</code></a></td>
           <td><span class="badge text-bg-secondary">{{ p.backend }}</span></td>
           <td>
-            {% if p.replicate %}
-            <span class="badge text-bg-success">replicate=true</span>
+            {% if p.local_role == "active" %}
+            <span class="badge text-bg-success">{{ p.local_role }}</span>
+            {% else if p.local_role == "passive" || p.local_role == "archive" %}
+            <span class="badge text-bg-info">{{ p.local_role }}</span>
             {% else %}
-            <span class="badge text-bg-secondary">replicate=false</span>
+            <span class="badge text-bg-warning">{{ p.local_role }}</span>
             {% endif %}
+            <span class="badge text-bg-light text-dark border ms-1">{{ p.placement_summary }}</span>
           </td>
           <td class="text-end">{{ p.used_human }}</td>
           <td class="text-end">{{ p.quota_human }}</td>
@@ -103,12 +106,11 @@
         </select>
       </div>
       <div class="col-md-2">
-        <label class="form-label small" for="cg-replicate">Replicate</label>
-        <select id="cg-replicate" name="replicate" class="form-select form-select-sm">
-          <option value="inherit">inherit</option>
-          <option value="true">true</option>
-          <option value="false">false</option>
-        </select>
+        <label class="form-label small" for="cg-profile">Replication Profile</label>
+        <input id="cg-profile" name="replication_profile" class="form-control form-control-sm" list="create-replication-profiles" placeholder="optional preset">
+        <datalist id="create-replication-profiles">
+          {% for prof in available_profiles %}<option value="{{ prof }}">{% endfor %}
+        </datalist>
       </div>
       <div class="col-md-2">
         <label class="form-label small" for="cg-quota">Quota</label>
@@ -117,6 +119,23 @@
       <div class="col-md-3">
         <label class="form-label small" for="cg-pts">Pack Target Size</label>
         <input id="cg-pts" name="pack_target_size" class="form-control form-control-sm" placeholder="inherit (e.g. 1GiB)">
+      </div>
+      <div class="col-md-4">
+        <label class="form-label small" for="cg-active">Active Nodes (CSV)</label>
+        <input id="cg-active" name="active" class="form-control form-control-sm" placeholder="e.g. home,colo">
+      </div>
+      <div class="col-md-4">
+        <label class="form-label small" for="cg-passive">Passive Nodes (CSV)</label>
+        <input id="cg-passive" name="passive" class="form-control form-control-sm" placeholder="optional">
+      </div>
+      <div class="col-md-4">
+        <label class="form-label small" for="cg-archive">Archive Nodes (CSV)</label>
+        <input id="cg-archive" name="archive" class="form-control form-control-sm" placeholder="optional">
+      </div>
+      <div class="col-12">
+        <div class="form-text">
+          Specify either a replication profile or inline active/passive/archive nodes (not both).{% if !available_profiles.is_empty() %} Available profiles: {% for prof in available_profiles %}<code>{{ prof }}</code>{% if !loop.last %}, {% endif %}{% endfor %}.{% endif %}
+        </div>
       </div>
       <div class="col-md-3">
         <label class="form-label small" for="cg-sched">Snapshot Schedule</label>

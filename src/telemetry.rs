@@ -623,6 +623,9 @@ pub fn refresh_storage_metrics(storage: &StorageManager, auth: &AuthStore) {
 
     let auth_snap = auth.snapshot();
     for (gname, gcfg) in &auth_snap.groups {
+        if !gcfg.is_hosted() {
+            continue;
+        }
         let logical = group_logical.remove(gname).unwrap_or(0);
         metrics::gauge!("megarest_group_quota_bytes", "group" => gname.clone())
             .set(gcfg.quota_bytes.unwrap_or(0) as f64);
