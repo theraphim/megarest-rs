@@ -1718,6 +1718,106 @@ async fn unidirectional_push_v0_overrides_follower_self_bumped_v1_and_recent_sha
     arcane.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passive_bootstrap_with_concurrency_one_does_not_deadlock() {
+    let cfg = r#"
+[groups.media]
+backend = "local"
+active = ["evac"]
+passive = ["arcane"]
+"#;
+    let c_evac = make_cert("evac");
+    let c_arcane = make_cert("arcane");
+    let (udp_evac, addr_evac) = bind_udp();
+    let p_evac = format!(
+        "node_name = \"evac\"\n\n{}",
+        peer_block("arcane", &c_arcane.sha_hex, None, "push", "")
+    );
+    let p_arcane = format!(
+        "node_name = \"arcane\"\n\n{}",
+        peer_block("evac", &c_evac.sha_hex, Some(&addr_evac), "pull", "concurrency = 1\n")
+    );
+
+    let evac = ClusterNode::start(
+        "evac",
+        &p_evac,
+        Some(cfg),
+        None,
+        Some(udp_evac),
+        c_evac.dir.path().to_path_buf(),
+        None,
+    )
+    .await;
+
+    let r1 = ObjectRepo {
+        group: "media".into(),
+        repo: "r1".into(),
+    };
+    let r2 = ObjectRepo {
+        group: "media".into(),
+        repo: "r2".into(),
+    };
+    evac.repl.sync_create_repo(&r1).await.unwrap();
+    evac.repl.sync_create_repo(&r2).await.unwrap();
+    let (d1, _) = evac
+        .put_local_blob(&r1, ObjectKind::Data, b"repo-one-payload")
+        .await;
+    let (d2, _) = evac
+        .put_local_blob(&r2, ObjectKind::Data, b"repo-two-payload")
+        .await;
+
+    let arcane = ClusterNode::start(
+        "arcane",
+        &p_arcane,
+        Some(cfg),
+        None,
+        None,
+        c_arcane.dir.path().to_path_buf(),
+        None,
+    )
+    .await;
+
+    arcane
+        .transport
+        .wait_connected("evac", Duration::from_secs(5))
+        .await
+        .unwrap();
+    evac.transport
+        .wait_connected("arcane", Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    wait_until(Duration::from_secs(5), || async {
+        arcane.has_blob(&r1, &d1).await && arcane.has_blob(&r2, &d2).await
+    })
+    .await;
+
+    let evac_id = evac.node_id();
+    wait_until(Duration::from_secs(5), || async {
+        let c1 = arcane
+            .peer_state
+            .get_cursor_for_peer(evac_id, "media", "r1")
+            .ok()
+            .flatten();
+        let c2 = arcane
+            .peer_state
+            .get_cursor_for_peer(evac_id, "media", "r2")
+            .ok()
+            .flatten();
+        c1.is_some_and(|c| c.state == crate::storage::peer_state::RepoSyncState::Synced)
+            && c2.is_some_and(|c| c.state == crate::storage::peer_state::RepoSyncState::Synced)
+    })
+    .await;
+
+    let snap = arcane.repl.metrics_snapshot();
+    for m in snap.repos {
+        assert!(m.last_error.is_none(), "unexpected repo error: {:?}", m);
+    }
+
+    arcane.shutdown().await;
+    evac.shutdown().await;
+}
+
 // -----------------------------------------------------------------------------
 // 10. Active-only locks, consistent-prefix barrier, self-heal, bootstrap & shutdown
 // -----------------------------------------------------------------------------

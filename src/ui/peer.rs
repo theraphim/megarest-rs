@@ -147,6 +147,8 @@ pub struct PeerRepoLagRow {
     pub last_sync_rfc3339: String,
     pub last_full_reconcile_unix: u64,
     pub last_full_reconcile_rfc3339: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
     #[serde(skip)]
     pub detail_url: String,
 }
@@ -732,6 +734,7 @@ pub fn build_peer_view(state: &AppState, proxy: &ProxyMeta) -> PeerView {
             last_sync_rfc3339: fmt_unix_or_dash(last_sync),
             last_full_reconcile_unix: last_reconcile,
             last_full_reconcile_rfc3339: fmt_unix_or_dash(last_reconcile),
+            last_error: met_opt.as_ref().and_then(|m| m.last_error.clone()),
         });
     }
 

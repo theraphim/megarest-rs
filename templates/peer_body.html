@@ -358,6 +358,9 @@
             {% else %}
             <span class="badge text-bg-danger">Needs Rebootstrap</span>
             {% endif %}
+            {% if let Some(err) = r.last_error %}
+            <div class="small text-danger text-truncate" style="max-width: 18rem;" title="{{ err }}">{{ err }}</div>
+            {% endif %}
           </td>
           <td class="text-end">{{ r.peer_pulled_seq }}</td>
           <td class="text-end">{{ r.peer_acked_seq }}</td>

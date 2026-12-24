@@ -1028,6 +1028,7 @@ fn peer_cli_keygen_init_and_prometheus_metrics() {
             lag_seqs: 7,
             unsynced_bytes: 4096,
             state: RepoSyncState::CatchingUp,
+            last_error: None,
         }],
         ..Default::default()
     });

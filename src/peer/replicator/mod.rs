@@ -56,6 +56,7 @@ use two_pc::ActiveTxLease;
 pub(crate) const DELTA_PAGE_SIZE: usize = 512;
 pub(crate) const KIND_HASH_PAGE_SIZE: usize = 1000;
 const FALLBACK_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+const MAX_CONCURRENT_REPO_PULLS: usize = 4;
 const NOTIFY_COALESCE_DELAY: Duration = Duration::from_millis(15);
 const LOCK_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const REMOTE_LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(200);
@@ -81,6 +82,8 @@ pub struct RepoReplicationMetrics {
     pub lag_seqs: u64,
     pub unsynced_bytes: u64,
     pub state: RepoSyncState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 impl RepoReplicationMetrics {
@@ -101,6 +104,7 @@ impl RepoReplicationMetrics {
             lag_seqs: 0,
             unsynced_bytes: 0,
             state: cursor.state,
+            last_error: None,
         }
     }
 }
@@ -1119,6 +1123,7 @@ impl PeerReplicationEngine {
             lag_seqs: 0,
             unsynced_bytes: 0,
             state: RepoSyncState::Synced,
+            last_error: None,
         });
         entry.peer_name = peer_name.to_string();
         f(entry);
@@ -1780,6 +1785,10 @@ impl PeerReplicationEngine {
     async fn pull_worker_loop(self: Arc<Self>) {
         let mut sweep_interval = tokio::time::interval(FALLBACK_SWEEP_INTERVAL);
         sweep_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Separate repo-worker concurrency from `peer_fetch_sems` so outer pull tasks
+        // never starve inner `fetch_object_batch` blob permits (deadlock when
+        // `dirty_repos.len() >= peer concurrency`).
+        let repo_pull_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_REPO_PULLS));
 
         loop {
             tokio::select! {
@@ -1849,7 +1858,6 @@ impl PeerReplicationEngine {
                     if !pt.is_connected(&item.peer_name) {
                         continue;
                     }
-                    let sem = self.fetch_sem_for_peer(&item.peer_name);
                     let permit = tokio::select! {
                         biased;
                         _ = self.cancel.cancelled() => {
@@ -1857,12 +1865,13 @@ impl PeerReplicationEngine {
                             while js.join_next().await.is_some() {}
                             break;
                         }
-                        res = sem.acquire_owned() => match res {
+                        res = repo_pull_sem.clone().acquire_owned() => match res {
                             Ok(p) => p,
                             Err(_) => continue,
                         },
                     };
                     let me = Arc::clone(&self);
+                    let peer_node_id_opt = pt.peer_node_id(&item.peer_name);
                     js.spawn(async move {
                         let _permit = permit;
                         let _active_local = ActiveSyncGuard::enter(&me.active_sync_repos);
@@ -1870,16 +1879,40 @@ impl PeerReplicationEngine {
                         if me.tx_locks.lock().contains_key(&item.repo) {
                             return;
                         }
-                        if let Err(err) = me
+                        match me
                             .pull_repo_delta_from_peer(&item.peer_name, &item.repo)
                             .await
                         {
-                            tracing::debug!(
-                                peer = %item.peer_name,
-                                repo = %item.repo,
-                                error = %err,
-                                "background delta pull deferred"
-                            );
+                            Ok(_) => {
+                                if let Some(pid) = peer_node_id_opt {
+                                    me.update_repo_metric(&item.peer_name, pid, &item.repo, |m| {
+                                        m.last_error = None;
+                                    });
+                                }
+                            }
+                            Err(err) => {
+                                if let Some(pid) = peer_node_id_opt {
+                                    let msg = err.to_string();
+                                    me.update_repo_metric(&item.peer_name, pid, &item.repo, |m| {
+                                        m.last_error = Some(msg);
+                                    });
+                                }
+                                if matches!(err, PeerError::NotConnected) {
+                                    tracing::debug!(
+                                        peer = %item.peer_name,
+                                        repo = %item.repo,
+                                        error = %err,
+                                        "background delta pull deferred"
+                                    );
+                                } else {
+                                    tracing::warn!(
+                                        peer = %item.peer_name,
+                                        repo = %item.repo,
+                                        error = %err,
+                                        "background replication pull/bootstrap failed"
+                                    );
+                                }
+                            }
                         }
                     });
                 }
@@ -2425,6 +2458,7 @@ impl PeerReplicationEngine {
                         m.lag_seqs = 0;
                         m.unsynced_bytes = 0;
                         m.state = RepoSyncState::Synced;
+                        m.last_error = None;
                     });
                     if target > prev_pulled {
                         let local_max = guard.max_seq().unwrap_or(0);
@@ -2563,6 +2597,7 @@ impl PeerReplicationEngine {
                 m.lag_seqs = known_max.saturating_sub(cursor.peer_pulled_seq);
                 m.unsynced_bytes = 0;
                 m.state = cursor.state;
+                m.last_error = None;
             });
 
             let local_max = guard.max_seq().unwrap_or(0);
@@ -2761,8 +2796,24 @@ impl PeerReplicationEngine {
     ) -> Result<ReconcileReport, PeerError> {
         let lock = self.repo_pull_lock(rk);
         let _pull_guard = lock.lock().await;
-        self.bootstrap_repo_from_peer_locked(peer_name, rk, delete_extras)
-            .await
+        let peer_node_id_opt = self.transport().and_then(|pt| pt.peer_node_id(peer_name));
+        let res = self
+            .bootstrap_repo_from_peer_locked(peer_name, rk, delete_extras)
+            .await;
+        if let Some(pid) = peer_node_id_opt {
+            match &res {
+                Ok(_) => self.update_repo_metric(peer_name, pid, rk, |m| {
+                    m.last_error = None;
+                }),
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.update_repo_metric(peer_name, pid, rk, |m| {
+                        m.last_error = Some(msg);
+                    });
+                }
+            }
+        }
+        res
     }
 
     async fn bootstrap_repo_from_peer_locked(
@@ -2864,6 +2915,11 @@ impl PeerReplicationEngine {
                 .open_repo(repo_key, pack_target_size)
                 .await
                 .map_err(|e| PeerError::Handshake(e.to_string()))?,
+        );
+        tracing::info!(
+            peer = %peer_name,
+            repo = %repo_key,
+            "starting repo bootstrap from peer"
         );
 
         let mut report = ReconcileReport {
@@ -3063,7 +3119,15 @@ impl PeerReplicationEngine {
         self.update_repo_metric(peer_name, peer_node_id, repo_key, |m| {
             m.peer_pulled_seq = synced_cursor.peer_pulled_seq;
             m.state = RepoSyncState::Synced;
+            m.last_error = None;
         });
+        tracing::info!(
+            peer = %peer_name,
+            repo = %repo_key,
+            blobs = report.blobs_fetched,
+            bytes = report.bytes_fetched,
+            "completed repo bootstrap from peer"
+        );
 
         if report.blobs_fetched > 0 || report.extra_blobs_deleted > 0 {
             let local_max = guard.max_seq().unwrap_or(0);
