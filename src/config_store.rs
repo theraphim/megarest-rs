@@ -1056,9 +1056,15 @@ impl ConfigStore {
         let Some(snap) = snap else {
             return Ok(());
         };
+        let is_read_only = self.is_read_only();
         let cur_meta = ps.node_meta();
         let cur_sha = target_sha256(&cur_meta, target);
-        if cur_sha == snap.sha256
+        let stale_ro_self_bump = is_read_only
+            && snap.meta.version == 0
+            && target_version(&cur_meta, target) > 0
+            && target_origin_node(&cur_meta, target) == cur_meta.node_id;
+        if !stale_ro_self_bump
+            && cur_sha == snap.sha256
             && cur_sha != [0u8; 32]
             && target_recent_sha256s(&cur_meta, target).contains(&cur_sha)
         {
@@ -1067,11 +1073,15 @@ impl ConfigStore {
         let now = unix_now_secs();
         ps.update_node_meta(|meta| {
             let cur_sha = target_sha256(meta, target);
-            if cur_sha == snap.sha256 && cur_sha != [0u8; 32] {
+            let stale_self = is_read_only
+                && snap.meta.version == 0
+                && target_version(meta, target) > 0
+                && target_origin_node(meta, target) == meta.node_id;
+            if !stale_self && cur_sha == snap.sha256 && cur_sha != [0u8; 32] {
                 push_recent_sha256(target_recent_sha256s_mut(meta, target), cur_sha);
                 return Ok(());
             }
-            if cur_sha == [0u8; 32] {
+            if cur_sha == [0u8; 32] || is_read_only {
                 set_target_fields(
                     meta,
                     target,
@@ -1421,7 +1431,12 @@ impl ConfigStore {
                             version: target_version(&updated_m, target),
                             sha: local_sha,
                         })
-                    } else if target_recent_sha256s(&meta_snap, target).contains(&payload_sha) {
+                    } else if !(self.is_read_only()
+                        && (target_version(&meta_snap, target) == 0
+                            || target_origin_node(&meta_snap, target) == local_node_id
+                            || target_origin_node(&meta_snap, target) == [0u8; 16]))
+                        && target_recent_sha256s(&meta_snap, target).contains(&payload_sha)
+                    {
                         // Delayed hop carrying a SHA we already applied and moved past:
                         // record what the sender currently holds (NOT local_sha) and suppress conflict.
                         update_peer_config_sync(

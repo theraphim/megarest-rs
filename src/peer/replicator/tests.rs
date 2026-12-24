@@ -1564,6 +1564,160 @@ async fn unidirectional_push_reconciles_unversioned_v0_ui_users_on_connect() {
     node_a.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unidirectional_push_v0_overrides_follower_self_bumped_v1_and_recent_sha() {
+    let cfg = two_node_cfg_toml(None);
+    let c_evac = make_cert("evac");
+    let c_arcane = make_cert("arcane");
+    let (udp_arcane, _addr_arcane) = bind_udp();
+
+    let p_arcane = format!(
+        "node_name = \"arcane\"\n\n{}",
+        peer_block("evac", &c_evac.sha_hex, None, "pull", "")
+    );
+
+    let ops_hash = bcrypt::hash("ops-pw", 4).unwrap();
+    let evac_ui = format!("[[users]]\nusername = \"ops-admin\"\npassword_hash = {ops_hash:?}\n");
+    let evac_sha = sha256_bytes(evac_ui.as_bytes());
+    let local_hash = bcrypt::hash("local-pw", 4).unwrap();
+    let local_ui = format!("[[users]]\nusername = \"local-only\"\npassword_hash = {local_hash:?}\n");
+    let arcane_template_ui = include_str!("../../../megarest.ui-users.toml");
+
+    // 1. Start arcane on the RPM template, stop, inject a local edit + self-bumped v1
+    //    and evac's SHA in recent_ui_users_sha256s, then restart to verify startup healing.
+    let arcane_initial = ClusterNode::start(
+        "arcane",
+        &p_arcane,
+        Some(&cfg),
+        Some(arcane_template_ui),
+        Some(udp_arcane),
+        c_arcane.dir.path().to_path_buf(),
+        None,
+    )
+    .await;
+    let arcane_node_id = arcane_initial.node_id();
+    let (arcane_root, arcane_cert_dir) = arcane_initial.stop_preserve_disk().await;
+
+    std::fs::write(arcane_root.path().join("ui-users.toml"), &local_ui).unwrap();
+    let local_sha = sha256_bytes(local_ui.as_bytes());
+    {
+        let ps = PeerStateStore::open_existing(&arcane_root.path().join("data")).unwrap();
+        ps.update_node_meta(|m| {
+            m.ui_users_version = 1;
+            m.ui_users_updated_unix = unix_now_secs();
+            m.ui_users_origin_node = arcane_node_id;
+            m.ui_users_sha256 = sha256_bytes(arcane_template_ui.as_bytes());
+            m.recent_ui_users_sha256s = vec![evac_sha];
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    let (udp_arcane_re, addr_arcane_re) = bind_udp();
+    let p_evac = format!(
+        "node_name = \"evac\"\n\n{}",
+        peer_block("arcane", &c_arcane.sha_hex, Some(&addr_arcane_re), "push", "")
+    );
+    let arcane = ClusterNode::start(
+        "arcane",
+        &p_arcane,
+        None,
+        None,
+        Some(udp_arcane_re),
+        arcane_cert_dir,
+        Some(arcane_root),
+    )
+    .await;
+    assert_eq!(
+        arcane.peer_state.node_meta().ui_users_version,
+        0,
+        "read-only follower must not self-bump unversioned ui-users.toml on startup"
+    );
+    assert_eq!(arcane.peer_state.node_meta().ui_users_sha256, local_sha);
+    assert_eq!(
+        arcane
+            .ui_users
+            .verify("local-only", "local-pw")
+            .await
+            .ok()
+            .flatten()
+            .as_deref(),
+        Some("local-only")
+    );
+
+    // 2. Simulate an unhealed follower advertising self-originated v1 with evac_sha in recent_shas,
+    //    then connect evac (v0, sync_config = "push").
+    arcane
+        .peer_state
+        .update_node_meta(|m| {
+            m.ui_users_version = 1;
+            m.ui_users_updated_unix = unix_now_secs();
+            m.ui_users_origin_node = arcane_node_id;
+            m.ui_users_sha256 = local_sha;
+            if !m.recent_ui_users_sha256s.contains(&evac_sha) {
+                m.recent_ui_users_sha256s.push(evac_sha);
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let evac = ClusterNode::start(
+        "evac",
+        &p_evac,
+        Some(&cfg),
+        Some(&evac_ui),
+        None,
+        c_evac.dir.path().to_path_buf(),
+        None,
+    )
+    .await;
+
+    evac.transport
+        .wait_connected("arcane", Duration::from_secs(5))
+        .await
+        .unwrap();
+    arcane
+        .transport
+        .wait_connected("evac", Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    wait_until(Duration::from_secs(5), || async {
+        arcane
+            .ui_users
+            .verify("ops-admin", "ops-pw")
+            .await
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("ops-admin")
+            && arcane.peer_state.node_meta().ui_users_sha256 == evac_sha
+    })
+    .await;
+
+    assert_eq!(arcane.peer_state.node_meta().ui_users_version, 0);
+    assert!(!arcane.peer_state.node_meta().ui_users_conflict);
+    assert!(!evac.peer_state.node_meta().ui_users_conflict);
+    assert_eq!(
+        evac.transport
+            .peer_target_meta("arcane", true)
+            .unwrap()
+            .sha256,
+        evac_sha
+    );
+    assert_eq!(
+        arcane
+            .transport
+            .peer_target_meta("evac", true)
+            .unwrap()
+            .sha256,
+        evac_sha
+    );
+
+    evac.shutdown().await;
+    arcane.shutdown().await;
+}
+
 // -----------------------------------------------------------------------------
 // 10. Active-only locks, consistent-prefix barrier, self-heal, bootstrap & shutdown
 // -----------------------------------------------------------------------------

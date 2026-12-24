@@ -1570,11 +1570,18 @@ impl PeerReplicationEngine {
 
             let push_needed = if peer_meta.sha256 == [0u8; 32] {
                 true
-            } else if local_ver == 0 && peer_meta.version == 0 {
+            } else if is_unidirectional_push
+                && (peer_meta.version == 0
+                    || peer_meta.origin_node == peer_node_id
+                    || peer_meta.origin_node == [0u8; 16])
+            {
                 // On a unidirectional push edge (`sync_config = "push"`), upstream is
-                // authoritative even when both sides still hold unversioned v0 files
-                // (e.g. RPM-installed template ui-users.toml on a fresh pull follower).
-                is_unidirectional_push
+                // strictly authoritative over any unversioned or follower-originated
+                // config on the downstream node (e.g. RPM template or local edit that
+                // bumped the follower's .peer-state.redb version above upstream's v0).
+                true
+            } else if local_ver == 0 && peer_meta.version == 0 {
+                false
             } else {
                 let local_tuple = ConfigVersionTuple {
                     version: local_ver,
@@ -1590,16 +1597,40 @@ impl PeerReplicationEngine {
                     || (local_tuple == peer_tuple && local_meta.node_id > peer_node_id)
             };
 
-            if push_needed
-                && let Err(err) = self
+            if push_needed {
+                match self
                     .push_config_target_filtered(target, synced_sha, None, Some(peer_name))
                     .await
-            {
-                tracing::warn!(
+                {
+                    Ok(pushed) => {
+                        tracing::info!(
+                            peer = %peer_name,
+                            target = target.as_str(),
+                            local_ver,
+                            peer_ver = peer_meta.version,
+                            pushed,
+                            "reconciled config to peer"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            peer = %peer_name,
+                            target = target.as_str(),
+                            local_ver,
+                            peer_ver = peer_meta.version,
+                            error = %err,
+                            "reconcile ConfigPush failed on peer connect"
+                        );
+                    }
+                }
+            } else {
+                tracing::debug!(
                     peer = %peer_name,
                     target = target.as_str(),
-                    error = %err,
-                    "reconcile ConfigPush failed on peer connect"
+                    local_ver,
+                    peer_ver = peer_meta.version,
+                    is_unidirectional_push,
+                    "skipping ConfigPush during peer reconcile; peer config not superseded"
                 );
             }
         }
