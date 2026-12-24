@@ -1507,11 +1507,16 @@ impl PeerReplicationEngine {
         if !pt.is_connected(peer_name) {
             return;
         }
-        let should_push = {
+        let (should_push, is_unidirectional_push) = {
             let cfg_guard = self.peers_config.load();
             (**cfg_guard)
                 .as_ref()
-                .is_some_and(|c| c.should_push_config_to(peer_name))
+                .map(|c| {
+                    let push = c.should_push_config_to(peer_name);
+                    let accept = c.can_accept_config_push(peer_name);
+                    (push, push && !accept)
+                })
+                .unwrap_or((false, false))
         };
         if !should_push {
             return;
@@ -1566,7 +1571,10 @@ impl PeerReplicationEngine {
             let push_needed = if peer_meta.sha256 == [0u8; 32] {
                 true
             } else if local_ver == 0 && peer_meta.version == 0 {
-                false
+                // On a unidirectional push edge (`sync_config = "push"`), upstream is
+                // authoritative even when both sides still hold unversioned v0 files
+                // (e.g. RPM-installed template ui-users.toml on a fresh pull follower).
+                is_unidirectional_push
             } else {
                 let local_tuple = ConfigVersionTuple {
                     version: local_ver,
@@ -3143,6 +3151,9 @@ impl PeerReplicationEngine {
         for peer_name in peers {
             if self.cancel.is_cancelled() {
                 return Err("replication engine shutting down".to_string());
+            }
+            if group_filter.is_none() && repo_filter.is_none() {
+                self.reconcile_configs_for_peer(&peer_name).await;
             }
             let mut remote_groups = Vec::new();
             let mut remote_to_local: HashMap<String, String> = HashMap::new();

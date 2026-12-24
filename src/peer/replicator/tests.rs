@@ -1395,6 +1395,175 @@ password_hash = "{pass_hash}"
     node_c.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unidirectional_push_reconciles_unversioned_v0_ui_users_on_connect() {
+    let cfg = two_node_cfg_toml(None);
+
+    // Part A: push -> pull reconciles unversioned v0 ui-users.toml over RPM template.
+    let c_evac = make_cert("evac");
+    let c_arcane = make_cert("arcane");
+    let (udp_evac, addr_evac) = bind_udp();
+    let p_evac = format!(
+        "node_name = \"evac\"\n\n{}",
+        peer_block("arcane", &c_arcane.sha_hex, None, "push", "")
+    );
+    let p_arcane = format!(
+        "node_name = \"arcane\"\n\n{}",
+        peer_block("evac", &c_evac.sha_hex, Some(&addr_evac), "pull", "")
+    );
+    let ops_hash = bcrypt::hash("ops-pw", 4).unwrap();
+    let evac_ui = format!("[[users]]\nusername = \"ops-admin\"\npassword_hash = {ops_hash:?}\n");
+    let arcane_ui = include_str!("../../../megarest.ui-users.toml");
+
+    let evac = ClusterNode::start(
+        "evac",
+        &p_evac,
+        Some(&cfg),
+        Some(&evac_ui),
+        Some(udp_evac),
+        c_evac.dir.path().to_path_buf(),
+        None,
+    )
+    .await;
+    let arcane = ClusterNode::start(
+        "arcane",
+        &p_arcane,
+        Some(&cfg),
+        Some(arcane_ui),
+        None,
+        c_arcane.dir.path().to_path_buf(),
+        None,
+    )
+    .await;
+
+    arcane
+        .transport
+        .wait_connected("evac", Duration::from_secs(5))
+        .await
+        .unwrap();
+    evac.transport
+        .wait_connected("arcane", Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    wait_until(Duration::from_secs(5), || async {
+        arcane
+            .ui_users
+            .verify("ops-admin", "ops-pw")
+            .await
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("ops-admin")
+            && arcane.peer_state.node_meta().ui_users_sha256
+                == evac.peer_state.node_meta().ui_users_sha256
+    })
+    .await;
+
+    let evac_sha = evac.peer_state.node_meta().ui_users_sha256;
+    let arcane_sha = arcane.peer_state.node_meta().ui_users_sha256;
+    assert_eq!(arcane_sha, evac_sha);
+    assert!(!arcane.peer_state.node_meta().ui_users_conflict);
+    assert!(!evac.peer_state.node_meta().ui_users_conflict);
+    assert_eq!(
+        evac.transport
+            .peer_target_meta("arcane", true)
+            .unwrap()
+            .sha256,
+        evac_sha
+    );
+    assert_eq!(
+        arcane
+            .transport
+            .peer_target_meta("evac", true)
+            .unwrap()
+            .sha256,
+        arcane_sha
+    );
+
+    arcane.shutdown().await;
+    evac.shutdown().await;
+
+    // Part B: bidirectional <-> bidirectional preserves both differing unversioned v0 files.
+    let c_a = make_cert("a");
+    let c_b = make_cert("b");
+    let (udp_a, addr_a) = bind_udp();
+    let p_a = format!(
+        "node_name = \"a\"\n\n{}",
+        peer_block("b", &c_b.sha_hex, None, "bidirectional", "")
+    );
+    let p_b = format!(
+        "node_name = \"b\"\n\n{}",
+        peer_block("a", &c_a.sha_hex, Some(&addr_a), "bidirectional", "")
+    );
+    let alice_hash = bcrypt::hash("alice-pw", 4).unwrap();
+    let bob_hash = bcrypt::hash("bob-pw", 4).unwrap();
+    let a_ui = format!("[[users]]\nusername = \"alice\"\npassword_hash = {alice_hash:?}\n");
+    let b_ui = format!("[[users]]\nusername = \"bob\"\npassword_hash = {bob_hash:?}\n");
+
+    let node_a = ClusterNode::start(
+        "a",
+        &p_a,
+        Some(&cfg),
+        Some(&a_ui),
+        Some(udp_a),
+        c_a.dir.path().to_path_buf(),
+        None,
+    )
+    .await;
+    let node_b = ClusterNode::start(
+        "b",
+        &p_b,
+        Some(&cfg),
+        Some(&b_ui),
+        None,
+        c_b.dir.path().to_path_buf(),
+        None,
+    )
+    .await;
+
+    node_b
+        .transport
+        .wait_connected("a", Duration::from_secs(5))
+        .await
+        .unwrap();
+    node_a
+        .transport
+        .wait_connected("b", Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    node_a.repl.reconcile_configs_for_peer("b").await;
+    node_b.repl.reconcile_configs_for_peer("a").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert_eq!(
+        node_a
+            .ui_users
+            .verify("alice", "alice-pw")
+            .await
+            .ok()
+            .flatten()
+            .as_deref(),
+        Some("alice")
+    );
+    assert_eq!(
+        node_b
+            .ui_users
+            .verify("bob", "bob-pw")
+            .await
+            .ok()
+            .flatten()
+            .as_deref(),
+        Some("bob")
+    );
+    assert!(!node_a.peer_state.node_meta().ui_users_conflict);
+    assert!(!node_b.peer_state.node_meta().ui_users_conflict);
+
+    node_b.shutdown().await;
+    node_a.shutdown().await;
+}
+
 // -----------------------------------------------------------------------------
 // 10. Active-only locks, consistent-prefix barrier, self-heal, bootstrap & shutdown
 // -----------------------------------------------------------------------------
