@@ -1393,6 +1393,26 @@ async fn ui_two_node_peer_actions_in_ui_config_tokens_portal_ui_users_and_quic_p
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
+    // Inherited pack_target_size must render empty value with placeholder, not formatted human_bytes.
+    let (st, _, body) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/groups/friends")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let group_html = String::from_utf8_lossy(&body);
+    assert!(
+        group_html.contains(
+            r#"id="gs-pts" name="pack_target_size" class="form-control form-control-sm" value="" placeholder="inherit ("#
+        ),
+        "expected inherited pack_target_size to use empty value and inherit placeholder: {group_html}"
+    );
+
     let (st, _, _) = send(
         node_a.ui_addr,
         Request::builder()
@@ -1400,7 +1420,7 @@ async fn ui_two_node_peer_actions_in_ui_config_tokens_portal_ui_users_and_quic_p
             .uri("/groups/friends/settings")
             .header("cookie", &cookie_a)
             .body(Full::new(Bytes::from_static(
-                b"replication_profile=pair&active=&passive=&archive=&quota=2GiB&snapshot_schedule=12h&snapshot_retention=14d",
+                b"replication_profile=pair&pack_target_size=&active=&passive=&archive=&quota=2GiB&snapshot_schedule=12h&snapshot_retention=14d",
             )))
             .unwrap(),
     )
@@ -1412,6 +1432,9 @@ async fn ui_two_node_peer_actions_in_ui_config_tokens_portal_ui_users_and_quic_p
         assert_eq!(friends.replication_profile.as_deref(), Some("pair"));
         assert!(friends.has_any_replication());
         assert_eq!(friends.quota_bytes, Some(2 * 1024 * 1024 * 1024));
+        let cfg_raw = std::fs::read_to_string(node_a._dir.path().join("config.toml")).unwrap();
+        let raw_doc = crate::auth::AuthConfigFile::parse(&cfg_raw).unwrap();
+        assert_eq!(raw_doc.groups["friends"].pack_target_size, None);
     }
 
     // Group user add -> verify HTTP Basic Auth on main storage listener & Node B QUIC ConfigPush!

@@ -188,6 +188,7 @@ pub struct GroupManageView {
     pub group_read_only: bool,
     pub backend_label: String,
     pub pack_target_size_raw: String,
+    pub pack_target_size_placeholder: String,
     pub local_role: String,
     pub replication_profile: String,
     pub active_nodes_csv: String,
@@ -425,7 +426,12 @@ pub async fn build_group_manage_view(
     };
     let pack_target_size_raw = raw_group
         .and_then(|g| g.pack_target_size.clone())
-        .unwrap_or_else(|| human_bytes(pack_target_bytes));
+        .unwrap_or_default();
+    let pack_target_size_placeholder = if pack_target_bytes > 0 {
+        format!("inherit ({})", human_bytes(pack_target_bytes))
+    } else {
+        "inherit".to_string()
+    };
     let snapshot_schedule_raw = raw_group
         .and_then(|g| g.snapshot_schedule.clone())
         .unwrap_or_default();
@@ -535,6 +541,7 @@ pub async fn build_group_manage_view(
         group_read_only,
         backend_label,
         pack_target_size_raw,
+        pack_target_size_placeholder,
         local_role,
         replication_profile,
         active_nodes_csv,
