@@ -13,6 +13,117 @@
     }
   }
 
+  // Persist <details data-details-key="..."> open state across SSE, HTMX swaps, and same-tab reloads.
+  const DETAILS_STORAGE_KEY =
+    "megarest:details-open:" + (window.location ? window.location.pathname : "");
+  const detailsState = new Map();
+  const pendingSwapState = new WeakMap();
+
+  function loadDetailsState() {
+    try {
+      if (!window.sessionStorage) return;
+      const raw = window.sessionStorage.getItem(DETAILS_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      for (const [key, val] of Object.entries(parsed)) {
+        if (typeof val === "boolean") {
+          detailsState.set(key, val);
+        }
+      }
+    } catch {
+      // Ignore unavailable/restricted sessionStorage; fall back to in-memory state.
+    }
+  }
+
+  function saveDetailsState() {
+    try {
+      if (!window.sessionStorage) return;
+      const obj = Object.create(null);
+      for (const [key, val] of detailsState.entries()) {
+        obj[key] = Boolean(val);
+      }
+      window.sessionStorage.setItem(DETAILS_STORAGE_KEY, JSON.stringify(obj));
+    } catch {
+      // Ignore unavailable/restricted sessionStorage; fall back to in-memory state.
+    }
+  }
+
+  function captureDetailsState(root) {
+    const snapshot = new Map(detailsState);
+    if (!root || typeof root.querySelectorAll !== "function") return snapshot;
+    let changed = false;
+    root.querySelectorAll("details[data-details-key]").forEach((el) => {
+      const key = el.getAttribute("data-details-key");
+      if (!key) return;
+      const isOpen = Boolean(el.open);
+      snapshot.set(key, isOpen);
+      if (detailsState.has(key)) {
+        if (detailsState.get(key) !== isOpen) {
+          detailsState.set(key, isOpen);
+          changed = true;
+        }
+      } else if (isOpen) {
+        detailsState.set(key, true);
+        changed = true;
+      }
+    });
+    if (changed) saveDetailsState();
+    return snapshot;
+  }
+
+  function applyDetailsState(root, stateMap) {
+    if (!root || typeof root.querySelectorAll !== "function") return;
+    const source = stateMap || detailsState;
+    root.querySelectorAll("details[data-details-key]").forEach((el) => {
+      const key = el.getAttribute("data-details-key");
+      if (!key || !source.has(key)) return;
+      if (source.get(key)) {
+        el.setAttribute("open", "");
+      } else {
+        el.removeAttribute("open");
+      }
+    });
+  }
+
+  function captureFocusKey(root) {
+    const active = document.activeElement;
+    if (active && root && typeof root.contains === "function" && root.contains(active)) {
+      return active.getAttribute("data-focus-key");
+    }
+    return null;
+  }
+
+  function restoreFocusKey(root, focusKey) {
+    if (!focusKey || !root || typeof root.querySelectorAll !== "function") return;
+    for (const el of root.querySelectorAll("[data-focus-key]")) {
+      if (el.getAttribute("data-focus-key") === focusKey) {
+        if (typeof el.focus === "function") {
+          el.focus({ preventScroll: true });
+        }
+        break;
+      }
+    }
+  }
+
+  loadDetailsState();
+
+  document.addEventListener(
+    "toggle",
+    (event) => {
+      const el = event.target;
+      if (!el || (el.tagName || "").toUpperCase() !== "DETAILS" || !el.isConnected) return;
+      const key = el.getAttribute("data-details-key");
+      if (!key) return;
+      const isOpen = Boolean(el.open);
+      if (detailsState.get(key) !== isOpen) {
+        detailsState.set(key, isOpen);
+        saveDetailsState();
+      }
+    },
+    true
+  );
+
   // Generic EventSource live fragment updater (re-synced across HTMX swaps).
   const activeSources = new Map();
   function closeStream(targetSel, desired) {
@@ -91,25 +202,18 @@
         lastHTML = html;
         if (html === liveTarget.innerHTML) return;
 
-        let focusKey = null;
-        const active = document.activeElement;
-        if (active && liveTarget.contains(active)) {
-          focusKey = active.getAttribute("data-focus-key");
-        }
+        const focusKey = captureFocusKey(liveTarget);
+        const detailsSnapshot = captureDetailsState(liveTarget);
 
-        liveTarget.innerHTML = html;
+        const tpl = document.createElement("template");
+        tpl.innerHTML = html;
+        applyDetailsState(tpl.content, detailsSnapshot);
+        liveTarget.replaceChildren(tpl.content);
         lastHTML = html;
         if (window.htmx) {
           window.htmx.process(liveTarget);
         }
-        if (focusKey) {
-          const restored = liveTarget.querySelector(
-            '[data-focus-key="' + CSS.escape(focusKey) + '"]'
-          );
-          if (restored && typeof restored.focus === "function") {
-            restored.focus({ preventScroll: true });
-          }
-        }
+        restoreFocusKey(liveTarget, focusKey);
       };
 
       es.onerror = () => {
@@ -162,21 +266,29 @@
   // Allow HTMX to swap server-rendered HTML error alerts (4xx/5xx text/html)
   // and navigate cleanly when session auth responds with 401 + HX-Redirect.
   document.addEventListener("htmx:beforeSwap", (evt) => {
-    const xhr = evt.detail && evt.detail.xhr;
+    const detail = evt.detail;
+    const xhr = detail && detail.xhr;
     if (!xhr) return;
     if (xhr.status === 401) {
       const redir = xhr.getResponseHeader("HX-Redirect");
       if (redir) {
-        evt.detail.shouldSwap = false;
+        detail.shouldSwap = false;
         window.location.assign(redir);
         return;
       }
     }
-    if (xhr.status < 400) return;
-    const ct = (xhr.getResponseHeader("Content-Type") || "").toLowerCase();
-    if (ct.startsWith("text/html")) {
-      evt.detail.shouldSwap = true;
-      evt.detail.isError = false;
+    if (xhr.status >= 400) {
+      const ct = (xhr.getResponseHeader("Content-Type") || "").toLowerCase();
+      if (ct.startsWith("text/html")) {
+        detail.shouldSwap = true;
+        detail.isError = false;
+      }
+    }
+    if (detail.shouldSwap !== false && detail.target) {
+      pendingSwapState.set(detail.target, {
+        details: captureDetailsState(detail.target),
+        focusKey: captureFocusKey(detail.target),
+      });
     }
   });
 
@@ -357,11 +469,29 @@
     }
   });
 
-  document.addEventListener("htmx:afterSwap", syncSSE);
+  document.addEventListener("htmx:afterSwap", (evt) => {
+    const target = (evt.detail && evt.detail.target) || evt.target;
+    if (target) {
+      const pending = pendingSwapState.get(target);
+      pendingSwapState.delete(target);
+      if (typeof target.querySelectorAll === "function") {
+        applyDetailsState(target, pending ? pending.details : detailsState);
+        if (pending && pending.focusKey) {
+          restoreFocusKey(target, pending.focusKey);
+        }
+      }
+    }
+    syncSSE();
+  });
+
+  function initLiveUI() {
+    applyDetailsState(document);
+    syncSSE();
+  }
 
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", syncSSE);
+    document.addEventListener("DOMContentLoaded", initLiveUI);
   } else {
-    syncSSE();
+    initLiveUI();
   }
 })();

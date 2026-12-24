@@ -1306,6 +1306,38 @@ async fn ui_two_node_peer_actions_in_ui_config_tokens_portal_ui_users_and_quic_p
     assert!(pv["repos"].is_array());
     assert!(pv["process_resources"].is_object());
 
+    // Full /peer HTML and HTMX partial render stable details/focus keys for telemetry persistence.
+    let (st, _, html_b) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/peer")
+            .header("cookie", &cookie_a)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let html = String::from_utf8(html_b.to_vec()).unwrap();
+    assert!(html.contains(r#"data-details-key="peer-telemetry:node-b""#));
+    assert!(html.contains(r#"data-focus-key="peer-telemetry:node-b""#));
+
+    let (st, _, partial_b) = send(
+        node_a.ui_addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/peer")
+            .header("cookie", &cookie_a)
+            .header("HX-Request", "true")
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let partial = String::from_utf8(partial_b.to_vec()).unwrap();
+    assert!(partial.contains(r#"data-details-key="peer-telemetry:node-b""#));
+    assert!(partial.contains(r#"data-focus-key="peer-telemetry:node-b""#));
+
     let (st, _, resync_b) = send(
         node_a.ui_addr,
         Request::builder()
